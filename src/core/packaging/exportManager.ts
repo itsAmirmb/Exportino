@@ -1,3 +1,6 @@
+import type { CollectionStore } from '../collection/collectionStore';
+import type { CollectedMessageItem } from '../collection/collectionTypes';
+import { prepareMultiSourceMerge } from '../collection/multiSourceMerger';
 import { ContentExtractionEngine } from '../extraction/extractionEngine';
 import type { ExtractionProgressEvent, SemanticDocument } from '../model/documentModel';
 import { DocumentOrganizer } from '../organizer/documentOrganizer';
@@ -19,6 +22,12 @@ export interface PipelineRunOptions {
   format?: OutputFormatId;
   zipFilename?: string;
   binaryFetcher?: BinaryFetcher;
+  onProgress?: (event: ExtractionProgressEvent) => void;
+}
+
+export interface CollectionMergeOptions {
+  format?: OutputFormatId;
+  zipFilename?: string;
   onProgress?: (event: ExtractionProgressEvent) => void;
 }
 
@@ -80,25 +89,70 @@ export class ExportManager {
       diagnostics: extracted.diagnostics,
     });
 
+    return this.renderAndPackage(semanticDoc, assetManager, format, options.zipFilename, options.onProgress);
+  }
+
+  /**
+   * Executes the multi-conversation merge through the exact same DocumentOrganizer,
+   * format-independent DocumentRenderer, and PackageBuilder pipeline.
+   */
+  public async runCollectionPipeline(
+    items: CollectedMessageItem[],
+    store: CollectionStore,
+    options: CollectionMergeOptions = {}
+  ): Promise<PipelineRunResult> {
+    const format = options.format ?? 'markdown';
+
     options.onProgress?.({
+      stage: 'resolving_assets',
+      percent: 35,
+      detail: `Rehydrating collected content and binary assets from ${items.length} message(s)`,
+    });
+
+    const { organizeInput, assetManager } = await prepareMultiSourceMerge(items, store);
+
+    options.onProgress?.({
+      stage: 'organizing',
+      percent: 72,
+      detail: 'Organizing unified multi-conversation document',
+    });
+
+    const semanticDoc = this.organizer.organize(organizeInput);
+
+    return this.renderAndPackage(
+      semanticDoc,
+      assetManager,
+      format,
+      options.zipFilename ?? 'exportino-merged.zip',
+      options.onProgress
+    );
+  }
+
+  private async renderAndPackage(
+    semanticDoc: SemanticDocument,
+    assetManager: AssetManager,
+    format: OutputFormatId,
+    zipFilename = 'chatgpt-export.zip',
+    onProgress?: (event: ExtractionProgressEvent) => void
+  ): Promise<PipelineRunResult> {
+    onProgress?.({
       stage: 'rendering',
-      percent: 90,
+      percent: 88,
       detail: `Rendering ${format} output`,
     });
 
     const renderer = this.getRenderer(format);
     const rendered = renderer.render(semanticDoc);
 
-    options.onProgress?.({
+    onProgress?.({
       stage: 'packaging',
       percent: 96,
       detail: 'Building ZIP archive with preserved assets',
     });
 
-    const zipName = options.zipFilename ?? 'chatgpt-export.zip';
-    const packageResult = await this.packageBuilder.buildZip(rendered, assetManager, zipName);
+    const packageResult = await this.packageBuilder.buildZip(rendered, assetManager, zipFilename);
 
-    options.onProgress?.({
+    onProgress?.({
       stage: 'complete',
       percent: 100,
       detail: 'Export ready',

@@ -1,6 +1,11 @@
 /// <reference types="chrome" />
+import type { DiagnosticItem } from '../core/model/diagnostics';
 import type {
+  AssetMetadata,
+  ContentFeatureCounts,
   DetectedMessageSummary,
+  ExtractedMessage,
+  MessageSourceInfo,
   SemanticDocument,
 } from '../core/model/documentModel';
 import type { OutputFormatId } from '../core/renderers/rendererInterface';
@@ -13,6 +18,23 @@ export interface SerializedAssetPayload {
   base64: string;
 }
 
+export interface SerializedCollectionAsset {
+  storageKey: string;
+  metadata: AssetMetadata;
+  base64: string;
+}
+
+export interface SerializedCollectionEntry {
+  source: MessageSourceInfo;
+  extracted: ExtractedMessage;
+  assets: SerializedCollectionAsset[];
+  assetKeyMap: Record<string, string>;
+  diagnostics: DiagnosticItem[];
+  previewText: string;
+  wordCount: number;
+  features: ContentFeatureCounts;
+}
+
 export type ExtensionRequest =
   | { type: 'SCAN_CONVERSATION' }
   | {
@@ -21,13 +43,19 @@ export type ExtensionRequest =
       format: OutputFormatId;
     }
   | {
+      type: 'EXTRACT_FOR_COLLECTION';
+      selectedMessageIds: string[];
+    }
+  | {
       type: 'FETCH_ASSET_BYTES';
       url: string;
     };
 
 export interface ScanConversationResponse {
   ok: true;
+  conversationId: string;
   conversationTitle: string | null;
+  conversationUrl?: string;
   messages: DetectedMessageSummary[];
 }
 
@@ -38,6 +66,11 @@ export interface ExtractAndOrganizeResponse {
   mimeType: string;
   renderedContent: string;
   assets: SerializedAssetPayload[];
+}
+
+export interface ExtractForCollectionResponse {
+  ok: true;
+  entries: SerializedCollectionEntry[];
 }
 
 export interface FetchAssetBytesResponse {
@@ -54,6 +87,7 @@ export interface ExtensionErrorResponse {
 export type ExtensionResponse =
   | ScanConversationResponse
   | ExtractAndOrganizeResponse
+  | ExtractForCollectionResponse
   | FetchAssetBytesResponse
   | ExtensionErrorResponse;
 

@@ -50,16 +50,262 @@ const SMALL_WORDS = new Set([
   'nor', 'of', 'on', 'or', 'over', 'per', 'the', 'to', 'up', 'via', 'with',
 ]);
 
+const STOP_WORDS = new Set([
+  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'can', 'could', 'do', 'does',
+  'explain', 'for', 'from', 'guide', 'how', 'in', 'into', 'is', 'it', 'its',
+  'main', 'notes', 'of', 'on', 'or', 'overview', 'please', 'review', 'section',
+  'show', 'that', 'the', 'their', 'this', 'to', 'using', 'what', 'when', 'why',
+  'with', 'would', 'your',
+]);
+
 /**
  * Deterministic, structure-aware Document Organizer.
- * Transforms selected ChatGPT messages into a standalone SemanticDocument
- * without inventing facts, discarding user source material, or emitting chat labels.
+ * Transforms selected ChatGPT messages (from a single conversation or a merged
+ * multi-conversation collection) into a standalone SemanticDocument without
+ * inventing facts, discarding user source material, or emitting chat labels.
  */
 export class DocumentOrganizer {
   private sectionSeq = 0;
 
   public organize(input: OrganizeInput): SemanticDocument {
     this.sectionSeq = 0;
+    const { conversationTitle, messages, references, assets, diagnostics } = input;
+
+    if (messages.length === 0) {
+      return {
+        title: conversationTitle,
+        titleSource: conversationTitle ? 'conversation_title' : 'none',
+        sections: [],
+        references,
+        assets,
+        diagnostics: diagnostics.getAll(),
+        organizationTrace: [],
+      };
+    }
+
+    // Detect whether collected messages span multiple source conversations
+    const distinctConversations = new Set(
+      messages
+        .map((m) => m.source?.conversationId)
+        .filter((id): id is string => Boolean(id))
+    );
+
+    if (distinctConversations.size > 1) {
+      return this.organizeMultiSource(input);
+    }
+
+    return this.organizeSingleSource(input);
+  }
+
+  /**
+   * Organizes messages collected across multiple ChatGPT conversations using the
+   * same deterministic rules. Respects user collection order, groups contiguous
+   * turns from each source conversation, detects genuine topical relationships,
+   * and preserves unrelated or conflicting material intact without inventing narrative.
+   */
+  private organizeMultiSource(input: OrganizeInput): SemanticDocument {
+    const { messages, references, assets, diagnostics } = input;
+
+    interface SourceRun {
+      conversationId: string;
+      conversationTitle: string | null;
+      messages: ExtractedMessage[];
+    }
+
+    // Partition into contiguous source runs so user's chosen collection ordering is respected
+    const runs: SourceRun[] = [];
+    for (const msg of messages) {
+      const convId = msg.source?.conversationId ?? 'unknown-source';
+      const convTitle = msg.source?.conversationTitle ?? null;
+      const lastRun = runs[runs.length - 1];
+      if (lastRun && lastRun.conversationId === convId) {
+        lastRun.messages.push(msg);
+      } else {
+        runs.push({
+          conversationId: convId,
+          conversationTitle: convTitle,
+          messages: [msg],
+        });
+      }
+    }
+
+    // Organize each contiguous source run with the exact single-source pipeline
+    const organizedRuns = runs.map((run) => {
+      // Within each contiguous run from the same conversation, preserve original order if strictly ascending/non-custom
+      const subDoc = this.organizeSingleSource({
+        conversationTitle: run.conversationTitle,
+        messages: run.messages,
+        references: [],
+        assets: [],
+        diagnostics,
+      });
+      const topicTitle = subDoc.title || run.conversationTitle || null;
+      const keywords = this.extractTopicKeywords(topicTitle, subDoc.sections);
+      return { run, subDoc, topicTitle, keywords };
+    });
+
+    // Determine whether source runs share meaningful topical overlap
+    const sharedKeywords = this.findSharedDomainKeywords(organizedRuns.map((r) => r.keywords));
+    const isTopicallyRelated = sharedKeywords.length > 0;
+
+    const unifiedSections: DocumentSection[] = [];
+    const unifiedTrace: OrganizationDecision[] = [];
+
+    // Annotate trace items with internal source conversation title (never exposed in Markdown)
+    for (const entry of organizedRuns) {
+      for (const decision of entry.subDoc.organizationTrace) {
+        unifiedTrace.push({
+          ...decision,
+          sourceConversationTitle: entry.run.conversationTitle,
+        });
+      }
+    }
+
+    let documentTitle: string | null = null;
+    let titleSource: SemanticDocument['titleSource'] = 'neutral_fallback';
+
+    if (isTopicallyRelated) {
+      // Related conversations: infer unified title from the primary shared topic or first topic title
+      const firstTopicTitle = organizedRuns.find((r) => r.topicTitle)?.topicTitle ?? null;
+      documentTitle = firstTopicTitle ?? this.toEditorialTitleCase(sharedKeywords.slice(0, 3).join(' & '));
+      titleSource = 'opening_question';
+
+      // Preserve every source's sections cleanly in user-chosen order without merging/rewriting text
+      for (let idx = 0; idx < organizedRuns.length; idx++) {
+        const { subDoc, topicTitle } = organizedRuns[idx];
+        const shouldWrapUnderTopic =
+          idx > 0 &&
+          topicTitle &&
+          topicTitle.toLowerCase() !== documentTitle.toLowerCase() &&
+          (subDoc.sections.length > 1 ||
+            !subDoc.sections[0]?.heading ||
+            subDoc.sections[0].heading === 'Introduction' ||
+            subDoc.sections[0].heading === 'Overview');
+
+        if (shouldWrapUnderTopic && topicTitle) {
+          unifiedSections.push(this.wrapSubDocumentAsSection(topicTitle, subDoc));
+        } else {
+          for (const sec of subDoc.sections) {
+            // Avoid duplicate "Introduction" headings on subsequent related sources
+            if (idx > 0 && (sec.heading === 'Introduction' || sec.heading === 'Overview') && topicTitle) {
+              unifiedSections.push({ ...sec, heading: topicTitle });
+            } else {
+              unifiedSections.push(sec);
+            }
+          }
+        }
+      }
+    } else {
+      // Unrelated conversations: never force an artificial narrative; preserve each topic cleanly
+      const distinctTitles = organizedRuns
+        .map((r) => r.topicTitle)
+        .filter((t): t is string => Boolean(t));
+      const uniqueTitles = Array.from(new Set(distinctTitles));
+      documentTitle =
+        uniqueTitles.length === 2
+          ? `${uniqueTitles[0]} & ${uniqueTitles[1]}`
+          : 'Collected Reference Notes';
+      titleSource = 'neutral_fallback';
+
+      diagnostics.info(
+        'MERGE_UNRELATED_SOURCES_PRESERVED',
+        `Merged ${organizedRuns.length} distinct source topics without forcing an artificial narrative relationship.`
+      );
+
+      for (let idx = 0; idx < organizedRuns.length; idx++) {
+        const { subDoc, topicTitle } = organizedRuns[idx];
+        const heading = topicTitle || `Topic ${idx + 1}`;
+        unifiedSections.push(this.wrapSubDocumentAsSection(heading, subDoc));
+      }
+    }
+
+    return {
+      title: documentTitle,
+      titleSource,
+      sections: unifiedSections,
+      references,
+      assets,
+      diagnostics: diagnostics.getAll(),
+      organizationTrace: unifiedTrace,
+    };
+  }
+
+  private wrapSubDocumentAsSection(heading: string, subDoc: SemanticDocument): DocumentSection {
+    if (subDoc.sections.length === 1 && !subDoc.sections[0].heading) {
+      return this.createSection(heading, 2, subDoc.sections[0].kind, subDoc.sections[0].blocks);
+    }
+
+    // If the single child section is just "Introduction" or "Overview" with no subsections, collapse directly
+    if (
+      subDoc.sections.length === 1 &&
+      subDoc.sections[0].subsections.length === 0 &&
+      (subDoc.sections[0].heading === 'Introduction' || subDoc.sections[0].heading === 'Overview')
+    ) {
+      return this.createSection(heading, 2, 'topic', subDoc.sections[0].blocks);
+    }
+
+    const parent = this.createSection(heading, 2, 'topic', []);
+    for (const child of subDoc.sections) {
+      if (!child.heading && child.subsections.length === 0) {
+        parent.blocks.push(...this.demoteBlockHeadings(child.blocks, 1));
+      } else {
+        parent.subsections.push(this.demoteSectionDepth(child, 1));
+      }
+    }
+    return parent;
+  }
+
+  private demoteSectionDepth(section: DocumentSection, delta: number): DocumentSection {
+    const nextLevel = Math.min(6, section.level + delta) as 2 | 3 | 4 | 5 | 6;
+    return {
+      ...section,
+      level: nextLevel,
+      blocks: this.demoteBlockHeadings(section.blocks, delta),
+      subsections: section.subsections.map((sub) => this.demoteSectionDepth(sub, delta)),
+    };
+  }
+
+  private demoteBlockHeadings(blocks: BlockNode[], delta: number): BlockNode[] {
+    return blocks.map((b) => {
+      if (b.type !== 'heading') return b;
+      const next = Math.min(6, b.level + delta) as 1 | 2 | 3 | 4 | 5 | 6;
+      return { ...b, level: next };
+    });
+  }
+
+  private extractTopicKeywords(title: string | null, sections: DocumentSection[]): Set<string> {
+    const textParts: string[] = [];
+    if (title) textParts.push(title);
+    for (const s of sections) {
+      if (s.heading) textParts.push(s.heading);
+      for (const sub of s.subsections) {
+        if (sub.heading) textParts.push(sub.heading);
+      }
+    }
+    const tokens = textParts
+      .join(' ')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s-]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 4 && !STOP_WORDS.has(w));
+    return new Set(tokens);
+  }
+
+  private findSharedDomainKeywords(keywordSets: Array<Set<string>>): string[] {
+    if (keywordSets.length < 2) return [];
+    const counts = new Map<string, number>();
+    for (const set of keywordSets) {
+      for (const word of set) {
+        counts.set(word, (counts.get(word) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .filter(([, count]) => count >= 2)
+      .sort((a, b) => b[1] - a[1])
+      .map(([word]) => word);
+  }
+
+  private organizeSingleSource(input: OrganizeInput): SemanticDocument {
     const { conversationTitle, messages, references, assets, diagnostics } = input;
     const trace: OrganizationDecision[] = [];
 

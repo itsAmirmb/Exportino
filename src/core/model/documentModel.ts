@@ -247,6 +247,16 @@ export interface DetectedMessageSummary {
   hasPotentialIssues: boolean;
 }
 
+export interface MessageSourceInfo {
+  conversationId: string;
+  conversationTitle: string | null;
+  conversationUrl?: string;
+  originalMessageId: string;
+  originalIndex: number;
+  capturedAt: number;
+  compositeKey: string;
+}
+
 export interface ExtractedMessage {
   id: string;
   index: number;
@@ -255,6 +265,8 @@ export interface ExtractedMessage {
   blocks: BlockNode[];
   references: ReferenceEntry[];
   incomplete: boolean;
+  /** Internal source traceability metadata (never exposed in exported document prose) */
+  source?: MessageSourceInfo;
 }
 
 // ─── Semantic Document Model (Format-Independent Output of Organizer) ────────
@@ -287,6 +299,7 @@ export interface DocumentSection {
 export interface OrganizationDecision {
   messageId: string;
   sourceRole: MessageRole;
+  sourceConversationTitle?: string | null;
   classification: MessageClassification;
   action: string;
   derivedHeading?: string;

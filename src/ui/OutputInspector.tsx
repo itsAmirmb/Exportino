@@ -118,16 +118,21 @@ export function OutputInspector({ result, previewAssetUrls }: OutputInspectorPro
                     <table className="w-full text-xs border-collapse">
                       <thead>
                         <tr className="bg-slate-50 border-b border-slate-200 text-left text-slate-600">
-                          <th className="px-3 py-2 font-medium">Message</th>
+                          <th className="px-3 py-2 font-medium">Source</th>
                           <th className="px-3 py-2 font-medium">Classification</th>
                           <th className="px-3 py-2 font-medium">Organizer Action</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {doc.organizationTrace.map((entry) => (
-                          <tr key={entry.messageId}>
-                            <td className="px-3 py-2 font-mono text-slate-700 whitespace-nowrap">
-                              {entry.messageId}
+                        {doc.organizationTrace.map((entry, idx) => (
+                          <tr key={`${entry.messageId}-${idx}`}>
+                            <td className="px-3 py-2 text-slate-700">
+                              <span className="font-mono text-[11px]">{entry.messageId}</span>
+                              {entry.sourceConversationTitle && (
+                                <p className="text-[11px] text-slate-500 truncate max-w-[160px]">
+                                  {entry.sourceConversationTitle}
+                                </p>
+                              )}
                             </td>
                             <td className="px-3 py-2 font-mono text-teal-800 whitespace-nowrap">
                               {entry.classification}

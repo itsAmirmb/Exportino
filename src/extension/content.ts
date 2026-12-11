@@ -1,3 +1,4 @@
+import { extractMessagesForCollection } from '../core/collection/collectionExtractor';
 import { ChatGptDomAdapter } from '../core/dom/domAdapter';
 import { MessageDetector } from '../core/dom/messageDetector';
 import { ContentExtractionEngine } from '../core/extraction/extractionEngine';
@@ -62,9 +63,17 @@ chrome.runtime.onMessage.addListener(
   ) => {
     if (request.type === 'SCAN_CONVERSATION') {
       try {
+        const conversationUrl = window.location.href;
+        const conversationId = adapter.getConversationId(document, conversationUrl);
         const conversationTitle = adapter.getConversationTitle(document);
         const messages = detector.detectMessages(document);
-        sendResponse({ ok: true, conversationTitle, messages });
+        sendResponse({
+          ok: true,
+          conversationId,
+          conversationTitle,
+          conversationUrl,
+          messages,
+        });
       } catch (err) {
         sendResponse({
           ok: false,
@@ -72,6 +81,44 @@ chrome.runtime.onMessage.addListener(
         });
       }
       return false;
+    }
+
+    if (request.type === 'EXTRACT_FOR_COLLECTION') {
+      (async () => {
+        try {
+          const entries = await extractMessagesForCollection(document, {
+            selectedMessageIds: request.selectedMessageIds,
+            conversationUrl: window.location.href,
+            binaryFetcher: extensionBinaryFetcher,
+          });
+
+          const serialized = entries.map((entry) => ({
+            source: entry.source,
+            extracted: entry.extracted,
+            assetKeyMap: entry.assetKeyMap,
+            diagnostics: entry.diagnostics,
+            previewText: entry.previewText,
+            wordCount: entry.wordCount,
+            features: entry.features,
+            assets: entry.assets.map((a) => ({
+              storageKey: a.storageKey,
+              metadata: a.metadata,
+              base64: uint8ArrayToBase64(a.bytes),
+            })),
+          }));
+
+          sendResponse({
+            ok: true,
+            entries: serialized,
+          });
+        } catch (err) {
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      })();
+      return true;
     }
 
     if (request.type === 'EXTRACT_AND_ORGANIZE') {

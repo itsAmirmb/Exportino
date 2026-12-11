@@ -4,14 +4,16 @@ import { useState } from 'react';
 
 const MANIFEST_JSON = `{
   "manifest_version": 3,
-  "name": "ChatGPT Exporter",
-  "version": "1.0.0",
-  "description": "Extract selected ChatGPT messages locally and transform them into standalone, structured documents with original assets.",
+  "name": "Exportino",
+  "version": "1.1.0",
+  "description": "Collect selected messages across ChatGPT conversations in a persistent side panel and export them locally as standalone structured documents.",
   "permissions": [
     "activeTab",
     "scripting",
     "downloads",
-    "storage"
+    "storage",
+    "sidePanel",
+    "tabs"
   ],
   "host_permissions": [
     "https://chatgpt.com/*",
@@ -21,7 +23,10 @@ const MANIFEST_JSON = `{
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "ChatGPT Exporter"
+    "default_title": "Exportino"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
   },
   "background": {
     "service_worker": "background.js",
@@ -52,23 +57,26 @@ export function ExtensionPackageView() {
       zip.file(
         'README.txt',
         [
-          'ChatGPT Exporter — Chrome Manifest V3 Extension',
-          '===============================================',
+          'Exportino — Chrome Manifest V3 Extension (Side Panel + Popup)',
+          '=============================================================',
           '',
           'Source Entry Points Included in Repository:',
-          '  - public/manifest.json       (Manifest V3 configuration)',
-          '  - popup.html                 (Extension Popup HTML shell)',
-          '  - src/extension/popup.tsx    (Popup React mount & chrome.tabs/downloads transport)',
-          '  - src/extension/content.ts   (ChatGPT DOM scanner & extraction engine)',
-          '  - src/extension/background.ts (MV3 service worker for CORS-safe image byte fetching)',
-          '  - src/core/**                (Format-independent model, extractors, organizer, renderers, ZIP packager)',
+          '  - public/manifest.json          (Manifest V3 configuration with sidePanel)',
+          '  - sidepanel.html                (Persistent Side Panel HTML shell)',
+          '  - src/extension/sidepanel.tsx   (Persistent multi-conversation Side Panel app)',
+          '  - popup.html                    (Quick single-conversation Popup HTML shell)',
+          '  - src/extension/popup.tsx       (Single-conversation Popup React mount)',
+          '  - src/extension/content.ts      (ChatGPT DOM scanner & extraction engine)',
+          '  - src/extension/background.ts   (MV3 service worker: Side Panel scoping + image fetch)',
+          '  - src/core/collection/**        (IndexedDB CollectionStore + MultiSourceMerger)',
+          '  - src/core/**                   (Format-independent model, extractors, organizer, renderers, ZIP)',
           '',
           'To load in Google Chrome:',
           '  1. Build the extension entry points with Vite (`npm run build`).',
           '  2. Open chrome://extensions in Google Chrome.',
           '  3. Enable Developer Mode (top right).',
-          '  4. Click "Load unpacked" and select the built extension output directory.',
-          '  5. Open any conversation on https://chatgpt.com and click the ChatGPT Exporter toolbar icon.',
+          '  4. Click "Load unpacked" and select the built `dist` directory.',
+          '  5. Open https://chatgpt.com and open the Exportino Side Panel from Chrome’s side panel menu.',
         ].join('\n')
       );
 
@@ -76,7 +84,7 @@ export function ExtensionPackageView() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'chatgpt-exporter-mv3-manifest.zip';
+      a.download = 'exportino-mv3-manifest.zip';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -91,10 +99,10 @@ export function ExtensionPackageView() {
       <div className="flex flex-wrap items-end justify-between gap-4 pb-5 border-b border-slate-200">
         <div>
           <h1 className="text-xl font-bold text-slate-950 tracking-tight">
-            Chrome Extension (Manifest V3)
+            Exportino Chrome Extension (Manifest V3)
           </h1>
           <p className="text-sm text-slate-600 mt-1">
-            All Manifest V3 runtime entry points share the exact same core extraction, organization, and ZIP packaging engine tested in the Workbench.
+            Includes both the persistent Chrome Side Panel for multi-conversation collection and the quick Popup for single-conversation exports.
           </p>
         </div>
 
@@ -113,7 +121,7 @@ export function ExtensionPackageView() {
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
             <span className="font-mono font-medium text-slate-800">public/manifest.json</span>
-            <span className="text-slate-500">Manifest V3</span>
+            <span className="text-slate-500">Manifest V3 · v1.1.0</span>
           </div>
           <pre className="p-4 bg-slate-950 text-slate-100 font-mono text-xs leading-relaxed overflow-x-auto">
             {MANIFEST_JSON}
@@ -125,27 +133,27 @@ export function ExtensionPackageView() {
             <h2 className="text-base font-semibold text-slate-900">Extension Module Map</h2>
             <dl className="divide-y divide-slate-100 text-xs">
               <div className="py-2.5 flex justify-between gap-4">
+                <dt className="font-mono text-teal-800 shrink-0">sidepanel.html / sidepanel.tsx</dt>
+                <dd className="text-slate-600 text-right">
+                  Persistent Chrome Side Panel tracking tab switches and managing multi-conversation collections in IndexedDB.
+                </dd>
+              </div>
+              <div className="py-2.5 flex justify-between gap-4">
                 <dt className="font-mono text-teal-800 shrink-0">popup.html / popup.tsx</dt>
                 <dd className="text-slate-600 text-right">
-                  Compact Popup UI for message selection, preview, progress, and ZIP download.
+                  Preserved single-conversation quick export popup UI.
                 </dd>
               </div>
               <div className="py-2.5 flex justify-between gap-4">
                 <dt className="font-mono text-teal-800 shrink-0">src/extension/content.ts</dt>
                 <dd className="text-slate-600 text-right">
-                  Injected on chatgpt.com to scan DOM nodes and run local extraction.
+                  Injected on chatgpt.com to scan conversation IDs/messages and extract AST + binary assets locally.
                 </dd>
               </div>
               <div className="py-2.5 flex justify-between gap-4">
                 <dt className="font-mono text-teal-800 shrink-0">src/extension/background.ts</dt>
                 <dd className="text-slate-600 text-right">
-                  MV3 service worker retrieving original image bytes across oaiusercontent CORS boundaries.
-                </dd>
-              </div>
-              <div className="py-2.5 flex justify-between gap-4">
-                <dt className="font-mono text-teal-800 shrink-0">src/extension/protocol.ts</dt>
-                <dd className="text-slate-600 text-right">
-                  Strictly typed message contracts and Base64 binary payload serialization.
+                  MV3 service worker enabling sidePanel on ChatGPT tabs and fetching CORS-restricted CDN bytes locally.
                 </dd>
               </div>
             </dl>
@@ -155,16 +163,16 @@ export function ExtensionPackageView() {
             <h2 className="text-base font-semibold text-slate-900">Loading in Google Chrome</h2>
             <ol className="space-y-2 text-xs text-slate-600 list-decimal pl-4 leading-relaxed">
               <li>
-                Run <code className="font-mono text-slate-800">npm run build</code> to compile the extension bundle.
+                Run <code className="font-mono text-slate-800">npm run build</code> to emit <code className="font-mono text-slate-800">manifest.json</code>, <code className="font-mono text-slate-800">sidepanel.html</code>, <code className="font-mono text-slate-800">popup.html</code>, <code className="font-mono text-slate-800">content.js</code>, and <code className="font-mono text-slate-800">background.js</code>.
               </li>
               <li>
                 Open <code className="font-mono text-slate-800">chrome://extensions</code> and enable <strong className="text-slate-800">Developer mode</strong>.
               </li>
               <li>
-                Click <strong className="text-slate-800">Load unpacked</strong> and select the compiled extension directory containing <code className="font-mono text-slate-800">manifest.json</code>.
+                Click <strong className="text-slate-800">Load unpacked</strong> and select the built <code className="font-mono text-slate-800">dist</code> folder.
               </li>
               <li>
-                Open any ChatGPT conversation, click <strong className="text-slate-800">ChatGPT Exporter</strong>, choose the messages you want, and download <code className="font-mono text-slate-800">chatgpt-export.zip</code>.
+                Open any ChatGPT conversation, open the <strong className="text-slate-800">Exportino</strong> side panel, collect messages across conversations, and click <strong className="text-slate-800">Merge &amp; Export ZIP</strong>.
               </li>
             </ol>
           </div>

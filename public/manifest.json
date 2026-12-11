@@ -1,13 +1,15 @@
 {
   "manifest_version": 3,
-  "name": "ChatGPT Exporter",
-  "version": "1.0.0",
-  "description": "Extract selected ChatGPT messages locally and transform them into standalone, structured documents with original assets.",
+  "name": "Exportino",
+  "version": "1.1.0",
+  "description": "Collect selected messages across ChatGPT conversations in a persistent side panel and export them locally as standalone structured documents.",
   "permissions": [
     "activeTab",
     "scripting",
     "downloads",
-    "storage"
+    "storage",
+    "sidePanel",
+    "tabs"
   ],
   "host_permissions": [
     "https://chatgpt.com/*",
@@ -17,7 +19,10 @@
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "ChatGPT Exporter"
+    "default_title": "Exportino"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
   },
   "background": {
     "service_worker": "background.js",

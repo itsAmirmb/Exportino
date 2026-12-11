@@ -4,6 +4,27 @@ import {
   type ExtensionResponse,
 } from './protocol';
 
+const CHATGPT_ORIGINS = ['https://chatgpt.com', 'https://chat.openai.com'];
+
+/**
+ * Enable the Exportino Side Panel specifically on ChatGPT tabs so it persists
+ * smoothly alongside conversations as the user navigates between chats.
+ */
+chrome.tabs.onUpdated.addListener(async (tabId, _info, tab) => {
+  if (!tab.url || !chrome.sidePanel) return;
+  try {
+    const url = new URL(tab.url);
+    const isChatGpt = CHATGPT_ORIGINS.includes(url.origin);
+    await chrome.sidePanel.setOptions({
+      tabId,
+      path: 'sidepanel.html',
+      enabled: isChatGpt,
+    });
+  } catch {
+    // Ignore non-standard internal chrome:// URLs
+  }
+});
+
 /**
  * Chrome Manifest V3 Background Service Worker.
  * Strictly local processing: only proxies image byte fetches for active ChatGPT

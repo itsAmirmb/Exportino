@@ -13,6 +13,32 @@ export interface AdaptedMessageNode {
  * Supports current chatgpt.com / chat.openai.com selectors and deterministic fallbacks.
  */
 export class ChatGptDomAdapter {
+  public getConversationId(root: ParentNode, fallbackUrl?: string): string {
+    const explicit = root.querySelector<HTMLElement>('[data-conversation-id]');
+    if (explicit?.dataset.conversationId?.trim()) {
+      return explicit.dataset.conversationId.trim();
+    }
+
+    const urlToParse =
+      fallbackUrl ?? (typeof window !== 'undefined' ? window.location.href : '');
+    const chatPathMatch = urlToParse.match(/\/c\/([a-zA-Z0-9_-]+)/);
+    if (chatPathMatch?.[1]) {
+      return `conv-${chatPathMatch[1]}`;
+    }
+
+    const title = this.getConversationTitle(root);
+    if (title) {
+      const slug = title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48);
+      if (slug) return `conv-${slug}`;
+    }
+
+    return 'conv-untitled';
+  }
+
   public getConversationTitle(root: ParentNode): string | null {
     const explicit = root.querySelector<HTMLElement>('[data-conversation-title]');
     if (explicit?.dataset.conversationTitle?.trim()) {

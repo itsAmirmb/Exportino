@@ -1,5 +1,8 @@
-import { Code2, Download, X } from 'lucide-react';
+import { Code2, Download, PanelLeftOpen, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { extractMessagesForCollection } from './core/collection/collectionExtractor';
+import { CollectionStore } from './core/collection/collectionStore';
+import type { CollectedMessageItem } from './core/collection/collectionTypes';
 import { sanitizeSandboxHtml } from './core/dom/domSanitizer';
 import { MessageDetector } from './core/dom/messageDetector';
 import type {
@@ -12,11 +15,12 @@ import { CONVERSATION_FIXTURES } from './testing/fixtures';
 import { paintDemoCanvases } from './testing/syntheticAssets';
 import { ArchitectureView } from './ui/ArchitectureView';
 import { ExtensionPackageView } from './ui/ExtensionPackageView';
-import { ExtensionPopup } from './ui/ExtensionPopup';
 import { OutputInspector } from './ui/OutputInspector';
+import { SidePanelWorkspace, type SidePanelTab } from './ui/SidePanelWorkspace';
 import { TestSuiteView } from './ui/TestSuiteView';
 
 type AppView = 'workbench' | 'tests' | 'architecture' | 'extension';
+type OutputScope = 'current' | 'collection';
 
 export default function App() {
   const [activeView, setActiveView] = useState<AppView>('workbench');
@@ -25,35 +29,69 @@ export default function App() {
   const [showCustomModal, setShowCustomModal] = useState(false);
   const [draftCustomHtml, setDraftCustomHtml] = useState('');
 
+  // Persistent Side Panel state
+  const [isSidePanelOpen, setIsSidePanelOpen] = useState(true);
+  const [sidePanelTab, setSidePanelTab] = useState<SidePanelTab>('current');
+  const [outputScope, setOutputScope] = useState<OutputScope>('current');
+  const [collectionItems, setCollectionItems] = useState<CollectedMessageItem[]>([]);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  // Active conversation state
   const [detectedMessages, setDetectedMessages] = useState<DetectedMessageSummary[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [format, setFormat] = useState<OutputFormatId>('markdown');
   const [progress, setProgress] = useState<ExtractionProgressEvent | null>(null);
-  const [pipelineResult, setPipelineResult] = useState<PipelineRunResult | null>(null);
+  const [currentResult, setCurrentResult] = useState<PipelineRunResult | null>(null);
+  const [mergedResult, setMergedResult] = useState<PipelineRunResult | null>(null);
   const [previewAssetUrls, setPreviewAssetUrls] = useState<Record<string, string>>({});
-  const [isExporting, setIsExporting] = useState(false);
+  const [isWorking, setIsWorking] = useState(false);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
 
   const sandboxRef = useRef<HTMLDivElement | null>(null);
   const detector = useMemo(() => new MessageDetector(), []);
   const exportManager = useMemo(() => new ExportManager(), []);
+  const collectionStore = useMemo(() => new CollectionStore(), []);
 
   const activeFixture = useMemo(
     () => CONVERSATION_FIXTURES.find((f) => f.id === activeFixtureId) ?? CONVERSATION_FIXTURES[0],
     [activeFixtureId]
   );
 
+  const activeConversationId = customHtml ? 'conv-custom-dom' : `conv-${activeFixture.id}`;
+  const activeConversationTitle = customHtml
+    ? 'Custom Pasted Conversation'
+    : activeFixture.conversationTitle;
   const renderedHtml = customHtml ?? activeFixture.html;
 
-  // Scan the live mounted ChatGPT DOM sandbox whenever the fixture or custom HTML changes
+  // Load persisted collection from IndexedDB on mount and whenever side panel reopens
+  const reloadCollection = useCallback(async () => {
+    const items = await collectionStore.loadAll();
+    setCollectionItems(items);
+  }, [collectionStore]);
+
+  useEffect(() => {
+    void reloadCollection();
+    const unsub = collectionStore.subscribe(() => {
+      void reloadCollection();
+    });
+    return () => {
+      unsub();
+    };
+  }, [collectionStore, reloadCollection]);
+
+  useEffect(() => {
+    if (isSidePanelOpen) {
+      void reloadCollection();
+    }
+  }, [isSidePanelOpen, reloadCollection]);
+
+  // Scan the live mounted ChatGPT DOM sandbox whenever conversation changes
   const scanSandboxDom = useCallback(
     (preserveSelection = false) => {
       const container = sandboxRef.current;
       if (!container) return;
 
-      // Paint any live demo <canvas> charts before scanning/extracting
       paintDemoCanvases(container);
-
       const found = detector.detectMessages(container);
       setDetectedMessages(found);
 
@@ -74,36 +112,31 @@ export default function App() {
     return () => cancelAnimationFrame(frame);
   }, [activeView, renderedHtml, scanSandboxDom]);
 
-  // Run the full extraction -> organization -> rendering -> ZIP pipeline reactively on selection change
+  // Live preview of Current Conversation single-export pipeline
   useEffect(() => {
     if (activeView !== 'workbench') return;
     const container = sandboxRef.current;
     if (!container) return;
 
     if (selectedIds.length === 0) {
-      setPipelineResult(null);
-      setProgress(null);
+      setCurrentResult(null);
       return;
     }
 
     let cancelled = false;
-
     (async () => {
       try {
         paintDemoCanvases(container);
         const result = await exportManager.runPipeline(container, {
           selectedMessageIds: selectedIds,
           format,
+          zipFilename: 'exportino-export.zip',
         });
-        if (cancelled) return;
-
-        setPipelineResult(result);
-        setPreviewAssetUrls((prev) => {
-          Object.values(prev).forEach((url) => URL.revokeObjectURL(url));
-          return result.assetManager.createObjectUrlMap();
-        });
+        if (!cancelled) {
+          setCurrentResult(result);
+        }
       } catch {
-        // Keep previous state clean if DOM is mid-switch
+        // Ignore transient DOM transitions
       }
     })();
 
@@ -112,7 +145,53 @@ export default function App() {
     };
   }, [activeView, selectedIds, format, renderedHtml, exportManager]);
 
-  // Cleanup object URLs on unmount
+  // Live preview of Multi-Conversation Merged Collection pipeline
+  useEffect(() => {
+    if (activeView !== 'workbench') return;
+    if (collectionItems.length === 0) {
+      setMergedResult(null);
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const result = await exportManager.runCollectionPipeline(collectionItems, collectionStore, {
+          format,
+          zipFilename: 'exportino-merged.zip',
+        });
+        if (!cancelled) {
+          setMergedResult(result);
+        }
+      } catch {
+        // Keep previous preview on error
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeView, collectionItems, collectionStore, format, exportManager]);
+
+  const activePipelineResult = outputScope === 'collection' ? mergedResult : currentResult;
+
+  // Manage preview ObjectURLs cleanly for whichever output scope is visible
+  useEffect(() => {
+    if (!activePipelineResult) {
+      setPreviewAssetUrls((prev) => {
+        Object.values(prev).forEach((u) => URL.revokeObjectURL(u));
+        return {};
+      });
+      return;
+    }
+
+    const nextUrls = activePipelineResult.assetManager.createObjectUrlMap();
+    setPreviewAssetUrls((prev) => {
+      Object.values(prev).forEach((u) => URL.revokeObjectURL(u));
+      return nextUrls;
+    });
+  }, [activePipelineResult]);
+
   useEffect(() => {
     return () => {
       Object.values(previewAssetUrls).forEach((url) => URL.revokeObjectURL(url));
@@ -139,34 +218,89 @@ export default function App() {
     });
   }, [selectedIds, highlightedMsgId, renderedHtml, activeView]);
 
-  const handleExportZip = async () => {
+  const handleAddSelectedToCollection = async () => {
     const container = sandboxRef.current;
-    if (!container || selectedIds.length === 0) {
-      if (pipelineResult) {
-        exportManager.triggerBrowserDownload(
-          pipelineResult.packageResult.blob,
-          pipelineResult.packageResult.filename
-        );
-      }
-      return;
-    }
+    if (!container || selectedIds.length === 0) return;
+    setIsWorking(true);
+    setStatusNotice(null);
+    try {
+      paintDemoCanvases(container);
+      const entries = await extractMessagesForCollection(container, {
+        selectedMessageIds: selectedIds,
+        conversationIdOverride: activeConversationId,
+        conversationTitleOverride: activeConversationTitle,
+      });
 
-    setIsExporting(true);
+      const addRes = await collectionStore.addMessages(entries);
+      await reloadCollection();
+
+      if (addRes.added.length > 0 && addRes.skippedDuplicates.length > 0) {
+        setStatusNotice(
+          `Added ${addRes.added.length} message(s); skipped ${addRes.skippedDuplicates.length} duplicate(s).`
+        );
+      } else if (addRes.added.length > 0) {
+        setStatusNotice(
+          `Added ${addRes.added.length} message(s) from "${activeConversationTitle}".`
+        );
+      } else {
+        setStatusNotice('Selected messages are already in your collection.');
+      }
+
+      if (addRes.added.length > 0) {
+        setOutputScope('collection');
+      }
+    } finally {
+      setIsWorking(false);
+    }
+  };
+
+  const handleExportCurrent = async () => {
+    const container = sandboxRef.current;
+    if (!container || selectedIds.length === 0) return;
+    setIsWorking(true);
     try {
       paintDemoCanvases(container);
       const result = await exportManager.runPipeline(container, {
         selectedMessageIds: selectedIds,
         format,
-        zipFilename: 'chatgpt-export.zip',
+        zipFilename: 'exportino-export.zip',
         onProgress: (ev) => setProgress(ev),
       });
-      setPipelineResult(result);
+      setCurrentResult(result);
       exportManager.triggerBrowserDownload(
         result.packageResult.blob,
         result.packageResult.filename
       );
     } finally {
-      setIsExporting(false);
+      setIsWorking(false);
+    }
+  };
+
+  const handleMergeAndExport = async () => {
+    if (collectionItems.length === 0) return;
+    setIsWorking(true);
+    try {
+      const result = await exportManager.runCollectionPipeline(collectionItems, collectionStore, {
+        format,
+        zipFilename: 'exportino-merged.zip',
+        onProgress: (ev) => setProgress(ev),
+      });
+      setMergedResult(result);
+      setOutputScope('collection');
+      exportManager.triggerBrowserDownload(
+        result.packageResult.blob,
+        result.packageResult.filename
+      );
+    } finally {
+      setIsWorking(false);
+    }
+  };
+
+  const handleTopBarExport = () => {
+    if (outputScope === 'collection' && collectionItems.length > 0) {
+      void handleMergeAndExport();
+    } else {
+      void handleExportCurrent();
     }
   };
 
@@ -193,8 +327,15 @@ export default function App() {
   };
 
   const handleOpenFixtureFromTests = (fixtureId: string) => {
-    setCustomHtml(null);
-    setActiveFixtureId(fixtureId);
+    const exists = CONVERSATION_FIXTURES.some((f) => f.id === fixtureId);
+    if (exists) {
+      setCustomHtml(null);
+      setActiveFixtureId(fixtureId);
+      setOutputScope('current');
+    } else {
+      setSidePanelTab('collection');
+      setOutputScope('collection');
+    }
     setActiveView('workbench');
   };
 
@@ -203,6 +344,9 @@ export default function App() {
     setCustomHtml(sanitizeSandboxHtml(draftCustomHtml.trim()));
     setShowCustomModal(false);
   };
+
+  const canTopExport =
+    outputScope === 'collection' ? collectionItems.length > 0 : selectedIds.length > 0;
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
@@ -214,7 +358,7 @@ export default function App() {
           onClick={() => setActiveView('workbench')}
           className="text-base font-bold tracking-tight text-slate-950 whitespace-nowrap shrink-0"
         >
-          ChatGPT Exporter
+          Exportino
         </button>
 
         {/* Zone 2: 4 clean single-line navigation links */}
@@ -246,12 +390,14 @@ export default function App() {
         <div className="shrink-0">
           <button
             type="button"
-            onClick={handleExportZip}
-            disabled={selectedIds.length === 0 || isExporting}
+            onClick={handleTopBarExport}
+            disabled={!canTopExport || isWorking}
             className="px-4 py-2 rounded-md bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>Export ZIP</span>
+            <span>
+              {outputScope === 'collection' ? 'Export Merged ZIP' : 'Export ZIP'}
+            </span>
           </button>
         </div>
       </header>
@@ -259,14 +405,25 @@ export default function App() {
       {/* Main Content Viewport */}
       {activeView === 'workbench' && (
         <main className="flex-1 flex flex-col min-h-0">
-          {/* Workspace Context Bar */}
+          {/* Conversation Navigation & Side Panel Toggle Bar */}
           <div className="px-6 py-2.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
+              {!isSidePanelOpen && (
+                <button
+                  type="button"
+                  onClick={() => setIsSidePanelOpen(true)}
+                  className="px-2.5 py-1.5 rounded-md border border-teal-700 text-teal-800 bg-teal-50 hover:bg-teal-100 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <PanelLeftOpen className="w-3.5 h-3.5" />
+                  <span>Open Side Panel ({collectionItems.length})</span>
+                </button>
+              )}
+
               <label
                 htmlFor="fixture-select"
                 className="text-xs font-medium text-slate-600 whitespace-nowrap shrink-0"
               >
-                Conversation fixture
+                Active conversation
               </label>
               <select
                 id="fixture-select"
@@ -277,6 +434,7 @@ export default function App() {
                     return;
                   }
                   setCustomHtml(null);
+                  setStatusNotice(null);
                   setActiveFixtureId(e.target.value);
                 }}
                 className="px-3 py-1.5 rounded-md border border-slate-300 bg-white text-xs font-medium text-slate-900 focus:outline-none focus:border-teal-700 max-w-xs sm:max-w-sm truncate"
@@ -288,8 +446,8 @@ export default function App() {
                 ))}
                 {customHtml && <option value="__custom__">Custom Pasted ChatGPT DOM</option>}
               </select>
-              <span className="hidden lg:inline text-xs text-slate-500 truncate">
-                {customHtml ? 'Extracting from pasted HTML DOM' : activeFixture.description}
+              <span className="hidden xl:inline text-xs text-slate-500 truncate">
+                Switch conversations anytime—your side panel collection stays intact.
               </span>
             </div>
 
@@ -317,38 +475,68 @@ export default function App() {
             </div>
           </div>
 
-          {/* 3-Column Desktop Workbench */}
+          {/* 3-Column Desktop Workbench (Persistent Side Panel + ChatGPT Conversation + Output Inspector) */}
           <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 p-4 min-h-0 lg:h-[calc(100vh-108px)]">
-            {/* Left Column: Authentic Chrome Extension Popup UI */}
-            <section className="lg:col-span-3 min-h-[460px] lg:min-h-0 flex flex-col">
-              <div className="mb-1.5 flex items-center justify-between text-xs text-slate-500 px-1">
-                <span className="font-medium text-slate-700">Extension Popup</span>
-                <span>Select messages</span>
-              </div>
-              <div className="flex-1 min-h-0">
-                <ExtensionPopup
-                  conversationTitle={
-                    customHtml ? 'Custom Conversation' : activeFixture.conversationTitle
-                  }
-                  messages={detectedMessages}
-                  selectedIds={selectedIds}
-                  onChangeSelection={setSelectedIds}
-                  onExport={handleExportZip}
-                  onRefresh={() => scanSandboxDom(true)}
-                  onFocusMessage={handleFocusMessage}
-                  progress={progress}
-                  diagnostics={pipelineResult?.document.diagnostics ?? []}
-                  format={format}
-                  onChangeFormat={setFormat}
-                  isExporting={isExporting}
-                />
-              </div>
-            </section>
+            {/* Left Column: Persistent Side Panel */}
+            {isSidePanelOpen && (
+              <section className="lg:col-span-3 min-h-[480px] lg:min-h-0 flex flex-col">
+                <div className="mb-1.5 flex items-center justify-between text-xs text-slate-500 px-1">
+                  <span className="font-medium text-slate-700">Persistent Side Panel</span>
+                  <span>IndexedDB saved</span>
+                </div>
+                <div className="flex-1 min-h-0">
+                  <SidePanelWorkspace
+                    conversationId={activeConversationId}
+                    conversationTitle={activeConversationTitle}
+                    messages={detectedMessages}
+                    selectedIds={selectedIds}
+                    onChangeSelection={setSelectedIds}
+                    collectionItems={collectionItems}
+                    onAddSelectedToCollection={handleAddSelectedToCollection}
+                    onRemoveCollectedItem={async (id) => {
+                      await collectionStore.removeItem(id);
+                      await reloadCollection();
+                    }}
+                    onReorderCollectedItems={async (ids) => {
+                      await collectionStore.reorderItems(ids);
+                      await reloadCollection();
+                    }}
+                    onClearCollection={async () => {
+                      await collectionStore.clearAll();
+                      await reloadCollection();
+                      setStatusNotice('Collection cleared.');
+                    }}
+                    onExportCurrent={handleExportCurrent}
+                    onMergeAndExport={handleMergeAndExport}
+                    onRefresh={() => scanSandboxDom(true)}
+                    onFocusMessage={handleFocusMessage}
+                    onClosePanel={() => setIsSidePanelOpen(false)}
+                    activeTab={sidePanelTab}
+                    onChangeTab={(nextTab) => {
+                      setSidePanelTab(nextTab);
+                      if (nextTab === 'collection' && collectionItems.length > 0) {
+                        setOutputScope('collection');
+                      }
+                    }}
+                    format={format}
+                    onChangeFormat={setFormat}
+                    progress={progress}
+                    diagnostics={activePipelineResult?.document.diagnostics ?? []}
+                    statusNotice={statusNotice}
+                    isWorking={isWorking}
+                  />
+                </div>
+              </section>
+            )}
 
-            {/* Center Column: Live ChatGPT DOM Sandbox */}
-            <section className="lg:col-span-4 min-h-[460px] lg:min-h-0 flex flex-col">
+            {/* Center Column: Live ChatGPT Conversation DOM */}
+            <section
+              className={`${
+                isSidePanelOpen ? 'lg:col-span-4' : 'lg:col-span-6'
+              } min-h-[480px] lg:min-h-0 flex flex-col`}
+            >
               <div className="mb-1.5 flex items-center justify-between text-xs text-slate-500 px-1">
-                <span className="font-medium text-slate-700">Source ChatGPT DOM</span>
+                <span className="font-medium text-slate-700">Source ChatGPT Conversation</span>
                 <span>Click any message to toggle</span>
               </div>
               <div className="flex-1 min-h-0 bg-white border border-slate-200 rounded-lg overflow-y-auto thin-scroll p-4">
@@ -362,14 +550,42 @@ export default function App() {
             </section>
 
             {/* Right Column: Standalone Document & Export Inspector */}
-            <section className="lg:col-span-5 min-h-[460px] lg:min-h-0 flex flex-col">
-              <div className="mb-1.5 flex items-center justify-between text-xs text-slate-500 px-1">
+            <section
+              className={`${
+                isSidePanelOpen ? 'lg:col-span-5' : 'lg:col-span-6'
+              } min-h-[480px] lg:min-h-0 flex flex-col`}
+            >
+              <div className="mb-1.5 flex items-center justify-between gap-2 text-xs text-slate-500 px-1">
                 <span className="font-medium text-slate-700">Standalone Document Output</span>
-                <span>No User / Assistant labels</span>
+
+                <div className="flex items-center gap-1 p-0.5 bg-slate-200/70 rounded-md">
+                  <button
+                    type="button"
+                    onClick={() => setOutputScope('current')}
+                    className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                      outputScope === 'current'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Current Chat
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOutputScope('collection')}
+                    className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap tabular-nums ${
+                      outputScope === 'collection'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Merged Collection ({collectionItems.length})
+                  </button>
+                </div>
               </div>
               <div className="flex-1 min-h-0">
                 <OutputInspector
-                  result={pipelineResult}
+                  result={activePipelineResult}
                   previewAssetUrls={previewAssetUrls}
                 />
               </div>
@@ -419,7 +635,7 @@ export default function App() {
             </div>
             <div className="p-5 space-y-3">
               <p className="text-xs text-slate-600">
-                Paste HTML containing <code className="font-mono">[data-message-author-role="user"]</code> or <code className="font-mono">[data-message-author-role="assistant"]</code> nodes to test the extraction and document organization pipeline locally.
+                Paste HTML containing <code className="font-mono">[data-message-author-role="user"]</code> or <code className="font-mono">[data-message-author-role="assistant"]</code> nodes to test single-conversation export or add them to your multi-conversation collection.
               </p>
               <textarea
                 value={draftCustomHtml}

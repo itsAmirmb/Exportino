@@ -1,5 +1,6 @@
 import { AlertTriangle, CheckCircle2, Play, XCircle } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { runMultiConversationTests } from '../testing/collectionTests';
 import { CONVERSATION_FIXTURES } from '../testing/fixtures';
 import { runAllFixtureTests, type FixtureTestResult } from '../testing/testRunner';
 
@@ -14,8 +15,9 @@ export function TestSuiteView({ onOpenFixtureInWorkbench }: TestSuiteViewProps) 
   const executeSuite = async () => {
     setRunning(true);
     try {
-      const next = await runAllFixtureTests();
-      setResults(next);
+      const multiResults = await runMultiConversationTests();
+      const singleResults = await runAllFixtureTests();
+      setResults([...multiResults, ...singleResults]);
     } finally {
       setRunning(false);
     }
@@ -32,6 +34,7 @@ export function TestSuiteView({ onOpenFixtureInWorkbench }: TestSuiteViewProps) 
     0
   );
   const totalDuration = results.reduce((sum, r) => sum + r.durationMs, 0);
+  const totalSuites = CONVERSATION_FIXTURES.length + 4;
 
   return (
     <div className="max-w-6xl mx-auto px-6 py-8 space-y-6">
@@ -41,7 +44,7 @@ export function TestSuiteView({ onOpenFixtureInWorkbench }: TestSuiteViewProps) 
             Automated Verification Suite
           </h1>
           <p className="text-sm text-slate-600 mt-1">
-            Mounts all {CONVERSATION_FIXTURES.length} real DOM fixtures, executes the full extraction and ZIP packaging pipeline, and verifies SHA-256 asset digests.
+            Verifies persistent multi-conversation collection, IndexedDB close/reopen survival, merging, and all {CONVERSATION_FIXTURES.length} single-conversation regression fixtures.
           </p>
         </div>
 
@@ -52,7 +55,7 @@ export function TestSuiteView({ onOpenFixtureInWorkbench }: TestSuiteViewProps) 
           className="px-4 py-2 rounded-md bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 text-white text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
         >
           <Play className="w-4 h-4" />
-          <span>{running ? 'Running Suite...' : 'Run All 13 Fixtures'}</span>
+          <span>{running ? 'Running Suite...' : `Run All ${totalSuites} Suites`}</span>
         </button>
       </div>
 
