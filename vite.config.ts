@@ -1,5 +1,6 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import esbuild from 'esbuild';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
@@ -27,6 +28,28 @@ export default defineConfig(() => {
           }
         },
       },
+      // Bundles the Chrome MV3 content script as a self-contained classic IIFE
+      // with all dependencies inlined and zero top-level ES module imports/exports.
+      {
+        name: 'bundle-mv3-content-script',
+        apply: 'build',
+        async closeBundle(error?: Error): Promise<void> {
+          if (error) {
+            return;
+          }
+          await esbuild.build({
+            entryPoints: [path.resolve(__dirname, 'src/extension/content.ts')],
+            outfile: path.resolve(__dirname, 'dist/content.js'),
+            bundle: true,
+            format: 'iife',
+            platform: 'browser',
+            target: ['chrome114'],
+            minify: true,
+            sourcemap: false,
+            legalComments: 'none',
+          });
+        },
+      },
     ],
     resolve: {
       alias: {
@@ -40,11 +63,10 @@ export default defineConfig(() => {
           popup: path.resolve(__dirname, 'popup.html'),
           sidepanel: path.resolve(__dirname, 'sidepanel.html'),
           background: path.resolve(__dirname, 'src/extension/background.ts'),
-          content: path.resolve(__dirname, 'src/extension/content.ts'),
         },
         output: {
           entryFileNames: (chunkInfo) => {
-            if (chunkInfo.name === 'background' || chunkInfo.name === 'content') {
+            if (chunkInfo.name === 'background') {
               return '[name].js';
             }
             return 'assets/[name]-[hash].js';
