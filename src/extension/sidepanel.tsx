@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import { Download, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { CollectionStore } from '../core/collection/collectionStore';
@@ -11,10 +12,13 @@ import type {
   DetectedMessageSummary,
   ExtractionProgressEvent,
 } from '../core/model/documentModel';
-import { ExportManager } from '../core/packaging/exportManager';
+import { AssetManager } from '../core/packaging/assetManager';
+import { ExportManager, type PipelineRunResult } from '../core/packaging/exportManager';
+import type { BuiltZipEntry } from '../core/packaging/packageBuilder';
 import type { OutputFormatId } from '../core/renderers/rendererInterface';
 import '../index.css';
-import { SidePanelWorkspace } from '../ui/SidePanelWorkspace';
+import { OutputInspector } from '../ui/OutputInspector';
+import { SidePanelWorkspace, type SidePanelTab } from '../ui/SidePanelWorkspace';
 import {
   base64ToUint8Array,
   type ConversationChangedNotification,
@@ -27,6 +31,8 @@ import {
 
 const CHATGPT_URL_PATTERN = /^https:\/\/(chatgpt\.com|chat\.openai\.com)\//i;
 const HYDRATION_RETRY_DELAYS_MS = [400, 1000, 2200, 4000];
+
+type PreviewScope = 'current' | 'collection';
 
 /**
  * Resolves the active tab hosting the Side Panel.
@@ -44,12 +50,9 @@ async function getActiveBrowserTab(): Promise<chrome.tabs.Tab | null> {
     return focused;
   }
 
-  // If the current window's active tab is valid (non-ChatGPT), return it so the UI
-  // accurately tells the user to open a ChatGPT conversation tab.
   if (current?.id) return current;
   if (focused?.id) return focused;
 
-  // Last resort: check for an active ChatGPT tab across normal browser windows
   const [activeChatGpt] = await chrome.tabs.query({
     active: true,
     url: ['https://chatgpt.com/*', 'https://chat.openai.com/*'],
@@ -99,10 +102,69 @@ async function sendMessageWithAutoInject(
   throw new Error('Could not communicate with the active ChatGPT page.');
 }
 
+async function buildPipelineResultFromContentResponse(
+  payload: ExtractAndOrganizeResponse,
+  format: OutputFormatId,
+  zipFilename = 'exportino-export.zip'
+): Promise<{
+  result: PipelineRunResult;
+  assetUrlMap: Record<string, string>;
+}> {
+  const zip = new JSZip();
+  const encoder = new TextEncoder();
+  const primaryBytes = encoder.encode(payload.renderedContent);
+  zip.file(payload.primaryFilename, payload.renderedContent);
+
+  const entries: BuiltZipEntry[] = [
+    {
+      path: payload.primaryFilename,
+      byteLength: primaryBytes.byteLength,
+      mimeType: payload.mimeType,
+    },
+  ];
+
+  const assetUrlMap: Record<string, string> = {};
+  for (const asset of payload.assets) {
+    const bytes = base64ToUint8Array(asset.base64);
+    zip.file(asset.relativePath, bytes, { binary: true });
+    entries.push({
+      path: asset.relativePath,
+      byteLength: bytes.byteLength,
+      mimeType: asset.mimeType,
+      sha256: asset.sha256,
+    });
+    const copy = new Uint8Array(bytes);
+    const blob = new Blob([copy], { type: asset.mimeType });
+    assetUrlMap[asset.relativePath] = URL.createObjectURL(blob);
+  }
+
+  const blob = await zip.generateAsync({ type: 'blob' });
+  const result: PipelineRunResult = {
+    document: payload.document,
+    rendered: {
+      format,
+      primaryFilename: payload.primaryFilename,
+      mimeType: payload.mimeType,
+      content: payload.renderedContent,
+    },
+    assetManager: new AssetManager(),
+    packageResult: {
+      blob,
+      filename: zipFilename,
+      entries,
+      totalBytes: blob.size,
+    },
+  };
+
+  return { result, assetUrlMap };
+}
+
 function ChromeSidePanelApp() {
   const store = useMemo(() => new CollectionStore(), []);
   const exportManager = useMemo(() => new ExportManager(), []);
 
+  const [activeTab, setActiveTab] = useState<SidePanelTab>('current');
+  const [previewScope, setPreviewScope] = useState<PreviewScope>('current');
   const [conversationId, setConversationId] = useState<string>('conv-active');
   const [conversationTitle, setConversationTitle] = useState<string | null>(null);
   const [messages, setMessages] = useState<DetectedMessageSummary[]>([]);
@@ -115,10 +177,39 @@ function ChromeSidePanelApp() {
   const [error, setError] = useState<string | null>(null);
   const [isWorking, setIsWorking] = useState(false);
 
+  // Live preview state (mirrors dev Workbench OutputInspector)
+  const [currentPreviewResult, setCurrentPreviewResult] = useState<PipelineRunResult | null>(null);
+  const [currentPreviewUrls, setCurrentPreviewUrls] = useState<Record<string, string>>({});
+  const [mergedPreviewResult, setMergedPreviewResult] = useState<PipelineRunResult | null>(null);
+  const [mergedPreviewUrls, setMergedPreviewUrls] = useState<Record<string, string>>({});
+  const [isLoadingPreview, setIsLoadingPreview] = useState(false);
+
   const activeTabIdRef = useRef<number | null>(null);
   const lastConversationIdRef = useRef<string | null>(null);
   const retryTimersRef = useRef<number[]>([]);
   const scanGenerationRef = useRef<number>(0);
+  const previewGenerationRef = useRef<number>(0);
+  const currentPreviewUrlsRef = useRef<Record<string, string>>({});
+  const mergedPreviewUrlsRef = useRef<Record<string, string>>({});
+
+  const replaceCurrentPreviewUrls = useCallback((nextUrls: Record<string, string>) => {
+    Object.values(currentPreviewUrlsRef.current).forEach((u) => URL.revokeObjectURL(u));
+    currentPreviewUrlsRef.current = nextUrls;
+    setCurrentPreviewUrls(nextUrls);
+  }, []);
+
+  const replaceMergedPreviewUrls = useCallback((nextUrls: Record<string, string>) => {
+    Object.values(mergedPreviewUrlsRef.current).forEach((u) => URL.revokeObjectURL(u));
+    mergedPreviewUrlsRef.current = nextUrls;
+    setMergedPreviewUrls(nextUrls);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      Object.values(currentPreviewUrlsRef.current).forEach((u) => URL.revokeObjectURL(u));
+      Object.values(mergedPreviewUrlsRef.current).forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, []);
 
   const clearPendingRetries = useCallback(() => {
     for (const timer of retryTimersRef.current) {
@@ -147,12 +238,14 @@ function ChromeSidePanelApp() {
 
       if (conversationChanged) {
         setSelectedIds([]);
+        setCurrentPreviewResult(null);
+        replaceCurrentPreviewUrls({});
       } else {
         const validIds = new Set(scan.messages.map((m) => m.id));
         setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
       }
     },
-    []
+    [replaceCurrentPreviewUrls]
   );
 
   const performSingleScan = useCallback(
@@ -309,6 +402,111 @@ function ChromeSidePanelApp() {
     };
   }, [applyScanSnapshot, clearPendingRetries, loadCollection, scanActiveTab, store]);
 
+  // Refresh Merged Collection preview whenever collection or format changes while Preview is active
+  useEffect(() => {
+    if (activeTab !== 'preview' || previewScope !== 'collection') return;
+
+    if (collectionItems.length === 0) {
+      setMergedPreviewResult(null);
+      replaceMergedPreviewUrls({});
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingPreview(true);
+    (async () => {
+      try {
+        const merged = await exportManager.runCollectionPipeline(collectionItems, store, {
+          format,
+          zipFilename: 'exportino-merged.zip',
+        });
+        if (!cancelled) {
+          setMergedPreviewResult(merged);
+          setDiagnostics(merged.document.diagnostics);
+          replaceMergedPreviewUrls(merged.assetManager.createObjectUrlMap());
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoadingPreview(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, previewScope, collectionItems, format, store, exportManager, replaceMergedPreviewUrls]);
+
+  // Build Current Chat preview from the active ChatGPT tab when Preview -> Current Chat is active
+  const refreshCurrentPreview = useCallback(async () => {
+    if (selectedIds.length === 0) {
+      setCurrentPreviewResult(null);
+      replaceCurrentPreviewUrls({});
+      return;
+    }
+
+    const gen = ++previewGenerationRef.current;
+    setIsLoadingPreview(true);
+    try {
+      const tab = await getActiveBrowserTab();
+      if (!tab?.id) throw new Error('No active ChatGPT tab');
+
+      const res = await sendMessageWithAutoInject(tab, {
+        type: 'EXTRACT_AND_ORGANIZE',
+        selectedMessageIds: selectedIds,
+        format,
+      });
+      if (gen !== previewGenerationRef.current) return;
+
+      if (!res || !res.ok) {
+        throw new Error(res && !res.ok ? res.error : 'Could not build preview');
+      }
+
+      const payload = res as ExtractAndOrganizeResponse;
+      const { result, assetUrlMap } = await buildPipelineResultFromContentResponse(
+        payload,
+        format,
+        'exportino-export.zip'
+      );
+      if (gen !== previewGenerationRef.current) {
+        Object.values(assetUrlMap).forEach((u) => URL.revokeObjectURL(u));
+        return;
+      }
+
+      setCurrentPreviewResult(result);
+      setDiagnostics(result.document.diagnostics);
+      replaceCurrentPreviewUrls(assetUrlMap);
+    } catch (err) {
+      if (gen === previewGenerationRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (gen === previewGenerationRef.current) {
+        setIsLoadingPreview(false);
+      }
+    }
+  }, [selectedIds, format, replaceCurrentPreviewUrls]);
+
+  useEffect(() => {
+    if (activeTab !== 'preview' || previewScope !== 'current') return;
+    void refreshCurrentPreview();
+  }, [activeTab, previewScope, refreshCurrentPreview]);
+
+  const handleTabChange = (nextTab: SidePanelTab) => {
+    setActiveTab(nextTab);
+    if (nextTab === 'preview') {
+      if (selectedIds.length === 0 && collectionItems.length > 0) {
+        setPreviewScope('collection');
+      } else if (selectedIds.length > 0 && collectionItems.length === 0) {
+        setPreviewScope('current');
+      }
+    }
+  };
+
   const handleAddSelectedToCollection = async () => {
     if (selectedIds.length === 0) return;
     setError(null);
@@ -352,6 +550,7 @@ function ChromeSidePanelApp() {
         );
       } else if (result.added.length > 0) {
         setStatusNotice(`Added ${result.added.length} message(s) to collection.`);
+        setPreviewScope('collection');
       } else if (result.skippedDuplicates.length > 0) {
         setStatusNotice('Selected messages are already in your collection.');
       }
@@ -381,18 +580,19 @@ function ChromeSidePanelApp() {
       }
 
       const payload = res as ExtractAndOrganizeResponse;
-      setDiagnostics(payload.document.diagnostics);
+      const { result, assetUrlMap } = await buildPipelineResultFromContentResponse(
+        payload,
+        format,
+        'exportino-export.zip'
+      );
+      setCurrentPreviewResult(result);
+      replaceCurrentPreviewUrls(assetUrlMap);
+      setDiagnostics(result.document.diagnostics);
 
-      const zip = new JSZip();
-      zip.file(payload.primaryFilename, payload.renderedContent);
-      for (const asset of payload.assets) {
-        zip.file(asset.relativePath, base64ToUint8Array(asset.base64), { binary: true });
-      }
-      const blob = await zip.generateAsync({ type: 'blob' });
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(result.packageResult.blob);
       await chrome.downloads.download({
         url,
-        filename: 'exportino-export.zip',
+        filename: result.packageResult.filename,
         saveAs: true,
       });
       setProgress({ stage: 'complete', percent: 100, detail: 'Export downloaded' });
@@ -415,6 +615,8 @@ function ChromeSidePanelApp() {
         zipFilename: 'exportino-merged.zip',
         onProgress: (ev) => setProgress(ev),
       });
+      setMergedPreviewResult(merged);
+      replaceMergedPreviewUrls(merged.assetManager.createObjectUrlMap());
       setDiagnostics(merged.document.diagnostics);
 
       const url = URL.createObjectURL(merged.packageResult.blob);
@@ -431,6 +633,120 @@ function ChromeSidePanelApp() {
       setIsWorking(false);
     }
   };
+
+  const activePreviewResult =
+    previewScope === 'collection' ? mergedPreviewResult : currentPreviewResult;
+  const activePreviewAssetUrls =
+    previewScope === 'collection' ? mergedPreviewUrls : currentPreviewUrls;
+
+  const canDownloadPreview =
+    previewScope === 'collection' ? collectionItems.length > 0 : selectedIds.length > 0;
+
+  const previewSlot = (
+    <div className="flex-1 min-h-0 flex flex-col">
+      {/* Preview Scope & Format Controls */}
+      <div className="px-3 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1 p-0.5 bg-slate-200/70 rounded-md">
+          <button
+            type="button"
+            onClick={() => setPreviewScope('current')}
+            className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap tabular-nums ${
+              previewScope === 'current'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Current ({selectedIds.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setPreviewScope('collection')}
+            className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap tabular-nums ${
+              previewScope === 'collection'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Merged ({collectionItems.length})
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-0.5 p-0.5 bg-slate-200/70 rounded-md">
+            <button
+              type="button"
+              onClick={() => setFormat('markdown')}
+              className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                format === 'markdown'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              MD
+            </button>
+            <button
+              type="button"
+              onClick={() => setFormat('html')}
+              className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                format === 'html'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              HTML
+            </button>
+          </div>
+          {previewScope === 'current' && (
+            <button
+              type="button"
+              onClick={() => void refreshCurrentPreview()}
+              disabled={selectedIds.length === 0 || isLoadingPreview}
+              title="Rebuild document preview"
+              className="p-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 hover:text-slate-900 disabled:opacity-40"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingPreview ? 'animate-spin' : ''}`} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Live Output Inspector */}
+      <div className="flex-1 min-h-0 relative">
+        {isLoadingPreview && !activePreviewResult ? (
+          <div className="py-16 px-6 text-center text-xs text-slate-500">
+            Organizing standalone document preview…
+          </div>
+        ) : (
+          <OutputInspector
+            result={activePreviewResult}
+            previewAssetUrls={activePreviewAssetUrls}
+            fullBleed
+          />
+        )}
+      </div>
+
+      {/* Preview Footer Action */}
+      <div className="p-3 border-t border-slate-200 bg-slate-50">
+        <button
+          type="button"
+          onClick={
+            previewScope === 'collection' ? handleMergeAndExport : handleExportCurrentOnly
+          }
+          disabled={!canDownloadPreview || isWorking}
+          className="w-full py-2 px-3.5 rounded-md bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+        >
+          <Download className="w-3.5 h-3.5 shrink-0" />
+          <span>
+            {isWorking
+              ? 'Packaging ZIP...'
+              : previewScope === 'collection'
+                ? `Export Merged ZIP (${collectionItems.length})`
+                : `Export Current Chat ZIP (${selectedIds.length})`}
+          </span>
+        </button>
+      </div>
+    </div>
+  );
 
   return (
     <SidePanelWorkspace
@@ -456,6 +772,8 @@ function ChromeSidePanelApp() {
       onExportCurrent={handleExportCurrentOnly}
       onMergeAndExport={handleMergeAndExport}
       onRefresh={() => void scanActiveTab(true, true)}
+      activeTab={activeTab}
+      onChangeTab={handleTabChange}
       format={format}
       onChangeFormat={setFormat}
       progress={progress}
@@ -463,6 +781,8 @@ function ChromeSidePanelApp() {
       statusNotice={statusNotice}
       error={error}
       isWorking={isWorking}
+      fullBleed
+      previewContent={previewSlot}
     />
   );
 }

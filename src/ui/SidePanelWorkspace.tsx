@@ -12,7 +12,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import {
   buildCompositeSourceKey,
   type CollectedMessageItem,
@@ -25,7 +25,7 @@ import type {
 } from '../core/model/documentModel';
 import type { OutputFormatId } from '../core/renderers/rendererInterface';
 
-export type SidePanelTab = 'current' | 'collection';
+export type SidePanelTab = 'current' | 'collection' | 'preview';
 
 export interface SidePanelWorkspaceProps {
   conversationId: string;
@@ -52,6 +52,8 @@ export interface SidePanelWorkspaceProps {
   statusNotice?: string | null;
   error?: string | null;
   isWorking?: boolean;
+  fullBleed?: boolean;
+  previewContent?: ReactNode;
 }
 
 function summarizeFeatures(f: ContentFeatureCounts): string[] {
@@ -91,6 +93,8 @@ export function SidePanelWorkspace({
   statusNotice,
   error,
   isWorking = false,
+  fullBleed = false,
+  previewContent,
 }: SidePanelWorkspaceProps) {
   const [internalTab, setInternalTab] = useState<SidePanelTab>('current');
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -146,7 +150,13 @@ export function SidePanelWorkspace({
   };
 
   return (
-    <div className="flex flex-col h-full bg-white border border-slate-200 rounded-lg overflow-hidden">
+    <div
+      className={
+        fullBleed
+          ? 'flex flex-col h-full bg-white overflow-hidden'
+          : 'flex flex-col h-full bg-white border border-slate-200 rounded-lg overflow-hidden'
+      }
+    >
       {/* Side Panel Header */}
       <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2">
         <div className="min-w-0">
@@ -208,6 +218,19 @@ export function SidePanelWorkspace({
           >
             Collection ({collectionItems.length})
           </button>
+          {previewContent !== undefined && (
+            <button
+              type="button"
+              onClick={() => setTab('preview')}
+              className={`flex-1 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                tab === 'preview'
+                  ? 'bg-white text-slate-950 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Preview
+            </button>
+          )}
         </div>
       </div>
 
@@ -629,6 +652,11 @@ export function SidePanelWorkspace({
             </button>
           </div>
         </>
+      )}
+
+      {/* TAB 3: LIVE STANDALONE DOCUMENT PREVIEW (used in Chrome Side Panel) */}
+      {tab === 'preview' && previewContent !== undefined && (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{previewContent}</div>
       )}
     </div>
   );

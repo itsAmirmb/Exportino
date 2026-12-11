@@ -24,8 +24,7 @@ const MANIFEST_JSON = `{
     "http://*/*"
   ],
   "action": {
-    "default_popup": "popup.html",
-    "default_title": "Exportino"
+    "default_title": "Open Exportino Side Panel"
   },
   "side_panel": {
     "default_path": "sidepanel.html"
@@ -78,7 +77,7 @@ export function ExtensionPackageView() {
           '  2. Open chrome://extensions in Google Chrome.',
           '  3. Enable Developer Mode (top right).',
           '  4. Click "Load unpacked" and select the built `dist` directory.',
-          '  5. Open https://chatgpt.com and open the Exportino Side Panel from Chrome’s side panel menu.',
+          '  5. Click the Exportino extension icon in Chrome’s toolbar to open the persistent Side Panel alongside ChatGPT.',
         ].join('\n')
       );
 
@@ -174,7 +173,7 @@ export function ExtensionPackageView() {
                 Click <strong className="text-slate-800">Load unpacked</strong> and select the built <code className="font-mono text-slate-800">dist</code> folder.
               </li>
               <li>
-                Open any ChatGPT conversation, open the <strong className="text-slate-800">Exportino</strong> side panel, collect messages across conversations, and click <strong className="text-slate-800">Merge &amp; Export ZIP</strong>.
+                Click the <strong className="text-slate-800">Exportino</strong> icon in Chrome’s toolbar to open the persistent side panel alongside ChatGPT, collect messages across conversations, preview the standalone document, and click <strong className="text-slate-800">Merge &amp; Export ZIP</strong>.
               </li>
             </ol>
           </div>

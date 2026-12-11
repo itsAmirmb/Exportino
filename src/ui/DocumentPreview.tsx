@@ -16,7 +16,7 @@ export function DocumentPreview({ document: doc, previewAssetUrls }: DocumentPre
   if (!doc || (doc.sections.length === 0 && !doc.title)) {
     return (
       <div className="py-16 px-6 text-center text-sm text-slate-500">
-        Select one or more messages in the extension popup to preview the standalone document.
+        Select one or more messages to preview the standalone document.
       </div>
     );
   }

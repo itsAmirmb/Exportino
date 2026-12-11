@@ -4,8 +4,6 @@ import {
   type ExtensionResponse,
 } from './protocol';
 
-const CHATGPT_ORIGINS = ['https://chatgpt.com', 'https://chat.openai.com'];
-
 const OPENAI_CREDENTIAL_HOSTS = [
   'chatgpt.com',
   'chat.openai.com',
@@ -124,19 +122,23 @@ async function fetchAssetBytesResilient(url: string): Promise<{
   throw new Error(lastError);
 }
 
-chrome.tabs.onUpdated.addListener(async (tabId, _info, tab) => {
-  if (!tab.url || !chrome.sidePanel) return;
-  try {
-    const url = new URL(tab.url);
-    const isChatGpt = CHATGPT_ORIGINS.includes(url.origin);
-    await chrome.sidePanel.setOptions({
-      tabId,
-      path: 'sidepanel.html',
-      enabled: isChatGpt,
+function configureSidePanelBehavior(): void {
+  if (!chrome.sidePanel?.setPanelBehavior) return;
+  chrome.sidePanel
+    .setPanelBehavior({ openPanelOnActionClick: true })
+    .catch(() => {
+      // Ignore if sidePanel API is unavailable in the current browser version
     });
-  } catch {
-    // Ignore non-standard internal chrome:// URLs
-  }
+}
+
+configureSidePanelBehavior();
+
+chrome.runtime.onInstalled.addListener(() => {
+  configureSidePanelBehavior();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  configureSidePanelBehavior();
 });
 
 chrome.runtime.onMessage.addListener(

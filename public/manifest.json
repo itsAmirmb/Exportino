@@ -20,8 +20,7 @@
     "http://*/*"
   ],
   "action": {
-    "default_popup": "popup.html",
-    "default_title": "Exportino"
+    "default_title": "Open Exportino Side Panel"
   },
   "side_panel": {
     "default_path": "sidepanel.html"

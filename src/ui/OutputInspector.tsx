@@ -8,6 +8,7 @@ type InspectorTab = 'document' | 'source' | 'ast' | 'package';
 interface OutputInspectorProps {
   result: PipelineRunResult | null;
   previewAssetUrls: Record<string, string>;
+  fullBleed?: boolean;
 }
 
 function formatBytes(bytes: number): string {
@@ -16,7 +17,11 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function OutputInspector({ result, previewAssetUrls }: OutputInspectorProps) {
+export function OutputInspector({
+  result,
+  previewAssetUrls,
+  fullBleed = false,
+}: OutputInspectorProps) {
   const [tab, setTab] = useState<InspectorTab>('document');
   const [copied, setCopied] = useState(false);
 
@@ -36,10 +41,16 @@ export function OutputInspector({ result, previewAssetUrls }: OutputInspectorPro
     doc?.diagnostics.filter((d) => d.severity === 'warning' || d.severity === 'error').length ?? 0;
 
   return (
-    <div className="flex flex-col h-full bg-white border border-slate-200 rounded-lg overflow-hidden">
+    <div
+      className={
+        fullBleed
+          ? 'flex flex-col h-full bg-white overflow-hidden'
+          : 'flex flex-col h-full bg-white border border-slate-200 rounded-lg overflow-hidden'
+      }
+    >
       {/* Segmented Inspector Toolbar */}
-      <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-md">
+      <div className="px-3 py-2 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2 overflow-x-auto thin-scroll">
+        <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-md shrink-0">
           {(
             [
               { id: 'document', label: 'Document' },
@@ -114,7 +125,7 @@ export function OutputInspector({ result, previewAssetUrls }: OutputInspectorPro
                   <p className="text-xs text-slate-500 mb-3">
                     Deterministic classification and structural transformations applied before format rendering.
                   </p>
-                  <div className="border border-slate-200 rounded-md overflow-hidden">
+                  <div className="border border-slate-200 rounded-md overflow-x-auto">
                     <table className="w-full text-xs border-collapse">
                       <thead>
                         <tr className="bg-slate-50 border-b border-slate-200 text-left text-slate-600">
@@ -180,7 +191,7 @@ export function OutputInspector({ result, previewAssetUrls }: OutputInspectorPro
                     Minimal archive layout containing only the standalone document and preserved original binary assets.
                   </p>
 
-                  <div className="border border-slate-200 rounded-md overflow-hidden">
+                  <div className="border border-slate-200 rounded-md overflow-x-auto">
                     <table className="w-full text-xs border-collapse">
                       <thead>
                         <tr className="bg-slate-50 border-b border-slate-200 text-left text-slate-600">
