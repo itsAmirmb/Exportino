@@ -24,14 +24,33 @@ function ChromePopupShell() {
   const scanActiveTab = async () => {
     setError(null);
     try {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const [focused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      const tab =
+        focused?.id
+          ? focused
+          : (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
       if (!tab?.id) {
         setError('No active browser tab found.');
         return;
       }
-      const res = await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(tab.id, {
-        type: 'SCAN_CONVERSATION',
-      });
+      let res: ExtensionResponse;
+      try {
+        res = await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(tab.id, {
+          type: 'SCAN_CONVERSATION',
+        });
+      } catch {
+        if (tab.url && /^https:\/\/(chatgpt\.com|chat\.openai\.com)\//i.test(tab.url) && chrome.scripting) {
+          await chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            files: ['content.js'],
+          });
+          res = await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(tab.id, {
+            type: 'SCAN_CONVERSATION',
+          });
+        } else {
+          throw new Error('Not a ChatGPT page');
+        }
+      }
       if (!res || !res.ok) {
         setError(
           res && !res.ok

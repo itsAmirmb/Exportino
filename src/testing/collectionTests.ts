@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import { extractMessagesForCollection } from '../core/collection/collectionExtractor';
 import { CollectionStore } from '../core/collection/collectionStore';
+import { MessageDetector } from '../core/dom/messageDetector';
 import { computeSha256Hex } from '../core/packaging/assetManager';
 import { ExportManager } from '../core/packaging/exportManager';
 import { CONVERSATION_FIXTURES, type ConversationFixture } from './fixtures';
@@ -30,19 +31,12 @@ function getFixtureById(id: string): ConversationFixture {
 
 /**
  * Automated end-to-end tests covering all Persistent Side Panel & Multi-Conversation
- * Collection acceptance criteria:
- * - Multi-conversation collection & navigation persistence
- * - Persistence across Side Panel close & reopen (real IndexedDB reload)
- * - Adding, removing, and orphaned asset cleanup
- * - Duplicate prevention via internal composite keys
- * - Custom message ordering & reordering
- * - Related vs. unrelated multi-source merging & conflicting information preservation
- * - Binary asset collision remapping, SHA-256 verification, & citation renumbering
- * - Format-independent HTML & Markdown rendering on unified document
+ * Collection acceptance criteria plus modern ChatGPT DOM structure detection.
  */
 export async function runMultiConversationTests(): Promise<FixtureTestResult[]> {
   const results: FixtureTestResult[] = [];
 
+  results.push(await testModernChatGptDomDetection());
   results.push(await testPersistenceCloseReopenAndDuplicates());
   results.push(await testOrderingRemovalAndUnrelatedMerge());
   results.push(await testRelatedSourcesAndConflictPreservation());
@@ -425,3 +419,139 @@ async function testMultiSourceRichAssetsAndCitations(): Promise<FixtureTestResul
     zipSizeBytes: zipSize,
   };
 }
+
+async function testModernChatGptDomDetection(): Promise<FixtureTestResult> {
+  const start = performance.now();
+  const assertions: AssertionResult[] = [];
+  const hosts: HTMLDivElement[] = [];
+  let zipSize = 0;
+
+  try {
+    const detector = new MessageDetector();
+    const exportManager = new ExportManager();
+
+    // Variant A: Modern ChatGPT <section data-turn="user|assistant" data-turn-id="...">
+    // WITHOUT data-message-author-role or data-message-id, WITH hidden speaker headings
+    const modernSectionDom = `
+      <main data-conversation-title="Modern DOM Structure">
+        <section data-testid="conversation-turn-1" data-turn="user" data-turn-id="turn-u-1">
+          <h5 class="sr-only">You said:</h5>
+          <div class="whitespace-pre-wrap">Explain zero-copy networking.</div>
+          <div role="toolbar"><button data-testid="copy-turn-action-button">Copy</button></div>
+        </section>
+        <section data-testid="conversation-turn-2" data-turn="assistant" data-turn-id="turn-a-1">
+          <h6 class="sr-only">ChatGPT said:</h6>
+          <div class="markdown prose">
+            <p>Zero-copy networking transfers packet buffers directly between kernel space and network interface cards without redundant CPU memory copies.</p>
+          </div>
+          <div role="toolbar"><button data-testid="good-response-turn-action-button">Good</button></div>
+        </section>
+      </main>
+    `;
+    const h1 = mountHtmlFixture(modernSectionDom);
+    hosts.push(h1);
+    const detectedModern = detector.detectMessages(h1);
+    const modernIdsUnique = new Set(detectedModern.map((m) => m.id).filter(Boolean)).size === 2;
+    const modernRolesCorrect =
+      detectedModern.length === 2 &&
+      detectedModern[0].role === 'user' &&
+      detectedModern[1].role === 'assistant';
+    const noSpeakerLabelsInPreview =
+      !detectedModern[0]?.previewText.includes('You said:') &&
+      !detectedModern[1]?.previewText.includes('ChatGPT said:');
+
+    assertions.push({
+      name: 'Modern <section data-turn> detection & stable IDs',
+      passed: modernRolesCorrect && modernIdsUnique && noSpeakerLabelsInPreview,
+      detail: `Detected ${detectedModern.length} messages (${detectedModern.map((m) => `${m.role}:${m.id}`).join(', ')}) with speaker chrome stripped.`,
+    });
+
+    const modernExport = await exportManager.runPipeline(h1, {
+      selectedMessageIds: detectedModern.map((m) => m.id),
+      format: 'markdown',
+    });
+    zipSize = modernExport.packageResult.totalBytes;
+    const mdClean =
+      modernExport.rendered.content.includes('Zero-copy networking') &&
+      !modernExport.rendered.content.includes('You said:') &&
+      !modernExport.rendered.content.includes('ChatGPT said:');
+    assertions.push({
+      name: 'Extraction & export from modern <section data-turn> DOM',
+      passed: mdClean,
+      detail: 'Extracted and rendered standalone Markdown cleanly from modern ChatGPT turn markup.',
+    });
+
+    // Variant B: <section data-testid="conversation-turn-*"> WITHOUT data-turn OR data-message-id
+    // (Tests fallback ID generation fixing empty el.id bug + sr-only speaker role inference)
+    const fallbackTurnDom = `
+      <main>
+        <section data-testid="conversation-turn-1">
+          <h5>You said:</h5>
+          <div class="whitespace-pre-wrap">What is eBPF?</div>
+        </section>
+        <section data-testid="conversation-turn-2">
+          <h6>ChatGPT said:</h6>
+          <div class="markdown"><p>eBPF executes sandboxed bytecode inside the Linux kernel for observability and packet filtering.</p></div>
+        </section>
+      </main>
+    `;
+    const h2 = mountHtmlFixture(fallbackTurnDom);
+    hosts.push(h2);
+    const detectedFallback = detector.detectMessages(h2);
+    const fallbackOk =
+      detectedFallback.length === 2 &&
+      detectedFallback[0].role === 'user' &&
+      detectedFallback[1].role === 'assistant' &&
+      detectedFallback.every((m) => m.id.length > 0) &&
+      detectedFallback[0].id !== detectedFallback[1].id;
+
+    assertions.push({
+      name: 'Fallback conversation-turn detection (no data-message-id)',
+      passed: fallbackOk,
+      detail: `Detected ${detectedFallback.length} turns with unique non-empty IDs (${detectedFallback.map((m) => m.id).join(', ')}).`,
+    });
+
+    // Variant C: Nested turn wrapper containing inner [data-message-author-role] (no duplicate detection)
+    const nestedDom = `
+      <main>
+        <article data-testid="conversation-turn-1" data-turn="user">
+          <div data-message-author-role="user" data-message-id="nested-u1">
+            <div class="whitespace-pre-wrap">First message</div>
+          </div>
+        </article>
+        <article data-testid="conversation-turn-2" data-turn="assistant">
+          <div data-message-author-role="assistant" data-message-id="nested-a1">
+            <div class="markdown"><p>Second message</p></div>
+          </div>
+        </article>
+      </main>
+    `;
+    const h3 = mountHtmlFixture(nestedDom);
+    hosts.push(h3);
+    const detectedNested = detector.detectMessages(h3);
+    const nestedOk =
+      detectedNested.length === 2 &&
+      detectedNested[0].id === 'nested-u1' &&
+      detectedNested[1].id === 'nested-a1';
+    assertions.push({
+      name: 'Nested wrapper deduplication & DOM order',
+      passed: nestedOk,
+      detail: `Detected exact count (${detectedNested.length}) without duplicating outer turn wrappers.`,
+    });
+  } finally {
+    hosts.forEach((h) => document.body.removeChild(h));
+  }
+
+  return {
+    fixtureId: 'modern-chatgpt-dom-detection',
+    fixtureName: 'MC-00. Modern ChatGPT DOM & Fallback Detection',
+    category: 'DOM detection',
+    passed: assertions.every((a) => a.passed),
+    durationMs: Math.round(performance.now() - start),
+    assertions,
+    warningCount: 0,
+    assetCount: 0,
+    zipSizeBytes: zipSize,
+  };
+}
+

@@ -34,7 +34,7 @@ export function TestSuiteView({ onOpenFixtureInWorkbench }: TestSuiteViewProps) 
     0
   );
   const totalDuration = results.reduce((sum, r) => sum + r.durationMs, 0);
-  const totalSuites = CONVERSATION_FIXTURES.length + 4;
+  const totalSuites = CONVERSATION_FIXTURES.length + 5;
 
   return (
     <div className="max-w-6xl mx-auto px-6 py-8 space-y-6">

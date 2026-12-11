@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import JSZip from 'jszip';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { CollectionStore } from '../core/collection/collectionStore';
 import type {
@@ -16,13 +17,45 @@ import '../index.css';
 import { SidePanelWorkspace } from '../ui/SidePanelWorkspace';
 import {
   base64ToUint8Array,
+  type ConversationChangedNotification,
   type ExtensionRequest,
   type ExtensionResponse,
   type ExtractAndOrganizeResponse,
   type ExtractForCollectionResponse,
   type ScanConversationResponse,
 } from './protocol';
-import JSZip from 'jszip';
+
+const CHATGPT_URL_PATTERN = /^https:\/\/(chatgpt\.com|chat\.openai\.com)\//i;
+
+async function getActiveBrowserTab(): Promise<chrome.tabs.Tab | null> {
+  const [focused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (focused?.id) return focused;
+  const [current] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return current?.id ? current : null;
+}
+
+async function sendMessageWithAutoInject(
+  tab: chrome.tabs.Tab,
+  request: ExtensionRequest
+): Promise<ExtensionResponse> {
+  if (!tab.id) {
+    throw new Error('No active browser tab found.');
+  }
+  try {
+    return await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(tab.id, request);
+  } catch (firstError) {
+    // If the ChatGPT tab was already open before extension install/reload,
+    // inject content.js once and retry.
+    if (tab.url && CHATGPT_URL_PATTERN.test(tab.url) && chrome.scripting) {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: ['content.js'],
+      });
+      return await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(tab.id, request);
+    }
+    throw firstError;
+  }
+}
 
 function ChromeSidePanelApp() {
   const store = useMemo(() => new CollectionStore(), []);
@@ -40,76 +73,167 @@ function ChromeSidePanelApp() {
   const [error, setError] = useState<string | null>(null);
   const [isWorking, setIsWorking] = useState(false);
 
+  const activeTabIdRef = useRef<number | null>(null);
+  const lastConversationIdRef = useRef<string | null>(null);
+  const retryTimersRef = useRef<number[]>([]);
+
+  const clearPendingRetries = useCallback(() => {
+    for (const timer of retryTimersRef.current) {
+      window.clearTimeout(timer);
+    }
+    retryTimersRef.current = [];
+  }, []);
+
   const loadCollection = useCallback(async () => {
     const items = await store.loadAll();
     setCollectionItems(items);
   }, [store]);
 
-  const scanActiveTab = useCallback(async () => {
-    setError(null);
-    try {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (!tab?.id) {
-        setMessages([]);
-        setSelectedIds([]);
-        setError('No active browser tab found.');
-        return;
-      }
-      const res = await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(tab.id, {
-        type: 'SCAN_CONVERSATION',
-      });
-      if (!res || !res.ok) {
-        setMessages([]);
-        setSelectedIds([]);
-        setError(
-          res && !res.ok
-            ? res.error
-            : 'Open a ChatGPT conversation on chatgpt.com to select messages.'
-        );
-        return;
-      }
-      const scan = res as ScanConversationResponse;
+  const applyScanSnapshot = useCallback(
+    (scan: {
+      conversationId: string;
+      conversationTitle: string | null;
+      messages: DetectedMessageSummary[];
+    }) => {
+      const conversationChanged = lastConversationIdRef.current !== scan.conversationId;
+      lastConversationIdRef.current = scan.conversationId;
+
       setConversationId(scan.conversationId);
       setConversationTitle(scan.conversationTitle);
       setMessages(scan.messages);
-      setSelectedIds([]);
-    } catch {
-      setMessages([]);
-      setSelectedIds([]);
-      setError('Navigate to a ChatGPT conversation tab to scan messages.');
-    }
-  }, []);
+
+      if (conversationChanged) {
+        setSelectedIds([]);
+      } else {
+        const validIds = new Set(scan.messages.map((m) => m.id));
+        setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
+      }
+    },
+    []
+  );
+
+  const scanActiveTab = useCallback(
+    async (allowHydrationRetry = true) => {
+      clearPendingRetries();
+      setError(null);
+      try {
+        const tab = await getActiveBrowserTab();
+        if (!tab?.id) {
+          activeTabIdRef.current = null;
+          setMessages([]);
+          setSelectedIds([]);
+          setError('No active browser tab found.');
+          return;
+        }
+        activeTabIdRef.current = tab.id;
+
+        if (tab.url && !CHATGPT_URL_PATTERN.test(tab.url)) {
+          setMessages([]);
+          setSelectedIds([]);
+          setConversationTitle(null);
+          setError('Open a ChatGPT conversation on chatgpt.com to select messages.');
+          return;
+        }
+
+        const res = await sendMessageWithAutoInject(tab, {
+          type: 'SCAN_CONVERSATION',
+        });
+
+        if (!res || !res.ok) {
+          setMessages([]);
+          setSelectedIds([]);
+          setError(
+            res && !res.ok
+              ? res.error
+              : 'Open a ChatGPT conversation on chatgpt.com to select messages.'
+          );
+          return;
+        }
+
+        const scan = res as ScanConversationResponse;
+        applyScanSnapshot(scan);
+
+        // ChatGPT SPA renders messages asynchronously after URL changes.
+        // If 0 messages were found on an active thread URL, retry briefly while React hydrates.
+        if (allowHydrationRetry && scan.messages.length === 0) {
+          const t1 = window.setTimeout(() => {
+            void scanActiveTab(false);
+          }, 700);
+          const t2 = window.setTimeout(() => {
+            void scanActiveTab(false);
+          }, 1800);
+          retryTimersRef.current = [t1, t2];
+        }
+      } catch {
+        setMessages([]);
+        setSelectedIds([]);
+        setError('Navigate to a ChatGPT conversation tab and refresh to scan messages.');
+      }
+    },
+    [applyScanSnapshot, clearPendingRetries]
+  );
 
   useEffect(() => {
     void loadCollection();
-    void scanActiveTab();
+    void scanActiveTab(true);
 
     const unsubStore = store.subscribe(() => {
       void loadCollection();
     });
 
     const handleTabActivated = () => {
-      void scanActiveTab();
+      void scanActiveTab(true);
     };
+
     const handleTabUpdated = (
-      _tabId: number,
-      changeInfo: { status?: string; url?: string }
+      tabId: number,
+      changeInfo: { status?: string; url?: string; title?: string }
     ) => {
-      if (changeInfo.status === 'complete' || changeInfo.url) {
-        void scanActiveTab();
+      if (activeTabIdRef.current !== null && tabId !== activeTabIdRef.current) {
+        return;
+      }
+      if (changeInfo.status === 'complete' || changeInfo.url || changeInfo.title) {
+        void scanActiveTab(true);
+      }
+    };
+
+    const handleRuntimeMessage = (
+      message: unknown,
+      sender: chrome.runtime.MessageSender
+    ) => {
+      const maybeNotif = message as Partial<ConversationChangedNotification> | null;
+      if (maybeNotif?.type !== 'CONVERSATION_CHANGED') return;
+      if (
+        activeTabIdRef.current !== null &&
+        sender.tab?.id !== undefined &&
+        sender.tab.id !== activeTabIdRef.current
+      ) {
+        return;
+      }
+      if (Array.isArray(maybeNotif.messages) && typeof maybeNotif.conversationId === 'string') {
+        clearPendingRetries();
+        setError(null);
+        applyScanSnapshot({
+          conversationId: maybeNotif.conversationId,
+          conversationTitle: maybeNotif.conversationTitle ?? null,
+          messages: maybeNotif.messages,
+        });
       }
     };
 
     chrome.tabs.onActivated.addListener(handleTabActivated);
     chrome.tabs.onUpdated.addListener(handleTabUpdated);
+    chrome.runtime.onMessage.addListener(handleRuntimeMessage);
 
     return () => {
+      clearPendingRetries();
       unsubStore();
       store.dispose();
       chrome.tabs.onActivated.removeListener(handleTabActivated);
       chrome.tabs.onUpdated.removeListener(handleTabUpdated);
+      chrome.runtime.onMessage.removeListener(handleRuntimeMessage);
     };
-  }, [loadCollection, scanActiveTab, store]);
+  }, [applyScanSnapshot, clearPendingRetries, loadCollection, scanActiveTab, store]);
 
   const handleAddSelectedToCollection = async () => {
     if (selectedIds.length === 0) return;
@@ -117,10 +241,10 @@ function ChromeSidePanelApp() {
     setStatusNotice(null);
     setIsWorking(true);
     try {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const tab = await getActiveBrowserTab();
       if (!tab?.id) throw new Error('No active ChatGPT tab');
 
-      const res = await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(tab.id, {
+      const res = await sendMessageWithAutoInject(tab, {
         type: 'EXTRACT_FOR_COLLECTION',
         selectedMessageIds: selectedIds,
       });
@@ -170,10 +294,10 @@ function ChromeSidePanelApp() {
     setIsWorking(true);
     setProgress({ stage: 'extracting', percent: 30, detail: 'Extracting current conversation' });
     try {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const tab = await getActiveBrowserTab();
       if (!tab?.id) throw new Error('No active ChatGPT tab');
 
-      const res = await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(tab.id, {
+      const res = await sendMessageWithAutoInject(tab, {
         type: 'EXTRACT_AND_ORGANIZE',
         selectedMessageIds: selectedIds,
         format,
@@ -257,7 +381,7 @@ function ChromeSidePanelApp() {
       }}
       onExportCurrent={handleExportCurrentOnly}
       onMergeAndExport={handleMergeAndExport}
-      onRefresh={scanActiveTab}
+      onRefresh={() => void scanActiveTab(true)}
       format={format}
       onChangeFormat={setFormat}
       progress={progress}

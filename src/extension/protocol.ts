@@ -79,6 +79,14 @@ export interface FetchAssetBytesResponse {
   mimeType?: string;
 }
 
+export interface ConversationChangedNotification {
+  type: 'CONVERSATION_CHANGED';
+  conversationId: string;
+  conversationTitle: string | null;
+  conversationUrl: string;
+  messages: DetectedMessageSummary[];
+}
+
 export interface ExtensionErrorResponse {
   ok: false;
   error: string;
