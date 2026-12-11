@@ -1,0 +1,129 @@
+import { ChatGptDomAdapter } from '../dom/domAdapter';
+import { DiagnosticsCollector } from '../model/diagnostics';
+import type {
+  ExtractedMessage,
+  ExtractionProgressEvent,
+  ReferenceEntry,
+} from '../model/documentModel';
+import { AssetManager } from '../packaging/assetManager';
+import { LinkExtractor } from './linkExtractor';
+import { TextExtractor } from './textExtractor';
+
+export interface ExtractionResult {
+  conversationTitle: string | null;
+  messages: ExtractedMessage[];
+  references: ReferenceEntry[];
+  assetManager: AssetManager;
+  diagnostics: DiagnosticsCollector;
+}
+
+export interface ExtractionOptions {
+  selectedMessageIds: string[];
+  assetManager?: AssetManager;
+  diagnostics?: DiagnosticsCollector;
+  onProgress?: (event: ExtractionProgressEvent) => void;
+}
+
+export class ContentExtractionEngine {
+  private adapter: ChatGptDomAdapter;
+  private textExtractor: TextExtractor;
+
+  constructor(adapter: ChatGptDomAdapter = new ChatGptDomAdapter()) {
+    this.adapter = adapter;
+    this.textExtractor = new TextExtractor();
+  }
+
+  public async extract(
+    root: ParentNode,
+    options: ExtractionOptions
+  ): Promise<ExtractionResult> {
+    const assetManager = options.assetManager ?? new AssetManager();
+    const diagnostics = options.diagnostics ?? new DiagnosticsCollector();
+    const linkExtractor = new LinkExtractor();
+    const allReferences: ReferenceEntry[] = [];
+
+    options.onProgress?.({
+      stage: 'detecting',
+      percent: 10,
+      detail: 'Locating selected messages in ChatGPT DOM',
+    });
+
+    const conversationTitle = this.adapter.getConversationTitle(root);
+    const allNodes = this.adapter.getMessageNodes(root);
+    const selectedSet = new Set(options.selectedMessageIds);
+    const targetNodes = allNodes.filter((n) => selectedSet.has(n.id));
+
+    const extractedMessages: ExtractedMessage[] = [];
+
+    for (let i = 0; i < targetNodes.length; i++) {
+      const node = targetNodes[i];
+      const progressPercent = 15 + Math.round(((i + 1) / Math.max(targetNodes.length, 1)) * 50);
+      options.onProgress?.({
+        stage: 'extracting',
+        percent: progressPercent,
+        detail: `Extracting message ${i + 1} of ${targetNodes.length}`,
+      });
+
+      const msgRefs: ReferenceEntry[] = [];
+      const diagBefore = diagnostics.getAll().length;
+
+      const blocks = await this.textExtractor.extractBlocks(node.contentRoot, {
+        messageId: node.id,
+        role: node.role,
+        adapter: this.adapter,
+        assetManager,
+        diagnostics,
+        references: msgRefs,
+        linkExtractor,
+      });
+
+      const diagAfter = diagnostics.getAll().length;
+      const hadErrorOrWarning = diagnostics
+        .getAll()
+        .slice(diagBefore, diagAfter)
+        .some((d) => d.severity === 'warning' || d.severity === 'error');
+
+      if (hadErrorOrWarning) {
+        diagnostics.info(
+          'MESSAGE_PARTIALLY_EXTRACTED',
+          `Message #${node.index + 1} extracted with ${diagAfter - diagBefore} fidelity warning(s); best available representations preserved.`,
+          { messageId: node.id }
+        );
+      }
+
+      for (const ref of msgRefs) {
+        if (!allReferences.some((r) => r.id === ref.id)) {
+          allReferences.push(ref);
+        }
+      }
+
+      const clone = node.contentRoot.cloneNode(true) as HTMLElement;
+      clone.querySelectorAll('button, [data-chatgpt-chrome], .sr-only, annotation').forEach((n) => n.remove());
+      const rawText = (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+
+      extractedMessages.push({
+        id: node.id,
+        index: node.index,
+        role: node.role,
+        rawText,
+        blocks,
+        references: msgRefs,
+        incomplete: hadErrorOrWarning,
+      });
+    }
+
+    options.onProgress?.({
+      stage: 'resolving_assets',
+      percent: 70,
+      detail: `Preserved ${assetManager.getAllAssets().length} local asset(s)`,
+    });
+
+    return {
+      conversationTitle,
+      messages: extractedMessages,
+      references: allReferences,
+      assetManager,
+      diagnostics,
+    };
+  }
+}

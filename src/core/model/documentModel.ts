@@ -1,0 +1,316 @@
+import type { DiagnosticItem } from './diagnostics';
+
+export type MessageRole = 'user' | 'assistant' | 'unknown';
+
+export type TableAlignment = 'left' | 'center' | 'right' | null;
+
+export type AssetCategory = 'images' | 'diagrams' | 'charts';
+
+export type ImageOrigin = 'uploaded' | 'generated' | 'embedded' | 'response';
+
+export type DiagramKind =
+  | 'mermaid'
+  | 'svg'
+  | 'flowchart'
+  | 'sequence'
+  | 'architecture'
+  | 'unknown';
+
+// ─── Inline Semantic Nodes ───────────────────────────────────────────────────
+
+export interface TextNode {
+  type: 'text';
+  value: string;
+}
+
+export interface StrongNode {
+  type: 'strong';
+  children: InlineNode[];
+}
+
+export interface EmphasisNode {
+  type: 'emphasis';
+  children: InlineNode[];
+}
+
+export interface UnderlineNode {
+  type: 'underline';
+  children: InlineNode[];
+}
+
+export interface StrikethroughNode {
+  type: 'strikethrough';
+  children: InlineNode[];
+}
+
+export interface InlineCodeNode {
+  type: 'inlineCode';
+  value: string;
+}
+
+export interface InlineMathNode {
+  type: 'inlineMath';
+  latex: string;
+  fallbackText?: string;
+  degraded?: boolean;
+}
+
+export interface LinkNode {
+  type: 'link';
+  url: string;
+  title?: string;
+  children: InlineNode[];
+  isCitation?: boolean;
+  referenceId?: string;
+}
+
+export interface FootnoteRefNode {
+  type: 'footnoteRef';
+  id: string;
+  label: string;
+}
+
+export interface LineBreakNode {
+  type: 'lineBreak';
+}
+
+export type InlineNode =
+  | TextNode
+  | StrongNode
+  | EmphasisNode
+  | UnderlineNode
+  | StrikethroughNode
+  | InlineCodeNode
+  | InlineMathNode
+  | LinkNode
+  | FootnoteRefNode
+  | LineBreakNode;
+
+// ─── Block Semantic Nodes ────────────────────────────────────────────────────
+
+export interface HeadingBlockNode {
+  type: 'heading';
+  level: 1 | 2 | 3 | 4 | 5 | 6;
+  children: InlineNode[];
+}
+
+export interface ParagraphBlockNode {
+  type: 'paragraph';
+  children: InlineNode[];
+}
+
+export interface ListItemNode {
+  blocks: BlockNode[];
+}
+
+export interface ListBlockNode {
+  type: 'list';
+  ordered: boolean;
+  start?: number;
+  items: ListItemNode[];
+}
+
+export interface BlockquoteBlockNode {
+  type: 'blockquote';
+  children: BlockNode[];
+}
+
+export interface HorizontalRuleBlockNode {
+  type: 'horizontalRule';
+}
+
+export interface CodeBlockNode {
+  type: 'codeBlock';
+  language: string | null;
+  code: string;
+  filename?: string;
+}
+
+export interface MathBlockNode {
+  type: 'mathBlock';
+  latex: string;
+  fallbackText?: string;
+  degraded?: boolean;
+}
+
+export interface TableCellNode {
+  children: InlineNode[];
+}
+
+export interface TableBlockNode {
+  type: 'table';
+  headers: TableCellNode[];
+  alignments: TableAlignment[];
+  rows: TableCellNode[][];
+}
+
+export interface ImageBlockNode {
+  type: 'image';
+  assetId: string | null;
+  relativePath?: string;
+  alt: string;
+  caption?: string;
+  origin: ImageOrigin;
+  originalUrl?: string;
+  width?: number;
+  height?: number;
+  status: 'preserved' | 'unavailable';
+  warningMessage?: string;
+}
+
+export interface DiagramBlockNode {
+  type: 'diagram';
+  diagramType: DiagramKind;
+  source?: string;
+  assetId: string | null;
+  relativePath?: string;
+  fallbackAssetId?: string | null;
+  fallbackRelativePath?: string;
+  caption?: string;
+  status: 'preserved' | 'fallback_only' | 'unavailable';
+  warningMessage?: string;
+}
+
+export interface ChartBlockNode {
+  type: 'chart';
+  title?: string;
+  assetId: string | null;
+  relativePath?: string;
+  dataTable?: TableBlockNode;
+  specJson?: string;
+  status: 'preserved' | 'fallback_only' | 'unavailable';
+  warningMessage?: string;
+}
+
+export interface PlaceholderBlockNode {
+  type: 'placeholder';
+  originalType: string;
+  reason: string;
+  diagnosticId?: string;
+}
+
+export type BlockNode =
+  | HeadingBlockNode
+  | ParagraphBlockNode
+  | ListBlockNode
+  | BlockquoteBlockNode
+  | HorizontalRuleBlockNode
+  | CodeBlockNode
+  | MathBlockNode
+  | TableBlockNode
+  | ImageBlockNode
+  | DiagramBlockNode
+  | ChartBlockNode
+  | PlaceholderBlockNode;
+
+// ─── References & Assets ─────────────────────────────────────────────────────
+
+export interface ReferenceEntry {
+  id: string;
+  label: string;
+  url: string;
+  title?: string;
+}
+
+export interface AssetMetadata {
+  id: string;
+  category: AssetCategory;
+  filename: string;
+  relativePath: string;
+  mimeType: string;
+  byteLength: number;
+  sha256: string;
+  originUrl?: string;
+  description?: string;
+}
+
+// ─── Message Detection & Extraction Intermediate Model ───────────────────────
+
+export interface ContentFeatureCounts {
+  headings: number;
+  math: number;
+  tables: number;
+  codeBlocks: number;
+  images: number;
+  diagrams: number;
+  charts: number;
+  links: number;
+}
+
+export interface DetectedMessageSummary {
+  id: string;
+  index: number;
+  role: MessageRole;
+  previewText: string;
+  wordCount: number;
+  features: ContentFeatureCounts;
+  hasPotentialIssues: boolean;
+}
+
+export interface ExtractedMessage {
+  id: string;
+  index: number;
+  role: MessageRole;
+  rawText: string;
+  blocks: BlockNode[];
+  references: ReferenceEntry[];
+  incomplete: boolean;
+}
+
+// ─── Semantic Document Model (Format-Independent Output of Organizer) ────────
+
+export type MessageClassification =
+  | 'user_question'
+  | 'user_instruction'
+  | 'user_source_material'
+  | 'assistant_explanation'
+  | 'followup_clarification'
+  | 'standalone_note';
+
+export type SectionKind =
+  | 'introduction'
+  | 'topic'
+  | 'source_material'
+  | 'example'
+  | 'clarification'
+  | 'neutral';
+
+export interface DocumentSection {
+  id: string;
+  heading: string | null;
+  level: 2 | 3 | 4 | 5 | 6;
+  kind: SectionKind;
+  blocks: BlockNode[];
+  subsections: DocumentSection[];
+}
+
+export interface OrganizationDecision {
+  messageId: string;
+  sourceRole: MessageRole;
+  classification: MessageClassification;
+  action: string;
+  derivedHeading?: string;
+}
+
+export interface SemanticDocument {
+  title: string | null;
+  titleSource: 'conversation_title' | 'first_heading' | 'opening_question' | 'neutral_fallback' | 'none';
+  sections: DocumentSection[];
+  references: ReferenceEntry[];
+  assets: AssetMetadata[];
+  diagnostics: DiagnosticItem[];
+  organizationTrace: OrganizationDecision[];
+}
+
+export interface ExtractionProgressEvent {
+  stage:
+    | 'detecting'
+    | 'extracting'
+    | 'resolving_assets'
+    | 'organizing'
+    | 'rendering'
+    | 'packaging'
+    | 'complete';
+  percent: number;
+  detail: string;
+}

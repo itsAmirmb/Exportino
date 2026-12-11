@@ -1,0 +1,406 @@
+import { AlertTriangle } from 'lucide-react';
+import type {
+  BlockNode,
+  DocumentSection,
+  InlineNode,
+  SemanticDocument,
+  TableBlockNode,
+} from '../core/model/documentModel';
+
+interface DocumentPreviewProps {
+  document: SemanticDocument | null;
+  previewAssetUrls: Record<string, string>;
+}
+
+export function DocumentPreview({ document: doc, previewAssetUrls }: DocumentPreviewProps) {
+  if (!doc || (doc.sections.length === 0 && !doc.title)) {
+    return (
+      <div className="py-16 px-6 text-center text-sm text-slate-500">
+        Select one or more messages in the extension popup to preview the standalone document.
+      </div>
+    );
+  }
+
+  return (
+    <article className="max-w-[68ch] mx-auto py-8 px-6 text-slate-900 font-serif">
+      {doc.title && (
+        <header className="mb-8 pb-5 border-b border-slate-200">
+          <h1 className="font-sans text-2xl font-bold tracking-tight text-slate-950 leading-tight">
+            {doc.title}
+          </h1>
+        </header>
+      )}
+
+      <div className="space-y-8">
+        {doc.sections.map((section) => (
+          <SectionView key={section.id} section={section} assetUrls={previewAssetUrls} />
+        ))}
+      </div>
+
+      {doc.references.length > 0 && (
+        <section className="mt-10 pt-6 border-t border-slate-200">
+          <h2 className="font-sans text-base font-semibold text-slate-900 mb-3">References</h2>
+          <ol className="space-y-1.5 text-sm text-slate-700 list-decimal pl-5">
+            {doc.references.map((ref) => (
+              <li key={ref.id} id={`preview-ref-${ref.id}`}>
+                <a
+                  href={ref.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-teal-700 hover:text-teal-800 underline underline-offset-2 break-all"
+                >
+                  {ref.title && ref.title !== ref.url ? `${ref.title} — ${ref.url}` : ref.url}
+                </a>
+              </li>
+            ))}
+          </ol>
+        </section>
+      )}
+    </article>
+  );
+}
+
+function SectionView({
+  section,
+  assetUrls,
+}: {
+  section: DocumentSection;
+  assetUrls: Record<string, string>;
+}) {
+  const HeadingTag =
+    section.level === 2 ? 'h2' : section.level === 3 ? 'h3' : 'h4';
+  const headingClass =
+    section.level === 2
+      ? 'font-sans text-lg font-semibold text-slate-900 tracking-tight mb-3'
+      : section.level === 3
+        ? 'font-sans text-base font-semibold text-slate-800 mb-2.5'
+        : 'font-sans text-sm font-semibold text-slate-800 mb-2';
+
+  return (
+    <section className="space-y-4">
+      {section.heading && <HeadingTag className={headingClass}>{section.heading}</HeadingTag>}
+      <div className="space-y-3.5">
+        {section.blocks.map((block, idx) => (
+          <BlockView key={idx} block={block} assetUrls={assetUrls} />
+        ))}
+      </div>
+      {section.subsections.length > 0 && (
+        <div className="space-y-6 pt-2">
+          {section.subsections.map((sub) => (
+            <SectionView key={sub.id} section={sub} assetUrls={assetUrls} />
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function BlockView({
+  block,
+  assetUrls,
+}: {
+  block: BlockNode;
+  assetUrls: Record<string, string>;
+}) {
+  switch (block.type) {
+    case 'heading': {
+      const Tag = block.level <= 2 ? 'h2' : block.level === 3 ? 'h3' : 'h4';
+      return (
+        <Tag className="font-sans text-base font-semibold text-slate-900 pt-2">
+          <InlineSequence nodes={block.children} />
+        </Tag>
+      );
+    }
+    case 'paragraph':
+      return (
+        <p className="text-[15px] leading-relaxed text-slate-800">
+          <InlineSequence nodes={block.children} />
+        </p>
+      );
+    case 'horizontalRule':
+      return <hr className="border-slate-200 my-5" />;
+    case 'blockquote':
+      return (
+        <blockquote className="px-4 py-3 rounded-md bg-slate-50 border border-slate-200 text-slate-700 italic space-y-2">
+          {block.children.map((child, idx) => (
+            <BlockView key={idx} block={child} assetUrls={assetUrls} />
+          ))}
+        </blockquote>
+      );
+    case 'list': {
+      const ListTag = block.ordered ? 'ol' : 'ul';
+      const listClass = block.ordered
+        ? 'list-decimal pl-5 space-y-1.5 text-[15px] text-slate-800'
+        : 'list-disc pl-5 space-y-1.5 text-[15px] text-slate-800';
+      return (
+        <ListTag start={block.ordered ? block.start : undefined} className={listClass}>
+          {block.items.map((item, idx) => (
+            <li key={idx} className="space-y-1.5">
+              {item.blocks.map((child, cIdx) => (
+                <BlockView key={cIdx} block={child} assetUrls={assetUrls} />
+              ))}
+            </li>
+          ))}
+        </ListTag>
+      );
+    }
+    case 'codeBlock':
+      return (
+        <div className="rounded-md border border-slate-200 overflow-hidden font-sans">
+          {block.language && (
+            <div className="px-3 py-1.5 bg-slate-100 border-b border-slate-200 text-[11px] font-mono text-slate-600 flex items-center justify-between">
+              <span>{block.language}</span>
+              {block.filename && <span>{block.filename}</span>}
+            </div>
+          )}
+          <pre className="p-3.5 bg-slate-950 text-slate-100 font-mono text-xs leading-relaxed overflow-x-auto">
+            <code>{block.code}</code>
+          </pre>
+        </div>
+      );
+    case 'mathBlock':
+      return (
+        <div
+          className={`px-4 py-3 rounded-md border text-center overflow-x-auto ${
+            block.degraded
+              ? 'bg-amber-50 border-amber-200 text-amber-950'
+              : 'bg-slate-50 border-slate-200 text-slate-900'
+          }`}
+        >
+          <code className="font-mono text-xs whitespace-pre-wrap">{block.latex}</code>
+          {block.degraded && (
+            <p className="mt-1.5 font-sans text-[11px] text-amber-800">
+              Fallback rendered text preserved (LaTeX source unavailable)
+            </p>
+          )}
+        </div>
+      );
+    case 'table':
+      return <TableView table={block} />;
+    case 'image': {
+      if (block.status === 'unavailable' || !block.relativePath) {
+        return (
+          <div className="p-3.5 rounded-md bg-amber-50 border border-amber-200 font-sans text-xs text-amber-900 flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold">Image unavailable: {block.alt}</p>
+              <p className="text-amber-800 mt-0.5">{block.warningMessage}</p>
+            </div>
+          </div>
+        );
+      }
+      const src = assetUrls[block.relativePath];
+      return (
+        <figure className="space-y-2">
+          <div className="p-2 rounded-md border border-slate-200 bg-slate-50 inline-block max-w-full">
+            {src ? (
+              <img
+                src={src}
+                alt={block.alt}
+                referrerPolicy="no-referrer"
+                className="max-w-full h-auto rounded"
+              />
+            ) : (
+              <div className="px-4 py-6 text-xs font-sans text-slate-500">
+                Asset packaged at {block.relativePath}
+              </div>
+            )}
+          </div>
+          {(block.caption || block.alt) && (
+            <figcaption className="font-sans text-xs text-slate-500">
+              {block.caption || block.alt} · <span className="font-mono">{block.relativePath}</span>
+            </figcaption>
+          )}
+        </figure>
+      );
+    }
+    case 'diagram': {
+      const visualPath = block.fallbackRelativePath ?? (!block.source ? block.relativePath : undefined);
+      const src = visualPath ? assetUrls[visualPath] : undefined;
+      return (
+        <figure className="space-y-2">
+          {src && (
+            <div className="p-3 rounded-md border border-slate-200 bg-white overflow-x-auto">
+              <img
+                src={src}
+                alt={block.caption || `${block.diagramType} diagram`}
+                referrerPolicy="no-referrer"
+                className="max-w-full h-auto"
+              />
+            </div>
+          )}
+          {block.source && (
+            <div className="rounded-md border border-slate-200 overflow-hidden font-sans">
+              <div className="px-3 py-1.5 bg-slate-100 border-b border-slate-200 text-[11px] font-mono text-slate-600">
+                mermaid · {block.relativePath}
+              </div>
+              <pre className="p-3 bg-slate-950 text-slate-100 font-mono text-xs overflow-x-auto">
+                <code>{block.source}</code>
+              </pre>
+            </div>
+          )}
+          {block.status === 'unavailable' && (
+            <div className="p-3 rounded-md bg-amber-50 border border-amber-200 font-sans text-xs text-amber-900">
+              Diagram unavailable: {block.caption || block.diagramType}
+            </div>
+          )}
+          {block.caption && (
+            <figcaption className="font-sans text-xs text-slate-500">{block.caption}</figcaption>
+          )}
+        </figure>
+      );
+    }
+    case 'chart': {
+      const src = block.relativePath ? assetUrls[block.relativePath] : undefined;
+      return (
+        <div className="space-y-3">
+          {src ? (
+            <figure className="space-y-2">
+              <div className="p-2 rounded-md border border-slate-200 bg-white inline-block max-w-full">
+                <img
+                  src={src}
+                  alt={block.title || 'Chart'}
+                  referrerPolicy="no-referrer"
+                  className="max-w-full h-auto"
+                />
+              </div>
+              <figcaption className="font-sans text-xs text-slate-500">
+                {block.title || 'Chart'} · <span className="font-mono">{block.relativePath}</span>
+              </figcaption>
+            </figure>
+          ) : (
+            <div className="p-3 rounded-md bg-amber-50 border border-amber-200 font-sans text-xs text-amber-900">
+              Chart visual unavailable: {block.title || 'Chart'}
+            </div>
+          )}
+          {block.dataTable && <TableView table={block.dataTable} />}
+        </div>
+      );
+    }
+    case 'placeholder':
+      return (
+        <div className="p-3 rounded-md bg-amber-50 border border-amber-200 font-sans text-xs text-amber-900">
+          Unextracted {block.originalType}: {block.reason}
+        </div>
+      );
+  }
+}
+
+function TableView({ table }: { table: TableBlockNode }) {
+  const alignClass = (idx: number) => {
+    const a = table.alignments[idx];
+    if (a === 'right') return 'text-right tabular-nums';
+    if (a === 'center') return 'text-center';
+    return 'text-left';
+  };
+
+  return (
+    <div className="overflow-x-auto rounded-md border border-slate-200 font-sans">
+      <table className="w-full text-sm border-collapse">
+        <thead>
+          <tr className="bg-slate-50 border-b border-slate-200">
+            {table.headers.map((cell, idx) => (
+              <th
+                key={idx}
+                className={`px-3 py-2 font-semibold text-slate-900 ${alignClass(idx)}`}
+              >
+                <InlineSequence nodes={cell.children} />
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-200">
+          {table.rows.map((row, rIdx) => (
+            <tr key={rIdx} className="bg-white">
+              {row.map((cell, cIdx) => (
+                <td key={cIdx} className={`px-3 py-2 text-slate-700 ${alignClass(cIdx)}`}>
+                  <InlineSequence nodes={cell.children} />
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function InlineSequence({ nodes }: { nodes: InlineNode[] }) {
+  return (
+    <>
+      {nodes.map((node, idx) => {
+        switch (node.type) {
+          case 'text':
+            return <span key={idx}>{node.value}</span>;
+          case 'strong':
+            return (
+              <strong key={idx} className="font-semibold text-slate-950">
+                <InlineSequence nodes={node.children} />
+              </strong>
+            );
+          case 'emphasis':
+            return (
+              <em key={idx}>
+                <InlineSequence nodes={node.children} />
+              </em>
+            );
+          case 'underline':
+            return (
+              <u key={idx} className="underline underline-offset-2">
+                <InlineSequence nodes={node.children} />
+              </u>
+            );
+          case 'strikethrough':
+            return (
+              <del key={idx} className="text-slate-500">
+                <InlineSequence nodes={node.children} />
+              </del>
+            );
+          case 'inlineCode':
+            return (
+              <code
+                key={idx}
+                className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[12px] text-slate-800"
+              >
+                {node.value}
+              </code>
+            );
+          case 'inlineMath':
+            return (
+              <code
+                key={idx}
+                className={`px-1 py-0.5 rounded font-mono text-[12px] ${
+                  node.degraded
+                    ? 'bg-amber-100 text-amber-900'
+                    : 'bg-teal-50 text-teal-900'
+                }`}
+                title={node.degraded ? 'Fallback rendered text' : 'Preserved LaTeX'}
+              >
+                ${node.latex}$
+              </code>
+            );
+          case 'link':
+            return (
+              <a
+                key={idx}
+                href={node.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-teal-700 hover:text-teal-800 underline underline-offset-2"
+              >
+                <InlineSequence nodes={node.children} />
+              </a>
+            );
+          case 'footnoteRef':
+            return (
+              <sup key={idx} className="font-sans text-[11px] font-semibold text-teal-700 ml-0.5">
+                [{node.id}]
+              </sup>
+            );
+          case 'lineBreak':
+            return <br key={idx} />;
+        }
+      })}
+    </>
+  );
+}

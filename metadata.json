@@ -1,0 +1,6 @@
+{
+  "name": "ChatGPT Exporter",
+  "description": "Chrome Manifest V3 extension and local workbench that transforms selected ChatGPT messages into structured, standalone Markdown documents with preserved assets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

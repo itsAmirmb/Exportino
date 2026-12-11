@@ -1,0 +1,257 @@
+import { AlertTriangle, Check, Copy, FileArchive, Info } from 'lucide-react';
+import { useState } from 'react';
+import type { PipelineRunResult } from '../core/packaging/exportManager';
+import { DocumentPreview } from './DocumentPreview';
+
+type InspectorTab = 'document' | 'source' | 'ast' | 'package';
+
+interface OutputInspectorProps {
+  result: PipelineRunResult | null;
+  previewAssetUrls: Record<string, string>;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function OutputInspector({ result, previewAssetUrls }: OutputInspectorProps) {
+  const [tab, setTab] = useState<InspectorTab>('document');
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    if (!result) return;
+    const text =
+      tab === 'ast'
+        ? JSON.stringify(result.document, null, 2)
+        : result.rendered.content;
+    await navigator.clipboard.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  const doc = result?.document ?? null;
+  const warningCount =
+    doc?.diagnostics.filter((d) => d.severity === 'warning' || d.severity === 'error').length ?? 0;
+
+  return (
+    <div className="flex flex-col h-full bg-white border border-slate-200 rounded-lg overflow-hidden">
+      {/* Segmented Inspector Toolbar */}
+      <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-md">
+          {(
+            [
+              { id: 'document', label: 'Document' },
+              { id: 'source', label: result?.rendered.format === 'html' ? 'HTML' : 'Markdown' },
+              { id: 'ast', label: 'Model AST' },
+              { id: 'package', label: 'ZIP & Assets' },
+            ] as Array<{ id: InspectorTab; label: string }>
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                tab === item.id
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-3 shrink-0">
+          {result && (
+            <span className="hidden xl:inline text-xs text-slate-500 tabular-nums whitespace-nowrap">
+              {result.packageResult.entries.length} files · {formatBytes(result.packageResult.totalBytes)}
+              {warningCount > 0 ? ` · ${warningCount} warning${warningCount === 1 ? '' : 's'}` : ''}
+            </span>
+          )}
+          {result && (tab === 'source' || tab === 'ast') && (
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="px-2.5 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            >
+              {copied ? <Check className="w-3.5 h-3.5 text-teal-700" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copied ? 'Copied' : 'Copy'}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Inspector Body */}
+      <div className="flex-1 overflow-y-auto thin-scroll">
+        {tab === 'document' && (
+          <DocumentPreview document={doc} previewAssetUrls={previewAssetUrls} />
+        )}
+
+        {tab === 'source' && (
+          <div className="p-4">
+            {result ? (
+              <pre className="p-4 rounded-md bg-slate-950 text-slate-100 font-mono text-xs leading-relaxed overflow-x-auto whitespace-pre-wrap break-words">
+                {result.rendered.content}
+              </pre>
+            ) : (
+              <p className="py-12 text-center text-sm text-slate-500">
+                Select messages to inspect rendered output.
+              </p>
+            )}
+          </div>
+        )}
+
+        {tab === 'ast' && (
+          <div className="p-5 space-y-6">
+            {doc ? (
+              <>
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 mb-2">
+                    Document Organizer Trace
+                  </h3>
+                  <p className="text-xs text-slate-500 mb-3">
+                    Deterministic classification and structural transformations applied before format rendering.
+                  </p>
+                  <div className="border border-slate-200 rounded-md overflow-hidden">
+                    <table className="w-full text-xs border-collapse">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-left text-slate-600">
+                          <th className="px-3 py-2 font-medium">Message</th>
+                          <th className="px-3 py-2 font-medium">Classification</th>
+                          <th className="px-3 py-2 font-medium">Organizer Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {doc.organizationTrace.map((entry) => (
+                          <tr key={entry.messageId}>
+                            <td className="px-3 py-2 font-mono text-slate-700 whitespace-nowrap">
+                              {entry.messageId}
+                            </td>
+                            <td className="px-3 py-2 font-mono text-teal-800 whitespace-nowrap">
+                              {entry.classification}
+                            </td>
+                            <td className="px-3 py-2 text-slate-700">{entry.action}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 mb-2">
+                    Format-Independent SemanticDocument JSON
+                  </h3>
+                  <pre className="p-4 rounded-md bg-slate-950 text-slate-100 font-mono text-[11px] leading-relaxed overflow-x-auto max-h-[420px]">
+                    {JSON.stringify(doc, null, 2)}
+                  </pre>
+                </div>
+              </>
+            ) : (
+              <p className="py-12 text-center text-sm text-slate-500">
+                No SemanticDocument generated yet.
+              </p>
+            )}
+          </div>
+        )}
+
+        {tab === 'package' && (
+          <div className="p-5 space-y-6">
+            {result && doc ? (
+              <>
+                <div>
+                  <div className="flex items-center gap-2 mb-2">
+                    <FileArchive className="w-4 h-4 text-teal-700" />
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      {result.packageResult.filename}
+                    </h3>
+                    <span className="text-xs text-slate-500 tabular-nums">
+                      · {formatBytes(result.packageResult.totalBytes)} compressed
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mb-3">
+                    Minimal archive layout containing only the standalone document and preserved original binary assets.
+                  </p>
+
+                  <div className="border border-slate-200 rounded-md overflow-hidden">
+                    <table className="w-full text-xs border-collapse">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-left text-slate-600">
+                          <th className="px-3 py-2 font-medium">Archive Path</th>
+                          <th className="px-3 py-2 font-medium">MIME</th>
+                          <th className="px-3 py-2 font-medium text-right">Size</th>
+                          <th className="px-3 py-2 font-medium">SHA-256 Digest</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {result.packageResult.entries.map((entry) => (
+                          <tr key={entry.path}>
+                            <td className="px-3 py-2 font-mono text-slate-900">{entry.path}</td>
+                            <td className="px-3 py-2 font-mono text-slate-500">{entry.mimeType}</td>
+                            <td className="px-3 py-2 font-mono text-slate-700 text-right tabular-nums">
+                              {formatBytes(entry.byteLength)}
+                            </td>
+                            <td className="px-3 py-2 font-mono text-slate-500">
+                              {entry.sha256 ? `${entry.sha256.slice(0, 16)}…` : '—'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 mb-2">
+                    Extraction Diagnostics
+                  </h3>
+                  {doc.diagnostics.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-3 px-3.5 rounded-md border border-slate-200 bg-slate-50">
+                      Zero warnings or degraded elements recorded. All content extracted with full fidelity.
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {doc.diagnostics.map((d) => (
+                        <div
+                          key={d.id}
+                          className={`p-3 rounded-md border text-xs flex items-start gap-2.5 ${
+                            d.severity === 'error'
+                              ? 'bg-red-50 border-red-200 text-red-900'
+                              : d.severity === 'warning'
+                                ? 'bg-amber-50 border-amber-200 text-amber-900'
+                                : 'bg-slate-50 border-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {d.severity === 'info' ? (
+                            <Info className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
+                          ) : (
+                            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <p className="font-mono font-semibold">{d.code}</p>
+                            <p className="mt-0.5">{d.message}</p>
+                            {d.detail && (
+                              <p className="mt-1 font-mono text-[11px] opacity-80 break-all">
+                                {d.detail}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : (
+              <p className="py-12 text-center text-sm text-slate-500">
+                Select messages to inspect ZIP package contents.
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

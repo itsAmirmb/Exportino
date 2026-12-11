@@ -1,0 +1,347 @@
+import type { ChatGptDomAdapter } from '../dom/domAdapter';
+import type { DiagnosticsCollector } from '../model/diagnostics';
+import type {
+  BlockNode,
+  InlineNode,
+  ListItemNode,
+  MessageRole,
+  ReferenceEntry,
+} from '../model/documentModel';
+import type { AssetManager } from '../packaging/assetManager';
+import { ChartExtractor } from './chartExtractor';
+import { CodeExtractor } from './codeExtractor';
+import { DiagramExtractor } from './diagramExtractor';
+import { ImageExtractor } from './imageExtractor';
+import { LinkExtractor } from './linkExtractor';
+import { MathExtractor } from './mathExtractor';
+import { TableExtractor } from './tableExtractor';
+
+export interface ExtractionContext {
+  messageId: string;
+  role: MessageRole;
+  adapter: ChatGptDomAdapter;
+  assetManager: AssetManager;
+  diagnostics: DiagnosticsCollector;
+  references: ReferenceEntry[];
+  linkExtractor: LinkExtractor;
+}
+
+export class TextExtractor {
+  private mathExtractor = new MathExtractor();
+  private codeExtractor = new CodeExtractor();
+  private tableExtractor = new TableExtractor();
+  private imageExtractor = new ImageExtractor();
+  private diagramExtractor = new DiagramExtractor();
+  private chartExtractor = new ChartExtractor();
+
+  public async extractBlocks(container: Element, ctx: ExtractionContext): Promise<BlockNode[]> {
+    const blocks: BlockNode[] = [];
+    let pendingInline: InlineNode[] = [];
+
+    const flushInline = () => {
+      const cleaned = this.normalizeInlineNodes(pendingInline);
+      if (cleaned.length > 0) {
+        blocks.push({ type: 'paragraph', children: cleaned });
+      }
+      pendingInline = [];
+    };
+
+    const childNodes = Array.from(container.childNodes);
+    for (const child of childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        const text = child.textContent ?? '';
+        if (text.trim().length > 0 || pendingInline.length > 0) {
+          pendingInline.push({ type: 'text', value: text.replace(/\s+/g, ' ') });
+        }
+        continue;
+      }
+
+      if (child.nodeType !== Node.ELEMENT_NODE) continue;
+      const el = child as Element;
+      if (ctx.adapter.isUiChrome(el)) continue;
+
+      const tag = el.tagName.toLowerCase();
+
+      // Specialized block elements first
+      if (this.chartExtractor.isChartElement(el)) {
+        flushInline();
+        blocks.push(await this.chartExtractor.extract(el, ctx.assetManager, ctx.diagnostics, ctx.messageId));
+        continue;
+      }
+
+      if (this.diagramExtractor.isDiagramContainer(el)) {
+        flushInline();
+        blocks.push(
+          await this.diagramExtractor.extractContainer(el, ctx.assetManager, ctx.diagnostics, ctx.messageId)
+        );
+        continue;
+      }
+
+      if (this.mathExtractor.isMathElement(el) && this.mathExtractor.isBlockMath(el)) {
+        flushInline();
+        blocks.push(this.mathExtractor.extractBlock(el, ctx.diagnostics, ctx.messageId));
+        continue;
+      }
+
+      if (tag === 'pre') {
+        flushInline();
+        if (this.codeExtractor.isMermaidCodeBlock(el)) {
+          blocks.push(await this.diagramExtractor.extractMermaidFromPre(el, ctx.assetManager));
+        } else {
+          blocks.push(this.codeExtractor.extractBlock(el));
+        }
+        continue;
+      }
+
+      if (tag === 'table') {
+        flushInline();
+        blocks.push(
+          this.tableExtractor.extract(
+            el as HTMLTableElement,
+            (cell) => this.extractInlineNodes(cell, ctx),
+            ctx.diagnostics,
+            ctx.messageId
+          )
+        );
+        continue;
+      }
+
+      if (tag === 'figure') {
+        flushInline();
+        const caption = el.querySelector('figcaption')?.textContent?.trim();
+        const figChart = el.querySelector('canvas, [data-chart]');
+        const figDiagram = el.querySelector('[data-mermaid-container], [data-diagram], svg');
+        const figImg = el.querySelector('img');
+        if (figChart) {
+          blocks.push(
+            await this.chartExtractor.extract(figChart, ctx.assetManager, ctx.diagnostics, ctx.messageId, caption)
+          );
+        } else if (figDiagram && this.diagramExtractor.isDiagramContainer(figDiagram)) {
+          blocks.push(
+            await this.diagramExtractor.extractContainer(
+              figDiagram,
+              ctx.assetManager,
+              ctx.diagnostics,
+              ctx.messageId,
+              caption
+            )
+          );
+        } else if (figImg) {
+          blocks.push(
+            await this.imageExtractor.extract(
+              figImg as HTMLImageElement,
+              ctx.role,
+              ctx.assetManager,
+              ctx.diagnostics,
+              ctx.messageId,
+              caption
+            )
+          );
+        } else {
+          const nested = await this.extractBlocks(el, ctx);
+          blocks.push(...nested);
+        }
+        continue;
+      }
+
+      if (tag === 'img') {
+        flushInline();
+        blocks.push(
+          await this.imageExtractor.extract(
+            el as HTMLImageElement,
+            ctx.role,
+            ctx.assetManager,
+            ctx.diagnostics,
+            ctx.messageId
+          )
+        );
+        continue;
+      }
+
+      if (/^h[1-6]$/.test(tag)) {
+        flushInline();
+        const level = Number(tag[1]) as 1 | 2 | 3 | 4 | 5 | 6;
+        const children = this.normalizeInlineNodes(this.extractInlineNodes(el, ctx));
+        if (children.length > 0) {
+          blocks.push({ type: 'heading', level, children });
+        }
+        continue;
+      }
+
+      if (tag === 'hr') {
+        flushInline();
+        blocks.push({ type: 'horizontalRule' });
+        continue;
+      }
+
+      if (tag === 'blockquote') {
+        flushInline();
+        const children = await this.extractBlocks(el, ctx);
+        if (children.length > 0) {
+          blocks.push({ type: 'blockquote', children });
+        }
+        continue;
+      }
+
+      if (tag === 'ul' || tag === 'ol') {
+        flushInline();
+        const ordered = tag === 'ol';
+        const startAttr = ordered ? parseInt(el.getAttribute('start') ?? '', 10) : NaN;
+        const items: ListItemNode[] = [];
+        for (const li of Array.from(el.children)) {
+          if (li.tagName.toLowerCase() !== 'li') continue;
+          const liBlocks = await this.extractBlocks(li, ctx);
+          if (liBlocks.length > 0) {
+            items.push({ blocks: liBlocks });
+          }
+        }
+        if (items.length > 0) {
+          blocks.push({
+            type: 'list',
+            ordered,
+            start: ordered && !Number.isNaN(startAttr) && startAttr !== 1 ? startAttr : undefined,
+            items,
+          });
+        }
+        continue;
+      }
+
+      if (tag === 'p') {
+        flushInline();
+        // Check if paragraph wraps a standalone media/math block
+        const onlyChild = el.children.length === 1 && el.childNodes.length === 1 ? el.children[0] : null;
+        if (onlyChild && onlyChild.tagName.toLowerCase() === 'img') {
+          blocks.push(
+            await this.imageExtractor.extract(
+              onlyChild as HTMLImageElement,
+              ctx.role,
+              ctx.assetManager,
+              ctx.diagnostics,
+              ctx.messageId
+            )
+          );
+          continue;
+        }
+        if (onlyChild && this.mathExtractor.isMathElement(onlyChild) && this.mathExtractor.isBlockMath(onlyChild)) {
+          blocks.push(this.mathExtractor.extractBlock(onlyChild, ctx.diagnostics, ctx.messageId));
+          continue;
+        }
+
+        // If paragraph contains mixed images and text, split cleanly so images become block nodes
+        if (el.querySelector('img')) {
+          const splitBlocks = await this.extractBlocks(el, ctx);
+          blocks.push(...splitBlocks);
+          continue;
+        }
+
+        const inlineChildren = this.normalizeInlineNodes(this.extractInlineNodes(el, ctx));
+        if (inlineChildren.length > 0) {
+          blocks.push({ type: 'paragraph', children: inlineChildren });
+        }
+        continue;
+      }
+
+      if (tag === 'div' || tag === 'section' || tag === 'article' || tag === 'main') {
+        flushInline();
+        const nested = await this.extractBlocks(el, ctx);
+        blocks.push(...nested);
+        continue;
+      }
+
+      // Otherwise treat as inline element contributing to current paragraph
+      const inlineNodes = this.extractInlineFromNode(el, ctx);
+      pendingInline.push(...inlineNodes);
+    }
+
+    flushInline();
+    return blocks;
+  }
+
+  public extractInlineNodes(el: Element, ctx: ExtractionContext): InlineNode[] {
+    const nodes: InlineNode[] = [];
+    for (const child of Array.from(el.childNodes)) {
+      nodes.push(...this.extractInlineFromNode(child, ctx));
+    }
+    return nodes;
+  }
+
+  private extractInlineFromNode(node: Node, ctx: ExtractionContext): InlineNode[] {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const value = (node.textContent ?? '').replace(/\s+/g, ' ');
+      return value ? [{ type: 'text', value }] : [];
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return [];
+    const el = node as Element;
+    if (ctx.adapter.isUiChrome(el)) return [];
+
+    if (this.mathExtractor.isMathElement(el)) {
+      return [this.mathExtractor.extractInline(el, ctx.diagnostics, ctx.messageId)];
+    }
+
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'br') {
+      return [{ type: 'lineBreak' }];
+    }
+    if (tag === 'code') {
+      return [this.codeExtractor.extractInline(el)];
+    }
+    if (tag === 'strong' || tag === 'b') {
+      const children = this.extractInlineNodes(el, ctx);
+      return children.length > 0 ? [{ type: 'strong', children }] : [];
+    }
+    if (tag === 'em' || tag === 'i') {
+      const children = this.extractInlineNodes(el, ctx);
+      return children.length > 0 ? [{ type: 'emphasis', children }] : [];
+    }
+    if (tag === 'u' || (el as HTMLElement).style?.textDecoration?.includes('underline')) {
+      const children = this.extractInlineNodes(el, ctx);
+      return children.length > 0 ? [{ type: 'underline', children }] : [];
+    }
+    if (tag === 'del' || tag === 's') {
+      const children = this.extractInlineNodes(el, ctx);
+      return children.length > 0 ? [{ type: 'strikethrough', children }] : [];
+    }
+    if (tag === 'a') {
+      return [
+        ctx.linkExtractor.extractLink(
+          el as HTMLAnchorElement,
+          (anchor) => this.extractInlineNodes(anchor, ctx),
+          ctx.diagnostics,
+          ctx.messageId,
+          ctx.references
+        ),
+      ];
+    }
+
+    return this.extractInlineNodes(el, ctx);
+  }
+
+  private normalizeInlineNodes(nodes: InlineNode[]): InlineNode[] {
+    const merged: InlineNode[] = [];
+    for (const node of nodes) {
+      if (node.type === 'text') {
+        if (!node.value) continue;
+        const prev = merged[merged.length - 1];
+        if (prev && prev.type === 'text') {
+          prev.value = `${prev.value}${node.value}`.replace(/\s{2,}/g, ' ');
+        } else {
+          merged.push({ type: 'text', value: node.value });
+        }
+      } else {
+        merged.push(node);
+      }
+    }
+
+    const first = merged[0];
+    if (first && first.type === 'text') {
+      first.value = first.value.trimStart();
+      if (!first.value) merged.shift();
+    }
+    const last = merged[merged.length - 1];
+    if (last && last.type === 'text') {
+      last.value = last.value.trimEnd();
+      if (!last.value) merged.pop();
+    }
+    return merged;
+  }
+}
