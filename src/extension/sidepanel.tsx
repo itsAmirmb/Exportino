@@ -26,12 +26,48 @@ import {
 } from './protocol';
 
 const CHATGPT_URL_PATTERN = /^https:\/\/(chatgpt\.com|chat\.openai\.com)\//i;
+const HYDRATION_RETRY_DELAYS_MS = [400, 1000, 2200, 4000];
 
+/**
+ * Resolves the active tab hosting the Side Panel.
+ * Chrome Side Panels belong to their current browser window (`currentWindow: true`),
+ * so we prefer `currentWindow` first to avoid targeting a detached DevTools or other window.
+ */
 async function getActiveBrowserTab(): Promise<chrome.tabs.Tab | null> {
-  const [focused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (focused?.id) return focused;
   const [current] = await chrome.tabs.query({ active: true, currentWindow: true });
-  return current?.id ? current : null;
+  if (current?.id && (!current.url || CHATGPT_URL_PATTERN.test(current.url))) {
+    return current;
+  }
+
+  const [focused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (focused?.id && focused.url && CHATGPT_URL_PATTERN.test(focused.url)) {
+    return focused;
+  }
+
+  // If the current window's active tab is valid (non-ChatGPT), return it so the UI
+  // accurately tells the user to open a ChatGPT conversation tab.
+  if (current?.id) return current;
+  if (focused?.id) return focused;
+
+  // Last resort: check for an active ChatGPT tab across normal browser windows
+  const [activeChatGpt] = await chrome.tabs.query({
+    active: true,
+    url: ['https://chatgpt.com/*', 'https://chat.openai.com/*'],
+  });
+  return activeChatGpt?.id ? activeChatGpt : null;
+}
+
+async function sendToTopFrame(
+  tabId: number,
+  request: ExtensionRequest
+): Promise<ExtensionResponse | undefined> {
+  try {
+    return await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(tabId, request, {
+      frameId: 0,
+    });
+  } catch {
+    return await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(tabId, request);
+  }
 }
 
 async function sendMessageWithAutoInject(
@@ -41,20 +77,26 @@ async function sendMessageWithAutoInject(
   if (!tab.id) {
     throw new Error('No active browser tab found.');
   }
+
   try {
-    return await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(tab.id, request);
-  } catch (firstError) {
-    // If the ChatGPT tab was already open before extension install/reload,
-    // inject content.js once and retry.
-    if (tab.url && CHATGPT_URL_PATTERN.test(tab.url) && chrome.scripting) {
-      await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        files: ['content.js'],
-      });
-      return await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(tab.id, request);
-    }
-    throw firstError;
+    const response = await sendToTopFrame(tab.id, request);
+    if (response) return response;
+  } catch {
+    // Fall through to programmatic injection below
   }
+
+  // If the ChatGPT tab was already open before extension install/reload (or content script was
+  // invalidated), inject content.js directly into the top frame and retry once.
+  if (tab.url && CHATGPT_URL_PATTERN.test(tab.url) && chrome.scripting) {
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id, frameIds: [0] },
+      files: ['content.js'],
+    });
+    const retryResponse = await sendToTopFrame(tab.id, request);
+    if (retryResponse) return retryResponse;
+  }
+
+  throw new Error('Could not communicate with the active ChatGPT page.');
 }
 
 function ChromeSidePanelApp() {
@@ -76,6 +118,7 @@ function ChromeSidePanelApp() {
   const activeTabIdRef = useRef<number | null>(null);
   const lastConversationIdRef = useRef<string | null>(null);
   const retryTimersRef = useRef<number[]>([]);
+  const scanGenerationRef = useRef<number>(0);
 
   const clearPendingRetries = useCallback(() => {
     for (const timer of retryTimersRef.current) {
@@ -112,18 +155,18 @@ function ChromeSidePanelApp() {
     []
   );
 
-  const scanActiveTab = useCallback(
-    async (allowHydrationRetry = true) => {
-      clearPendingRetries();
-      setError(null);
+  const performSingleScan = useCallback(
+    async (generation: number): Promise<number | null> => {
       try {
         const tab = await getActiveBrowserTab();
+        if (generation !== scanGenerationRef.current) return null;
+
         if (!tab?.id) {
           activeTabIdRef.current = null;
           setMessages([]);
           setSelectedIds([]);
           setError('No active browser tab found.');
-          return;
+          return null;
         }
         activeTabIdRef.current = tab.id;
 
@@ -132,12 +175,13 @@ function ChromeSidePanelApp() {
           setSelectedIds([]);
           setConversationTitle(null);
           setError('Open a ChatGPT conversation on chatgpt.com to select messages.');
-          return;
+          return null;
         }
 
         const res = await sendMessageWithAutoInject(tab, {
           type: 'SCAN_CONVERSATION',
         });
+        if (generation !== scanGenerationRef.current) return null;
 
         if (!res || !res.ok) {
           setMessages([]);
@@ -147,30 +191,48 @@ function ChromeSidePanelApp() {
               ? res.error
               : 'Open a ChatGPT conversation on chatgpt.com to select messages.'
           );
-          return;
+          return null;
         }
 
         const scan = res as ScanConversationResponse;
+        setError(null);
         applyScanSnapshot(scan);
 
-        // ChatGPT SPA renders messages asynchronously after URL changes.
-        // If 0 messages were found on an active thread URL, retry briefly while React hydrates.
-        if (allowHydrationRetry && scan.messages.length === 0) {
-          const t1 = window.setTimeout(() => {
-            void scanActiveTab(false);
-          }, 700);
-          const t2 = window.setTimeout(() => {
-            void scanActiveTab(false);
-          }, 1800);
-          retryTimersRef.current = [t1, t2];
+        if (scan.messages.length > 0) {
+          clearPendingRetries();
         }
+        return scan.messages.length;
       } catch {
+        if (generation !== scanGenerationRef.current) return null;
         setMessages([]);
         setSelectedIds([]);
         setError('Navigate to a ChatGPT conversation tab and refresh to scan messages.');
+        return null;
       }
     },
     [applyScanSnapshot, clearPendingRetries]
+  );
+
+  const scanActiveTab = useCallback(
+    async (allowHydrationRetry = true) => {
+      clearPendingRetries();
+      const generation = ++scanGenerationRef.current;
+
+      const count = await performSingleScan(generation);
+
+      // ChatGPT SPA hydrates conversation turns asynchronously after tab/URL updates.
+      // Schedule non-self-cancelling progressive retries until messages mount.
+      if (allowHydrationRetry && count === 0 && generation === scanGenerationRef.current) {
+        retryTimersRef.current = HYDRATION_RETRY_DELAYS_MS.map((delay) =>
+          window.setTimeout(() => {
+            if (generation === scanGenerationRef.current) {
+              void performSingleScan(generation);
+            }
+          }, delay)
+        );
+      }
+    },
+    [clearPendingRetries, performSingleScan]
   );
 
   useEffect(() => {
@@ -181,7 +243,8 @@ function ChromeSidePanelApp() {
       void loadCollection();
     });
 
-    const handleTabActivated = () => {
+    const handleTabActivated = (activeInfo: { tabId: number }) => {
+      activeTabIdRef.current = activeInfo.tabId;
       void scanActiveTab(true);
     };
 
@@ -193,6 +256,12 @@ function ChromeSidePanelApp() {
         return;
       }
       if (changeInfo.status === 'complete' || changeInfo.url || changeInfo.title) {
+        void scanActiveTab(true);
+      }
+    };
+
+    const handleWindowFocusChanged = (windowId: number) => {
+      if (windowId !== chrome.windows.WINDOW_ID_NONE) {
         void scanActiveTab(true);
       }
     };
@@ -211,7 +280,9 @@ function ChromeSidePanelApp() {
         return;
       }
       if (Array.isArray(maybeNotif.messages) && typeof maybeNotif.conversationId === 'string') {
-        clearPendingRetries();
+        if (maybeNotif.messages.length > 0) {
+          clearPendingRetries();
+        }
         setError(null);
         applyScanSnapshot({
           conversationId: maybeNotif.conversationId,
@@ -223,6 +294,7 @@ function ChromeSidePanelApp() {
 
     chrome.tabs.onActivated.addListener(handleTabActivated);
     chrome.tabs.onUpdated.addListener(handleTabUpdated);
+    chrome.windows?.onFocusChanged?.addListener(handleWindowFocusChanged);
     chrome.runtime.onMessage.addListener(handleRuntimeMessage);
 
     return () => {
@@ -231,6 +303,7 @@ function ChromeSidePanelApp() {
       store.dispose();
       chrome.tabs.onActivated.removeListener(handleTabActivated);
       chrome.tabs.onUpdated.removeListener(handleTabUpdated);
+      chrome.windows?.onFocusChanged?.removeListener(handleWindowFocusChanged);
       chrome.runtime.onMessage.removeListener(handleRuntimeMessage);
     };
   }, [applyScanSnapshot, clearPendingRetries, loadCollection, scanActiveTab, store]);

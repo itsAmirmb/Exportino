@@ -24,29 +24,31 @@ function ChromePopupShell() {
   const scanActiveTab = async () => {
     setError(null);
     try {
+      const [current] = await chrome.tabs.query({ active: true, currentWindow: true });
       const [focused] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-      const tab =
-        focused?.id
-          ? focused
-          : (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+      const tab = current?.id ? current : focused?.id ? focused : undefined;
       if (!tab?.id) {
         setError('No active browser tab found.');
         return;
       }
-      let res: ExtensionResponse;
+      let res: ExtensionResponse | undefined;
       try {
-        res = await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(tab.id, {
-          type: 'SCAN_CONVERSATION',
-        });
+        res = await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(
+          tab.id,
+          { type: 'SCAN_CONVERSATION' },
+          { frameId: 0 }
+        );
       } catch {
         if (tab.url && /^https:\/\/(chatgpt\.com|chat\.openai\.com)\//i.test(tab.url) && chrome.scripting) {
           await chrome.scripting.executeScript({
-            target: { tabId: tab.id },
+            target: { tabId: tab.id, frameIds: [0] },
             files: ['content.js'],
           });
-          res = await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(tab.id, {
-            type: 'SCAN_CONVERSATION',
-          });
+          res = await chrome.tabs.sendMessage<ExtensionRequest, ExtensionResponse>(
+            tab.id,
+            { type: 'SCAN_CONVERSATION' },
+            { frameId: 0 }
+          );
         } else {
           throw new Error('Not a ChatGPT page');
         }

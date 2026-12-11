@@ -538,6 +538,89 @@ async function testModernChatGptDomDetection(): Promise<FixtureTestResult> {
       passed: nestedOk,
       detail: `Detected exact count (${detectedNested.length}) without duplicating outer turn wrappers.`,
     });
+
+    // Variant D: Attribute-less plain <div> layout (Strategy 5: content-anchored discovery)
+    // Includes a code block with .whitespace-pre-wrap inside .markdown AND a prompt composer form
+    const divOnlyDom = `
+      <main>
+        <div class="thread-stream">
+          <div class="turn-row">
+            <div class="rounded-3xl"><div class="whitespace-pre-wrap">How do I check open ports on Linux?</div></div>
+          </div>
+          <div class="turn-row">
+            <div class="markdown prose">
+              <p>Use <code>ss -tulnp</code> to list listening sockets:</p>
+              <pre><code class="language-bash whitespace-pre-wrap">ss -tulnp</code></pre>
+            </div>
+          </div>
+        </div>
+        <form>
+          <div id="prompt-textarea" contenteditable="true" class="whitespace-pre-wrap">Draft prompt text</div>
+          <button data-testid="send-button">Send</button>
+        </form>
+      </main>
+    `;
+    const h4 = mountHtmlFixture(divOnlyDom);
+    hosts.push(h4);
+    const detectedDivOnly = detector.detectMessages(h4);
+    const divOnlyOk =
+      detectedDivOnly.length === 2 &&
+      detectedDivOnly[0].role === 'user' &&
+      detectedDivOnly[1].role === 'assistant' &&
+      detectedDivOnly[0].previewText.includes('open ports') &&
+      detectedDivOnly[1].previewText.includes('ss -tulnp');
+    assertions.push({
+      name: 'Attribute-less <div> thread discovery (ignores code blocks & composer)',
+      passed: divOnlyOk,
+      detail: `Detected ${detectedDivOnly.length} turns (${detectedDivOnly.map((m) => m.role).join(' -> ')}) from plain <div> markup.`,
+    });
+
+    // Variant E: Canvas / Split-View layout where <main> holds an empty editor and chat sits in <aside>
+    const splitViewDom = `
+      <div class="workspace-shell">
+        <main class="canvas-pane"></main>
+        <aside class="chat-pane">
+          <div data-message-author-role="user" data-message-id="canvas-u1">
+            <div class="whitespace-pre-wrap">Refactor this function to be pure.</div>
+          </div>
+          <div data-message-author-role="assistant" data-message-id="canvas-a1">
+            <div class="markdown"><p>I removed the external mutation and returned a new object.</p></div>
+          </div>
+        </aside>
+      </div>
+    `;
+    const h5 = mountHtmlFixture(splitViewDom);
+    hosts.push(h5);
+    const detectedSplit = detector.detectMessages(h5);
+    const splitOk =
+      detectedSplit.length === 2 &&
+      detectedSplit[0].id === 'canvas-u1' &&
+      detectedSplit[1].id === 'canvas-a1';
+    assertions.push({
+      name: 'Split-view / Canvas <aside> fallback when <main> is empty',
+      passed: splitOk,
+      detail: `Detected ${detectedSplit.length} messages across split-view pane.`,
+    });
+
+    // Variant F: Open Shadow DOM host containing ChatGPT turns
+    const h6 = mountHtmlFixture('<div class="shadow-host"></div>');
+    hosts.push(h6);
+    const shadowHost = h6.querySelector('.shadow-host') as HTMLElement;
+    const shadow = shadowHost.attachShadow({ mode: 'open' });
+    shadow.innerHTML = `
+      <div data-turn="user" data-turn-id="sh-1"><div class="whitespace-pre-wrap">Shadow prompt</div></div>
+      <div data-turn="assistant" data-turn-id="sh-2"><div class="markdown"><p>Shadow answer</p></div></div>
+    `;
+    const detectedShadow = detector.detectMessages(h6);
+    const shadowOk =
+      detectedShadow.length === 2 &&
+      detectedShadow[0].role === 'user' &&
+      detectedShadow[1].role === 'assistant';
+    assertions.push({
+      name: 'Open Shadow DOM deep traversal',
+      passed: shadowOk,
+      detail: `Detected ${detectedShadow.length} messages inside open shadowRoot.`,
+    });
   } finally {
     hosts.forEach((h) => document.body.removeChild(h));
   }

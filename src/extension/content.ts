@@ -73,17 +73,58 @@ function initExportinoContentScript(): void {
     const conversationId = adapter.getConversationId(document, conversationUrl);
     const conversationTitle = adapter.getConversationTitle(document);
     const messages = detector.detectMessages(document);
-    return { conversationId, conversationTitle, conversationUrl, messages };
+    const diag = adapter.getLastDiagnostics();
+    return { conversationId, conversationTitle, conversationUrl, messages, diag };
   };
 
   // Watch ChatGPT's SPA navigation & async React hydration so the Side Panel updates
-  // immediately once conversation turns mount or when switching between chats.
+  // reliably even under continuous streaming/DOM mutations (trailing debounce + maxWait flush).
   let lastSnapshotSignature = '';
-  let notifyTimer: number | null = null;
+  let lastObservedUrl = window.location.href;
+  let debounceTimer: number | null = null;
+  let maxWaitTimer: number | null = null;
+  let observer: MutationObserver | null = null;
+
+  const isExtensionContextValid = (): boolean => {
+    try {
+      return Boolean(chrome.runtime?.id);
+    } catch {
+      return false;
+    }
+  };
+
+  const cleanup = () => {
+    if (debounceTimer !== null) {
+      window.clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    if (maxWaitTimer !== null) {
+      window.clearTimeout(maxWaitTimer);
+      maxWaitTimer = null;
+    }
+    observer?.disconnect();
+    observer = null;
+  };
 
   const emitConversationUpdateIfChanged = () => {
+    if (!isExtensionContextValid()) {
+      cleanup();
+      return;
+    }
+
+    if (debounceTimer !== null) {
+      window.clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    if (maxWaitTimer !== null) {
+      window.clearTimeout(maxWaitTimer);
+      maxWaitTimer = null;
+    }
+
     try {
       const scan = scanCurrentDocument();
+      lastObservedUrl = scan.conversationUrl;
+
       const signature = [
         scan.conversationUrl,
         scan.conversationId,
@@ -111,17 +152,34 @@ function initExportinoContentScript(): void {
   };
 
   const scheduleUpdate = () => {
-    if (notifyTimer !== null) {
-      window.clearTimeout(notifyTimer);
+    if (!isExtensionContextValid()) {
+      cleanup();
+      return;
     }
-    notifyTimer = window.setTimeout(() => {
-      notifyTimer = null;
+
+    // Immediate trigger on SPA URL transition (React Router pushState)
+    if (window.location.href !== lastObservedUrl) {
+      lastObservedUrl = window.location.href;
+    }
+
+    if (debounceTimer !== null) {
+      window.clearTimeout(debounceTimer);
+    }
+    debounceTimer = window.setTimeout(() => {
       emitConversationUpdateIfChanged();
-    }, 350);
+    }, 250);
+
+    // Guarantee a flush at least every 1000ms so continuous ChatGPT animations or streaming
+    // never starve the Side Panel update.
+    if (maxWaitTimer === null) {
+      maxWaitTimer = window.setTimeout(() => {
+        emitConversationUpdateIfChanged();
+      }, 1000);
+    }
   };
 
   if (document.documentElement) {
-    const observer = new MutationObserver(() => {
+    observer = new MutationObserver(() => {
       scheduleUpdate();
     });
     observer.observe(document.documentElement, {
@@ -132,6 +190,11 @@ function initExportinoContentScript(): void {
 
   window.addEventListener('popstate', scheduleUpdate);
   window.addEventListener('hashchange', scheduleUpdate);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      scheduleUpdate();
+    }
+  });
 
   // Trigger an initial post-hydration check shortly after load
   scheduleUpdate();
@@ -145,6 +208,13 @@ function initExportinoContentScript(): void {
       if (request.type === 'SCAN_CONVERSATION') {
         try {
           const scan = scanCurrentDocument();
+          console.debug('[Exportino] SCAN_CONVERSATION', {
+            url: scan.conversationUrl,
+            strategy: scan.diag.strategy,
+            scope: scan.diag.scope,
+            count: scan.messages.length,
+            mainCount: scan.diag.mainCount,
+          });
           sendResponse({
             ok: true,
             conversationId: scan.conversationId,
