@@ -1,8 +1,11 @@
 import JSZip from 'jszip';
 import { extractMessagesForCollection } from '../core/collection/collectionExtractor';
 import { CollectionStore } from '../core/collection/collectionStore';
+import { ConversationHydrator } from '../core/dom/conversationHydrator';
+import { ChatGptDomAdapter } from '../core/dom/domAdapter';
 import { MessageDetector } from '../core/dom/messageDetector';
-import { computeSha256Hex } from '../core/packaging/assetManager';
+import { ContentExtractionEngine } from '../core/extraction/extractionEngine';
+import { AssetManager, computeSha256Hex } from '../core/packaging/assetManager';
 import { ExportManager } from '../core/packaging/exportManager';
 import { CONVERSATION_FIXTURES, type ConversationFixture } from './fixtures';
 import {
@@ -620,6 +623,124 @@ async function testModernChatGptDomDetection(): Promise<FixtureTestResult> {
       name: 'Open Shadow DOM deep traversal',
       passed: shadowOk,
       detail: `Detected ${detectedShadow.length} messages inside open shadowRoot.`,
+    });
+
+    // Variant G: Tailwind v4 `[--user-message-width:70%]` & `max-w-(--user-message-width)` on BOTH
+    // user and assistant turns (must NOT misclassify assistant turns as user prompts!)
+    const tailwindRoleCollisionDom = `
+      <main>
+        <article data-testid="conversation-turn-1" class="mx-auto [--user-message-width:70%] max-w-(--user-message-width)">
+          <div data-message-id="tw-u1" class="user-message-bubble-color"><div class="whitespace-pre-wrap">Explain Raft consensus.</div></div>
+        </article>
+        <article data-testid="conversation-turn-2" class="mx-auto [--user-message-width:70%] max-w-(--user-message-width)">
+          <div data-message-id="tw-a1">
+            <div class="markdown prose"><p>Raft achieves consensus via leader election, log replication, and safety invariants.</p></div>
+            <div role="toolbar"><button data-testid="good-response-turn-action-button">Good</button></div>
+          </div>
+        </article>
+      </main>
+    `;
+    const h7 = mountHtmlFixture(tailwindRoleCollisionDom);
+    hosts.push(h7);
+    const detectedTailwind = detector.detectMessages(h7);
+    const tailwindRoleOk =
+      detectedTailwind.length === 2 &&
+      detectedTailwind[0].role === 'user' &&
+      detectedTailwind[1].role === 'assistant';
+    assertions.push({
+      name: 'Accurate assistant role despite Tailwind [--user-message-width] class',
+      passed: tailwindRoleOk,
+      detail: `Classified roles accurately (${detectedTailwind.map((m) => m.role).join(' -> ')}).`,
+    });
+
+    // Variant H: <picture>, linked <a><img></a> images, and HTML-error-page rejection
+    const wrappedImagesDom = `
+      <main>
+        <div data-message-author-role="assistant" data-message-id="img-wrap-1">
+          <div class="markdown">
+            <p>Reference visuals:</p>
+            <picture>
+              <source srcset="${GENERATED_ILLUSTRATION_PNG} 2x" />
+              <img src="${GENERATED_ILLUSTRATION_PNG}" alt="Architecture Diagram" />
+            </picture>
+            <a href="https://example.org/docs">
+              <img src="${UPLOADED_ARCHITECTURE_PNG}" alt="Linked External Chart" />
+            </a>
+            <img src="https://blocked.example.test/photo.png" alt="Blocked Hotlink Image" />
+          </div>
+        </div>
+      </main>
+    `;
+    const h8 = mountHtmlFixture(wrappedImagesDom);
+    hosts.push(h8);
+    const htmlRejectFetcher = async (url: string) => {
+      if (url.includes('blocked.example.test')) {
+        return {
+          bytes: new TextEncoder().encode('<!DOCTYPE html><html><body>403 Forbidden</body></html>'),
+          mimeType: 'text/html',
+        };
+      }
+      return new AssetManager().fetchBinary(url);
+    };
+    const imgEngine = new ContentExtractionEngine();
+    const imgExtract = await imgEngine.extract(h8, {
+      selectedMessageIds: ['img-wrap-1'],
+      assetManager: new AssetManager(htmlRejectFetcher),
+    });
+    const extractedImages = imgExtract.messages[0]?.blocks.filter((b) => b.type === 'image') ?? [];
+    const preservedImgCount = extractedImages.filter((b) => b.status === 'preserved').length;
+    const unavailableImgCount = extractedImages.filter((b) => b.status === 'unavailable').length;
+    const hasUnavailableDiag = imgExtract.diagnostics
+      .getAll()
+      .some((d) => d.code === 'IMAGE_UNAVAILABLE');
+    assertions.push({
+      name: '<picture> & <a><img></a> extraction plus HTML-error rejection',
+      passed: preservedImgCount === 2 && unavailableImgCount === 1 && hasUnavailableDiag,
+      detail: `Preserved ${preservedImgCount} wrapped images and reported ${unavailableImgCount} genuine HTML-blocked failure.`,
+    });
+
+    // Variant I: Virtualized multi-turn conversation (turns unmount/mount across scroll positions)
+    const h9 = mountHtmlFixture('<main><div class="virtual-list"></div></main>');
+    hosts.push(h9);
+    const vList = h9.querySelector('.virtual-list') as HTMLElement;
+    const hydrator = new ConversationHydrator(new ChatGptDomAdapter(), new MessageDetector());
+    const convKey = 'conv-virtual-test::/c/virtual-test';
+
+    // Window 1 (bottom of long chat): only turns 5 & 6 are mounted initially
+    vList.innerHTML = `
+      <article data-testid="conversation-turn-5" data-turn="user" data-turn-id="v-5"><div class="whitespace-pre-wrap">Third prompt</div></article>
+      <article data-testid="conversation-turn-6" data-turn="assistant" data-turn-id="v-6"><div class="markdown"><p>Third answer</p></div></article>
+    `;
+    const firstWindow = hydrator.harvestCurrentDom(h9, convKey);
+    const detectedVirtualGap = hydrator.needsHydrationSweep(h9, convKey);
+
+    // Window 2 (scrolled to top): turns 5 & 6 unmount while turns 1..4 mount
+    vList.innerHTML = `
+      <article data-testid="conversation-turn-1" data-turn="user" data-turn-id="v-1"><div class="whitespace-pre-wrap">First prompt</div></article>
+      <article data-testid="conversation-turn-2" data-turn="assistant" data-turn-id="v-2"><div class="markdown"><p>First answer</p></div></article>
+      <article data-testid="conversation-turn-3" data-turn="user" data-turn-id="v-3"><div class="whitespace-pre-wrap">Second prompt</div></article>
+      <article data-testid="conversation-turn-4" data-turn="assistant" data-turn-id="v-4"><div class="markdown"><p>Second answer</p></div></article>
+    `;
+    const combinedWindow = hydrator.harvestCurrentDom(h9, convKey);
+    const resolvedAll = hydrator.resolveAdaptedNodes(h9, convKey);
+    const vExtract = await new ContentExtractionEngine().extract(h9, {
+      selectedMessageIds: ['v-1', 'v-2', 'v-3', 'v-4', 'v-5', 'v-6', 'nonexistent-id'],
+      preResolvedNodes: resolvedAll,
+    });
+    const orderAndRolesCorrect =
+      firstWindow.length === 2 &&
+      detectedVirtualGap &&
+      combinedWindow.length === 6 &&
+      vExtract.messages.length === 6 &&
+      vExtract.messages.map((m) => m.id).join(',') === 'v-1,v-2,v-3,v-4,v-5,v-6' &&
+      vExtract.messages.map((m) => m.role).join(',') === 'user,assistant,user,assistant,user,assistant';
+    const reportedMissingExplicitly = vExtract.diagnostics
+      .getAll()
+      .some((d) => d.code === 'MESSAGE_MISSING_FROM_DOM' && d.messageId === 'nonexistent-id');
+    assertions.push({
+      name: 'Virtualized long conversation caching, canonical order & explicit missing diagnostic',
+      passed: orderAndRolesCorrect && reportedMissingExplicitly,
+      detail: `Retained all ${vExtract.messages.length} turns across virtualized windows in canonical order and flagged missing ID explicitly.`,
     });
   } finally {
     hosts.forEach((h) => document.body.removeChild(h));

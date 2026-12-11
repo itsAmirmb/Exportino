@@ -1,4 +1,4 @@
-import { ChatGptDomAdapter } from '../dom/domAdapter';
+import { ChatGptDomAdapter, type AdaptedMessageNode } from '../dom/domAdapter';
 import { MessageDetector } from '../dom/messageDetector';
 import { ContentExtractionEngine } from '../extraction/extractionEngine';
 import type { BlockNode, MessageSourceInfo } from '../model/documentModel';
@@ -12,6 +12,7 @@ import {
 
 export interface ExtractForCollectionOptions {
   selectedMessageIds: string[];
+  preResolvedNodes?: AdaptedMessageNode[];
   conversationIdOverride?: string;
   conversationTitleOverride?: string | null;
   conversationUrl?: string;
@@ -31,11 +32,14 @@ export async function extractMessagesForCollection(
   const engine = new ContentExtractionEngine(adapter);
   const assetManager = new AssetManager(options.binaryFetcher);
 
-  const detectedSummaries = detector.detectMessages(domRoot);
+  const detectedSummaries = options.preResolvedNodes
+    ? detector.summarizeAdaptedNodes(options.preResolvedNodes)
+    : detector.detectMessages(domRoot);
   const summaryById = new Map(detectedSummaries.map((s) => [s.id, s]));
 
   const extraction = await engine.extract(domRoot, {
     selectedMessageIds: options.selectedMessageIds,
+    preResolvedNodes: options.preResolvedNodes,
     assetManager,
   });
 

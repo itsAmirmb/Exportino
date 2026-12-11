@@ -19,7 +19,9 @@ const MANIFEST_JSON = `{
     "https://chatgpt.com/*",
     "https://chat.openai.com/*",
     "https://files.oaiusercontent.com/*",
-    "https://*.oaiusercontent.com/*"
+    "https://*.oaiusercontent.com/*",
+    "https://*/*",
+    "http://*/*"
   ],
   "action": {
     "default_popup": "popup.html",

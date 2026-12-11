@@ -156,7 +156,7 @@ function ChromeSidePanelApp() {
   );
 
   const performSingleScan = useCallback(
-    async (generation: number): Promise<number | null> => {
+    async (generation: number, forceHydrate = false): Promise<number | null> => {
       try {
         const tab = await getActiveBrowserTab();
         if (generation !== scanGenerationRef.current) return null;
@@ -180,6 +180,7 @@ function ChromeSidePanelApp() {
 
         const res = await sendMessageWithAutoInject(tab, {
           type: 'SCAN_CONVERSATION',
+          forceHydrate,
         });
         if (generation !== scanGenerationRef.current) return null;
 
@@ -214,11 +215,11 @@ function ChromeSidePanelApp() {
   );
 
   const scanActiveTab = useCallback(
-    async (allowHydrationRetry = true) => {
+    async (allowHydrationRetry = true, forceHydrate = false) => {
       clearPendingRetries();
       const generation = ++scanGenerationRef.current;
 
-      const count = await performSingleScan(generation);
+      const count = await performSingleScan(generation, forceHydrate);
 
       // ChatGPT SPA hydrates conversation turns asynchronously after tab/URL updates.
       // Schedule non-self-cancelling progressive retries until messages mount.
@@ -226,7 +227,7 @@ function ChromeSidePanelApp() {
         retryTimersRef.current = HYDRATION_RETRY_DELAYS_MS.map((delay) =>
           window.setTimeout(() => {
             if (generation === scanGenerationRef.current) {
-              void performSingleScan(generation);
+              void performSingleScan(generation, false);
             }
           }, delay)
         );
@@ -454,7 +455,7 @@ function ChromeSidePanelApp() {
       }}
       onExportCurrent={handleExportCurrentOnly}
       onMergeAndExport={handleMergeAndExport}
-      onRefresh={() => void scanActiveTab(true)}
+      onRefresh={() => void scanActiveTab(true, true)}
       format={format}
       onChangeFormat={setFormat}
       progress={progress}

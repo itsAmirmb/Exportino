@@ -11,19 +11,20 @@ export class ImageExtractor {
     messageId: string,
     caption?: string
   ): Promise<ImageBlockNode> {
-    const src = imgEl.getAttribute('src')?.trim() || imgEl.currentSrc || '';
+    const candidateUrls = this.collectCandidateUrls(imgEl);
+    const primarySrc = candidateUrls[0] ?? '';
     const alt = imgEl.getAttribute('alt')?.trim() || caption || 'Image';
-    const origin = this.inferOrigin(imgEl, role, src);
+    const origin = this.inferOrigin(imgEl, role, primarySrc);
     const simulatedBroken = imgEl.hasAttribute('data-simulate-broken');
 
-    if (!src || simulatedBroken) {
+    if (!primarySrc || simulatedBroken) {
       const reason = simulatedBroken
         ? 'Original image source could not be retrieved (expired signed URL or unreachable host).'
         : 'Image element did not provide a valid source URL.';
       diagnostics.warn('IMAGE_UNAVAILABLE', `Image "${alt}" could not be extracted: ${reason}`, {
         messageId,
         elementType: 'image',
-        detail: src || undefined,
+        detail: primarySrc || undefined,
       });
       return {
         type: 'image',
@@ -31,58 +32,36 @@ export class ImageExtractor {
         alt,
         caption,
         origin,
-        originalUrl: src || undefined,
+        originalUrl: primarySrc || undefined,
         status: 'unavailable',
         warningMessage: reason,
       };
     }
 
-    try {
-      const { bytes, mimeType } = await assetManager.fetchBinary(src);
-      if (bytes.byteLength === 0) {
-        throw new Error('Fetched image payload was empty (0 bytes)');
-      }
+    let lastErr: unknown = null;
 
-      const prefix =
-        origin === 'uploaded' ? 'upload' : origin === 'generated' ? 'generated' : 'image';
+    for (const candidateUrl of candidateUrls) {
+      try {
+        const { bytes, mimeType } = await assetManager.fetchBinary(candidateUrl);
+        if (bytes.byteLength === 0) {
+          throw new Error('Fetched image payload was empty (0 bytes)');
+        }
+        if (this.looksLikeHtmlPayload(bytes, mimeType)) {
+          throw new Error('Remote host returned HTML page instead of image bytes');
+        }
 
-      const stored = await assetManager.registerBytes({
-        category: 'images',
-        bytes,
-        declaredMime: mimeType,
-        hintUrl: src,
-        preferredPrefix: prefix,
-        description: alt,
-      });
+        const prefix =
+          origin === 'uploaded' ? 'upload' : origin === 'generated' ? 'generated' : 'image';
 
-      return {
-        type: 'image',
-        assetId: stored.id,
-        relativePath: stored.relativePath,
-        alt,
-        caption,
-        origin,
-        originalUrl: src.startsWith('data:') ? undefined : src,
-        width: imgEl.naturalWidth || imgEl.width || undefined,
-        height: imgEl.naturalHeight || imgEl.height || undefined,
-        status: 'preserved',
-      };
-    } catch (err) {
-      // Fallback attempt: if image is already decoded cleanly in DOM and same-origin/CORS-allowed, try canvas snapshot
-      const canvasBytes = await this.tryCanvasSnapshot(imgEl);
-      if (canvasBytes) {
         const stored = await assetManager.registerBytes({
           category: 'images',
-          bytes: canvasBytes,
-          declaredMime: 'image/png',
-          preferredPrefix: 'image-snapshot',
+          bytes,
+          declaredMime: mimeType,
+          hintUrl: candidateUrl,
+          preferredPrefix: prefix,
           description: alt,
         });
-        diagnostics.warn(
-          'IMAGE_CORS_FALLBACK',
-          `Original bytes for "${alt}" were blocked; saved lossless PNG snapshot fallback.`,
-          { messageId, elementType: 'image', detail: src }
-        );
+
         return {
           type: 'image',
           assetId: stored.id,
@@ -90,31 +69,143 @@ export class ImageExtractor {
           alt,
           caption,
           origin,
-          originalUrl: src.startsWith('data:') ? undefined : src,
-          width: imgEl.naturalWidth || undefined,
-          height: imgEl.naturalHeight || undefined,
+          originalUrl: candidateUrl.startsWith('data:') ? undefined : candidateUrl,
+          width: imgEl.naturalWidth || imgEl.width || undefined,
+          height: imgEl.naturalHeight || imgEl.height || undefined,
           status: 'preserved',
-          warningMessage: 'Saved rendered PNG fallback because original image bytes were inaccessible.',
         };
+      } catch (err) {
+        lastErr = err;
       }
+    }
 
-      const detail = err instanceof Error ? err.message : String(err);
+    // Fallback attempt: if image is already decoded cleanly in DOM and canvas-readable, save lossless PNG snapshot
+    const canvasBytes = await this.tryCanvasSnapshot(imgEl);
+    if (canvasBytes) {
+      const stored = await assetManager.registerBytes({
+        category: 'images',
+        bytes: canvasBytes,
+        declaredMime: 'image/png',
+        preferredPrefix: 'image-snapshot',
+        description: alt,
+      });
       diagnostics.warn(
-        'IMAGE_UNAVAILABLE',
-        `Image "${alt}" could not be retrieved (${detail}). Placeholder inserted in document.`,
-        { messageId, elementType: 'image', detail: src }
+        'IMAGE_CORS_FALLBACK',
+        `Original bytes for "${alt}" were blocked; saved lossless PNG snapshot fallback.`,
+        { messageId, elementType: 'image', detail: primarySrc }
       );
       return {
         type: 'image',
-        assetId: null,
+        assetId: stored.id,
+        relativePath: stored.relativePath,
         alt,
         caption,
         origin,
-        originalUrl: src.startsWith('data:') ? undefined : src,
-        status: 'unavailable',
-        warningMessage: `Original image unavailable (${detail}).`,
+        originalUrl: primarySrc.startsWith('data:') ? undefined : primarySrc,
+        width: imgEl.naturalWidth || undefined,
+        height: imgEl.naturalHeight || undefined,
+        status: 'preserved',
+        warningMessage: 'Saved rendered PNG fallback because original image bytes were inaccessible.',
       };
     }
+
+    const detail = lastErr instanceof Error ? lastErr.message : String(lastErr ?? 'Unknown error');
+    diagnostics.warn(
+      'IMAGE_UNAVAILABLE',
+      `Image "${alt}" could not be retrieved (${detail}). Placeholder inserted in document.`,
+      { messageId, elementType: 'image', detail: primarySrc }
+    );
+    return {
+      type: 'image',
+      assetId: null,
+      alt,
+      caption,
+      origin,
+      originalUrl: primarySrc.startsWith('data:') ? undefined : primarySrc,
+      status: 'unavailable',
+      warningMessage: `Original image unavailable (${detail}).`,
+    };
+  }
+
+  private collectCandidateUrls(imgEl: HTMLImageElement): string[] {
+    const rawCandidates: string[] = [];
+
+    if (imgEl.currentSrc?.trim()) {
+      rawCandidates.push(imgEl.currentSrc.trim());
+    }
+
+    const attrSrc = imgEl.getAttribute('src')?.trim();
+    if (attrSrc) rawCandidates.push(attrSrc);
+
+    const dataSrc =
+      imgEl.getAttribute('data-src')?.trim() || imgEl.getAttribute('data-original')?.trim();
+    if (dataSrc) rawCandidates.push(dataSrc);
+
+    const srcsetUrls = this.parseSrcsetBestFirst(imgEl.getAttribute('srcset'));
+    rawCandidates.push(...srcsetUrls);
+
+    const picture = imgEl.closest('picture');
+    if (picture) {
+      const sources = Array.from(picture.querySelectorAll('source[srcset]'));
+      for (const source of sources) {
+        rawCandidates.push(...this.parseSrcsetBestFirst(source.getAttribute('srcset')));
+      }
+    }
+
+    const baseUri =
+      imgEl.ownerDocument?.baseURI ||
+      (typeof window !== 'undefined' ? window.location.href : 'https://chatgpt.com/');
+
+    const resolved: string[] = [];
+    const seen = new Set<string>();
+
+    for (const raw of rawCandidates) {
+      if (!raw || raw === '#' || raw.startsWith('javascript:')) continue;
+      let normalized = raw;
+      if (!raw.startsWith('data:') && !raw.startsWith('blob:')) {
+        try {
+          normalized = new URL(raw, baseUri).href;
+        } catch {
+          // Keep raw if URL resolution fails
+        }
+      }
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        resolved.push(normalized);
+      }
+    }
+
+    return resolved;
+  }
+
+  private parseSrcsetBestFirst(srcset: string | null): string[] {
+    if (!srcset) return [];
+    const entries = srcset
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .map((part) => {
+        const tokens = part.split(/\s+/);
+        const url = tokens[0];
+        const descriptor = tokens[1] ?? '';
+        const num = parseFloat(descriptor);
+        const weight = Number.isNaN(num) ? 1 : num;
+        return { url, weight };
+      })
+      .filter((e) => Boolean(e.url));
+
+    entries.sort((a, b) => b.weight - a.weight);
+    return entries.map((e) => e.url);
+  }
+
+  private looksLikeHtmlPayload(bytes: Uint8Array, mimeType?: string): boolean {
+    const mime = mimeType?.split(';')[0]?.trim().toLowerCase() ?? '';
+    if (mime === 'image/svg+xml' || mime.startsWith('image/')) return false;
+    const head = new TextDecoder('utf-8', { fatal: false })
+      .decode(bytes.slice(0, 256))
+      .trimStart()
+      .toLowerCase();
+    return mime === 'text/html' || head.startsWith('<!doctype html') || head.startsWith('<html');
   }
 
   private inferOrigin(imgEl: HTMLImageElement, role: MessageRole, src: string): ImageOrigin {
@@ -128,7 +219,12 @@ export class ImageExtractor {
       return explicit;
     }
     if (role === 'user') return 'uploaded';
-    if (src.includes('dalle') || imgEl.closest('[data-dalle], [data-generated-image]')) {
+    if (
+      src.includes('dalle') ||
+      src.includes('oaiusercontent') ||
+      src.includes('estuary/content') ||
+      imgEl.closest('[data-dalle], [data-generated-image]')
+    ) {
       return 'generated';
     }
     if (src.startsWith('data:')) return 'embedded';

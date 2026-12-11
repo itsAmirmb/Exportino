@@ -1,4 +1,5 @@
 import { extractMessagesForCollection } from '../core/collection/collectionExtractor';
+import { ConversationHydrator } from '../core/dom/conversationHydrator';
 import { ChatGptDomAdapter } from '../core/dom/domAdapter';
 import { MessageDetector } from '../core/dom/messageDetector';
 import { ContentExtractionEngine } from '../core/extraction/extractionEngine';
@@ -29,23 +30,30 @@ if (!window.__EXPORTINO_CONTENT_INITIALIZED__) {
 function initExportinoContentScript(): void {
   const adapter = new ChatGptDomAdapter();
   const detector = new MessageDetector(adapter);
+  const hydrator = new ConversationHydrator(adapter, detector);
   const engine = new ContentExtractionEngine(adapter);
   const organizer = new DocumentOrganizer();
   const markdownRenderer = new MarkdownRenderer();
   const htmlRenderer = new HtmlDocumentRenderer();
 
-  /**
-   * Binary fetcher that decodes data: URIs locally, fetches same-origin/blob URLs directly,
-   * and delegates cross-origin oaiusercontent URLs to the MV3 Service Worker to preserve original bytes.
-   */
-  const extensionBinaryFetcher: BinaryFetcher = async (url: string) => {
-    if (url.startsWith('data:')) {
-      const decoded = decodeDataUri(url);
+  const extensionBinaryFetcher: BinaryFetcher = async (rawUrl: string) => {
+    if (rawUrl.startsWith('data:')) {
+      const decoded = decodeDataUri(rawUrl);
       if (!decoded) throw new Error('Invalid data URI');
       return decoded;
     }
-    if (url.startsWith('blob:') || url.startsWith(window.location.origin)) {
-      const res = await fetch(url);
+
+    let resolvedUrl = rawUrl;
+    if (!rawUrl.startsWith('blob:')) {
+      try {
+        resolvedUrl = new URL(rawUrl, window.location.href).href;
+      } catch {
+        resolvedUrl = rawUrl;
+      }
+    }
+
+    if (resolvedUrl.startsWith('blob:')) {
+      const res = await fetch(resolvedUrl);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return {
         bytes: new Uint8Array(await res.arrayBuffer()),
@@ -53,9 +61,24 @@ function initExportinoContentScript(): void {
       };
     }
 
+    if (resolvedUrl.startsWith(window.location.origin)) {
+      try {
+        const res = await fetch(resolvedUrl, { credentials: 'include' });
+        if (res.ok) {
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          const mimeType = res.headers.get('content-type') ?? undefined;
+          if (bytes.byteLength > 0 && !(mimeType && mimeType.toLowerCase().includes('text/html'))) {
+            return { bytes, mimeType };
+          }
+        }
+      } catch {
+        // Fall through to service worker fetch
+      }
+    }
+
     const response = await chrome.runtime.sendMessage<ExtensionRequest, ExtensionResponse>({
       type: 'FETCH_ASSET_BYTES',
-      url,
+      url: resolvedUrl,
     });
 
     if (!response || !response.ok) {
@@ -68,17 +91,21 @@ function initExportinoContentScript(): void {
     };
   };
 
-  const scanCurrentDocument = () => {
+  const getConversationMeta = () => {
     const conversationUrl = window.location.href;
     const conversationId = adapter.getConversationId(document, conversationUrl);
     const conversationTitle = adapter.getConversationTitle(document);
-    const messages = detector.detectMessages(document);
-    const diag = adapter.getLastDiagnostics();
-    return { conversationId, conversationTitle, conversationUrl, messages, diag };
+    const conversationKey = `${conversationId}::${window.location.pathname}`;
+    return { conversationId, conversationTitle, conversationUrl, conversationKey };
   };
 
-  // Watch ChatGPT's SPA navigation & async React hydration so the Side Panel updates
-  // reliably even under continuous streaming/DOM mutations (trailing debounce + maxWait flush).
+  const scanCurrentDocument = () => {
+    const meta = getConversationMeta();
+    const messages = hydrator.harvestCurrentDom(document, meta.conversationKey);
+    const diag = adapter.getLastDiagnostics();
+    return { ...meta, messages, diag };
+  };
+
   let lastSnapshotSignature = '';
   let lastObservedUrl = window.location.href;
   let debounceTimer: number | null = null;
@@ -106,6 +133,44 @@ function initExportinoContentScript(): void {
     observer = null;
   };
 
+  const pushSnapshotNotification = (scan: ReturnType<typeof scanCurrentDocument>) => {
+    const signature = [
+      scan.conversationUrl,
+      scan.conversationId,
+      scan.conversationTitle ?? '',
+      String(scan.messages.length),
+      scan.messages.map((m) => `${m.id}:${m.role}:${m.wordCount}`).join(','),
+    ].join('|');
+
+    if (signature === lastSnapshotSignature) return;
+    lastSnapshotSignature = signature;
+
+    const notification: ConversationChangedNotification = {
+      type: 'CONVERSATION_CHANGED',
+      conversationId: scan.conversationId,
+      conversationTitle: scan.conversationTitle,
+      conversationUrl: scan.conversationUrl,
+      messages: scan.messages,
+    };
+    chrome.runtime.sendMessage(notification).catch(() => {
+      // Side Panel may be closed
+    });
+  };
+
+  const triggerBackgroundHydrationIfNeeded = (conversationKey: string) => {
+    if (!hydrator.needsHydrationSweep(document, conversationKey)) return;
+    void hydrator
+      .hydrateFullConversation(document, conversationKey)
+      .then(() => {
+        if (!isExtensionContextValid()) return;
+        const hydratedScan = scanCurrentDocument();
+        pushSnapshotNotification(hydratedScan);
+      })
+      .catch(() => {
+        // Ignore transient route transition cancellations
+      });
+  };
+
   const emitConversationUpdateIfChanged = () => {
     if (!isExtensionContextValid()) {
       cleanup();
@@ -124,28 +189,11 @@ function initExportinoContentScript(): void {
     try {
       const scan = scanCurrentDocument();
       lastObservedUrl = scan.conversationUrl;
+      pushSnapshotNotification(scan);
 
-      const signature = [
-        scan.conversationUrl,
-        scan.conversationId,
-        scan.conversationTitle ?? '',
-        String(scan.messages.length),
-        scan.messages.map((m) => `${m.id}:${m.role}:${m.wordCount}`).join(','),
-      ].join('|');
-
-      if (signature === lastSnapshotSignature) return;
-      lastSnapshotSignature = signature;
-
-      const notification: ConversationChangedNotification = {
-        type: 'CONVERSATION_CHANGED',
-        conversationId: scan.conversationId,
-        conversationTitle: scan.conversationTitle,
-        conversationUrl: scan.conversationUrl,
-        messages: scan.messages,
-      };
-      chrome.runtime.sendMessage(notification).catch(() => {
-        // Side Panel may be closed; safely ignore absent receiver
-      });
+      if (scan.messages.length > 0 && hydrator.needsHydrationSweep(document, scan.conversationKey)) {
+        triggerBackgroundHydrationIfNeeded(scan.conversationKey);
+      }
     } catch {
       // Ignore transient DOM states during route transitions
     }
@@ -157,7 +205,6 @@ function initExportinoContentScript(): void {
       return;
     }
 
-    // Immediate trigger on SPA URL transition (React Router pushState)
     if (window.location.href !== lastObservedUrl) {
       lastObservedUrl = window.location.href;
     }
@@ -169,8 +216,6 @@ function initExportinoContentScript(): void {
       emitConversationUpdateIfChanged();
     }, 250);
 
-    // Guarantee a flush at least every 1000ms so continuous ChatGPT animations or streaming
-    // never starve the Side Panel update.
     if (maxWaitTimer === null) {
       maxWaitTimer = window.setTimeout(() => {
         emitConversationUpdateIfChanged();
@@ -188,6 +233,7 @@ function initExportinoContentScript(): void {
     });
   }
 
+  document.addEventListener('scroll', scheduleUpdate, { capture: true, passive: true });
   window.addEventListener('popstate', scheduleUpdate);
   window.addEventListener('hashchange', scheduleUpdate);
   document.addEventListener('visibilitychange', () => {
@@ -196,7 +242,6 @@ function initExportinoContentScript(): void {
     }
   });
 
-  // Trigger an initial post-hydration check shortly after load
   scheduleUpdate();
 
   chrome.runtime.onMessage.addListener(
@@ -206,6 +251,36 @@ function initExportinoContentScript(): void {
       sendResponse: (response: ExtensionResponse) => void
     ) => {
       if (request.type === 'SCAN_CONVERSATION') {
+        if (request.forceHydrate) {
+          (async () => {
+            try {
+              const meta = getConversationMeta();
+              await hydrator.hydrateFullConversation(document, meta.conversationKey, { force: true });
+              const scan = scanCurrentDocument();
+              console.debug('[Exportino] SCAN_CONVERSATION (hydrated)', {
+                url: scan.conversationUrl,
+                strategy: scan.diag.strategy,
+                scope: scan.diag.scope,
+                count: scan.messages.length,
+                roles: scan.messages.map((m) => m.role),
+              });
+              sendResponse({
+                ok: true,
+                conversationId: scan.conversationId,
+                conversationTitle: scan.conversationTitle,
+                conversationUrl: scan.conversationUrl,
+                messages: scan.messages,
+              });
+            } catch (err) {
+              sendResponse({
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          })();
+          return true;
+        }
+
         try {
           const scan = scanCurrentDocument();
           console.debug('[Exportino] SCAN_CONVERSATION', {
@@ -222,6 +297,10 @@ function initExportinoContentScript(): void {
             conversationUrl: scan.conversationUrl,
             messages: scan.messages,
           });
+
+          if (scan.messages.length > 0) {
+            triggerBackgroundHydrationIfNeeded(scan.conversationKey);
+          }
         } catch (err) {
           sendResponse({
             ok: false,
@@ -234,8 +313,19 @@ function initExportinoContentScript(): void {
       if (request.type === 'EXTRACT_FOR_COLLECTION') {
         (async () => {
           try {
+            const meta = getConversationMeta();
+            hydrator.harvestCurrentDom(document, meta.conversationKey);
+            if (
+              !hydrator.hasAllMessageIds(request.selectedMessageIds) ||
+              hydrator.needsHydrationSweep(document, meta.conversationKey)
+            ) {
+              await hydrator.hydrateFullConversation(document, meta.conversationKey);
+            }
+            const preResolvedNodes = hydrator.resolveAdaptedNodes(document, meta.conversationKey);
+
             const entries = await extractMessagesForCollection(document, {
               selectedMessageIds: request.selectedMessageIds,
+              preResolvedNodes,
               conversationUrl: window.location.href,
               binaryFetcher: extensionBinaryFetcher,
             });
@@ -272,9 +362,20 @@ function initExportinoContentScript(): void {
       if (request.type === 'EXTRACT_AND_ORGANIZE') {
         (async () => {
           try {
+            const meta = getConversationMeta();
+            hydrator.harvestCurrentDom(document, meta.conversationKey);
+            if (
+              !hydrator.hasAllMessageIds(request.selectedMessageIds) ||
+              hydrator.needsHydrationSweep(document, meta.conversationKey)
+            ) {
+              await hydrator.hydrateFullConversation(document, meta.conversationKey);
+            }
+            const preResolvedNodes = hydrator.resolveAdaptedNodes(document, meta.conversationKey);
+
             const assetManager = new AssetManager(extensionBinaryFetcher);
             const extracted = await engine.extract(document, {
               selectedMessageIds: request.selectedMessageIds,
+              preResolvedNodes,
               assetManager,
             });
 

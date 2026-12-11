@@ -1,0 +1,361 @@
+import type { DetectedMessageSummary, MessageRole } from '../model/documentModel';
+import { ChatGptDomAdapter, type AdaptedMessageNode } from './domAdapter';
+import { MessageDetector } from './messageDetector';
+
+export interface CachedTurnRecord {
+  id: string;
+  role: MessageRole;
+  turnNumber: number | null;
+  verticalOffset: number | null;
+  firstSeenOrder: number;
+  summary: DetectedMessageSummary;
+  liveElement: HTMLElement;
+  snapshotElement: HTMLElement;
+}
+
+export interface HydrationSweepOptions {
+  stepDelayMs?: number;
+  maxSteps?: number;
+  force?: boolean;
+}
+
+/**
+ * Manages conversation-scoped DOM snapshots and non-destructive scroll-hydration sweeps
+ * to handle ChatGPT's virtualized / progressively loaded long conversations without
+ * losing earlier or off-screen prompt/response exchanges.
+ */
+export class ConversationHydrator {
+  private activeConversationKey: string | null = null;
+  private cache = new Map<string, CachedTurnRecord>();
+  private seenCounter = 0;
+  private hydratedConversationKeys = new Set<string>();
+  private inFlightSweep: Promise<DetectedMessageSummary[]> | null = null;
+
+  constructor(
+    private adapter: ChatGptDomAdapter = new ChatGptDomAdapter(),
+    private detector: MessageDetector = new MessageDetector(adapter)
+  ) {}
+
+  public resetIfConversationChanged(conversationKey: string): boolean {
+    if (this.activeConversationKey !== conversationKey) {
+      this.activeConversationKey = conversationKey;
+      this.cache.clear();
+      this.seenCounter = 0;
+      return true;
+    }
+    return false;
+  }
+
+  public clearCache(): void {
+    this.cache.clear();
+    this.seenCounter = 0;
+    this.hydratedConversationKeys.clear();
+  }
+
+  /**
+   * Scans currently mounted DOM nodes, merges them into the per-conversation cache
+   * (preserving off-screen turns previously captured), and returns all known messages
+   * in canonical chronological order.
+   */
+  public harvestCurrentDom(root: ParentNode, conversationKey: string): DetectedMessageSummary[] {
+    this.resetIfConversationChanged(conversationKey);
+
+    const adapted = this.adapter.getMessageNodes(root);
+    const summaries = this.detector.summarizeAdaptedNodes(adapted);
+    const scrollContainer = this.findScrollContainer(root, adapted[0]?.element ?? null);
+    const containerRectTop =
+      scrollContainer &&
+      scrollContainer !== document.documentElement &&
+      scrollContainer !== document.body
+        ? scrollContainer.getBoundingClientRect().top
+        : 0;
+    const containerScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
+
+    for (let i = 0; i < adapted.length; i++) {
+      const node = adapted[i];
+      const summary = summaries[i];
+      const turnNumber = this.adapter.getTurnNumber(node.element);
+
+      let verticalOffset: number | null = null;
+      try {
+        const rect = node.element.getBoundingClientRect();
+        if (rect.height > 0 || rect.top !== 0) {
+          verticalOffset = Math.round(rect.top - containerRectTop + containerScrollTop);
+        }
+      } catch {
+        // Ignore detached/non-layout elements
+      }
+
+      const existing = this.cache.get(node.id);
+      const cloned = node.element.cloneNode(true) as HTMLElement;
+
+      if (!existing) {
+        this.seenCounter += 1;
+        this.cache.set(node.id, {
+          id: node.id,
+          role: node.role,
+          turnNumber,
+          verticalOffset,
+          firstSeenOrder: this.seenCounter,
+          summary,
+          liveElement: node.element,
+          snapshotElement: cloned,
+        });
+      } else {
+        const nextRole: MessageRole = node.role !== 'unknown' ? node.role : existing.role;
+        const shouldRefreshSnapshot =
+          summary.wordCount >= existing.summary.wordCount ||
+          summary.features.images >= existing.summary.features.images ||
+          node.element.isConnected;
+
+        this.cache.set(node.id, {
+          ...existing,
+          role: nextRole,
+          turnNumber: turnNumber ?? existing.turnNumber,
+          verticalOffset: verticalOffset ?? existing.verticalOffset,
+          summary: shouldRefreshSnapshot
+            ? { ...summary, role: nextRole }
+            : { ...existing.summary, role: nextRole },
+          liveElement: node.element.isConnected ? node.element : existing.liveElement,
+          snapshotElement: shouldRefreshSnapshot ? cloned : existing.snapshotElement,
+        });
+      }
+    }
+
+    return this.getOrderedSummaries();
+  }
+
+  public getOrderedSummaries(): DetectedMessageSummary[] {
+    return this.getOrderedRecords().map((record, idx) => ({
+      ...record.summary,
+      index: idx,
+      role: record.role,
+    }));
+  }
+
+  /**
+   * Builds canonical AdaptedMessageNode instances preferring live connected DOM elements
+   * and seamlessly falling back to cloned DOM snapshots if ChatGPT's virtualizer recycled
+   * off-screen turns.
+   */
+  public resolveAdaptedNodes(root: ParentNode, conversationKey: string): AdaptedMessageNode[] {
+    this.harvestCurrentDom(root, conversationKey);
+    return this.getOrderedRecords().map((record, idx) => {
+      const element = record.liveElement.isConnected
+        ? record.liveElement
+        : record.snapshotElement;
+      const contentRoot = this.adapter.resolveContentRoot(element, record.role);
+      return {
+        id: record.id,
+        index: idx,
+        role: record.role,
+        element,
+        contentRoot,
+      };
+    });
+  }
+
+  public hasAllMessageIds(messageIds: string[]): boolean {
+    return messageIds.every((id) => this.cache.has(id));
+  }
+
+  public hasBeenHydrated(conversationKey: string): boolean {
+    return this.hydratedConversationKeys.has(conversationKey);
+  }
+
+  /**
+   * Detects whether the active ChatGPT thread likely has unmounted or unhydrated turns
+   * outside the current viewport (e.g., long conversation scrolled to the bottom, numbered
+   * turn gap where first visible turn > 2, or empty virtualized turn placeholders).
+   */
+  public needsHydrationSweep(root: ParentNode, conversationKey: string): boolean {
+    if (this.hydratedConversationKeys.has(conversationKey)) {
+      return false;
+    }
+
+    const adapted = this.adapter.getMessageNodes(root);
+    if (adapted.length === 0) return false;
+
+    const turnNumbers = adapted
+      .map((n) => this.adapter.getTurnNumber(n.element))
+      .filter((n): n is number => n !== null);
+    if (turnNumbers.length > 0 && Math.min(...turnNumbers) > 2) {
+      return true;
+    }
+
+    const allTurnShells = root.querySelectorAll<HTMLElement>(
+      '[data-testid*="conversation-turn" i], [data-turn-id], [data-turn]'
+    );
+    if (allTurnShells.length > adapted.length) {
+      return true;
+    }
+
+    const scrollContainer = this.findScrollContainer(root, adapted[0]?.element ?? null);
+    if (scrollContainer) {
+      const scrollableDistance = scrollContainer.scrollHeight - scrollContainer.clientHeight;
+      if (scrollContainer.scrollTop > 120 || scrollableDistance > scrollContainer.clientHeight * 0.4) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /**
+   * Performs a bounded, non-destructive top-to-bottom hydration sweep across the conversation's
+   * scroll container so ChatGPT's React virtualizer mounts all historical turns and triggers
+   * lazy image loading, then restores the user's original scroll position.
+   */
+  public async hydrateFullConversation(
+    root: ParentNode,
+    conversationKey: string,
+    options: HydrationSweepOptions = {}
+  ): Promise<DetectedMessageSummary[]> {
+    this.resetIfConversationChanged(conversationKey);
+
+    if (this.inFlightSweep) {
+      return this.inFlightSweep;
+    }
+
+    if (!options.force && this.hydratedConversationKeys.has(conversationKey)) {
+      return this.harvestCurrentDom(root, conversationKey);
+    }
+
+    const stepDelayMs = options.stepDelayMs ?? 140;
+    const maxSteps = options.maxSteps ?? 60;
+
+    const runSweep = async (): Promise<DetectedMessageSummary[]> => {
+      const initial = this.harvestCurrentDom(root, conversationKey);
+      const firstAdapted = this.adapter.getMessageNodes(root)[0] ?? null;
+      const scrollContainer = this.findScrollContainer(root, firstAdapted?.element ?? null);
+
+      if (!scrollContainer || scrollContainer.scrollHeight <= scrollContainer.clientHeight + 40) {
+        this.hydratedConversationKeys.add(conversationKey);
+        return initial;
+      }
+
+      const originalScrollTop = scrollContainer.scrollTop;
+      const originalScrollBehavior = scrollContainer.style.scrollBehavior;
+
+      try {
+        scrollContainer.style.scrollBehavior = 'auto';
+
+        // Phase 1: Jump to top and handle any lazy-prepended historical chunks if ChatGPT
+        // dynamically expands scrollHeight when reaching scrollTop === 0.
+        scrollContainer.scrollTop = 0;
+        await this.waitForPaint(stepDelayMs);
+        this.promoteLazyImages(root);
+        this.harvestCurrentDom(root, conversationKey);
+
+        let topRetries = 0;
+        let prevHeight = scrollContainer.scrollHeight;
+        while (topRetries < 4) {
+          if (scrollContainer.scrollTop > 0) {
+            scrollContainer.scrollTop = 0;
+            await this.waitForPaint(stepDelayMs);
+          }
+          const nextHeight = scrollContainer.scrollHeight;
+          this.promoteLazyImages(root);
+          this.harvestCurrentDom(root, conversationKey);
+          if (nextHeight <= prevHeight + 20) break;
+          prevHeight = nextHeight;
+          topRetries += 1;
+        }
+
+        // Phase 2: Step steadily from top to bottom harvesting every virtualized viewport band
+        const viewportHeight = Math.max(320, scrollContainer.clientHeight);
+        const stepPx = Math.max(260, Math.floor(viewportHeight * 0.72));
+        let cursor = 0;
+        let steps = 0;
+
+        while (steps < maxSteps) {
+          const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
+          cursor = Math.min(cursor + stepPx, maxScrollTop);
+          scrollContainer.scrollTop = cursor;
+          await this.waitForPaint(stepDelayMs);
+          this.promoteLazyImages(root);
+          this.harvestCurrentDom(root, conversationKey);
+
+          if (cursor >= maxScrollTop) break;
+          steps += 1;
+        }
+
+        this.hydratedConversationKeys.add(conversationKey);
+      } finally {
+        scrollContainer.scrollTop = originalScrollTop;
+        scrollContainer.style.scrollBehavior = originalScrollBehavior;
+      }
+
+      return this.harvestCurrentDom(root, conversationKey);
+    };
+
+    this.inFlightSweep = runSweep().finally(() => {
+      this.inFlightSweep = null;
+    });
+
+    return this.inFlightSweep;
+  }
+
+  public findScrollContainer(
+    root: ParentNode,
+    anchorElement: HTMLElement | null
+  ): HTMLElement | null {
+    let node: HTMLElement | null =
+      anchorElement ?? root.querySelector<HTMLElement>('#thread, main, [role="main"]');
+
+    while (node && node !== document.body && node !== document.documentElement) {
+      const style =
+        typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+          ? window.getComputedStyle(node)
+          : null;
+      const overflowY = style?.overflowY ?? '';
+      const isScrollableStyle =
+        overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay';
+      if (isScrollableStyle && node.scrollHeight > node.clientHeight + 20) {
+        return node;
+      }
+      node = node.parentElement;
+    }
+
+    if (typeof document !== 'undefined' && document.scrollingElement instanceof HTMLElement) {
+      return document.scrollingElement;
+    }
+    return null;
+  }
+
+  private promoteLazyImages(root: ParentNode): void {
+    const imgs = root.querySelectorAll<HTMLImageElement>('img[loading="lazy"]');
+    for (const img of imgs) {
+      img.loading = 'eager';
+    }
+  }
+
+  private waitForPaint(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const finish = () => {
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => resolve());
+        } else {
+          resolve();
+        }
+      };
+      setTimeout(finish, ms);
+    });
+  }
+
+  private getOrderedRecords(): CachedTurnRecord[] {
+    return Array.from(this.cache.values()).sort((a, b) => {
+      if (a.turnNumber !== null && b.turnNumber !== null && a.turnNumber !== b.turnNumber) {
+        return a.turnNumber - b.turnNumber;
+      }
+      if (
+        a.verticalOffset !== null &&
+        b.verticalOffset !== null &&
+        Math.abs(a.verticalOffset - b.verticalOffset) > 4
+      ) {
+        return a.verticalOffset - b.verticalOffset;
+      }
+      return a.firstSeenOrder - b.firstSeenOrder;
+    });
+  }
+}

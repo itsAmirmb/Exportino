@@ -1,12 +1,15 @@
 import type { ContentFeatureCounts, DetectedMessageSummary } from '../model/documentModel';
-import { ChatGptDomAdapter } from './domAdapter';
+import { ChatGptDomAdapter, type AdaptedMessageNode } from './domAdapter';
 
 export class MessageDetector {
   constructor(private adapter: ChatGptDomAdapter = new ChatGptDomAdapter()) {}
 
   public detectMessages(root: ParentNode): DetectedMessageSummary[] {
     const adapted = this.adapter.getMessageNodes(root);
+    return this.summarizeAdaptedNodes(adapted);
+  }
 
+  public summarizeAdaptedNodes(adapted: AdaptedMessageNode[]): DetectedMessageSummary[] {
     return adapted.map((node) => {
       const content = node.contentRoot;
       const features = this.countFeatures(content);

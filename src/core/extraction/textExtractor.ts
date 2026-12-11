@@ -158,6 +158,53 @@ export class TextExtractor {
         continue;
       }
 
+      if (tag === 'picture') {
+        const picImg = el.querySelector('img');
+        if (picImg) {
+          flushInline();
+          blocks.push(
+            await this.imageExtractor.extract(
+              picImg as HTMLImageElement,
+              ctx.role,
+              ctx.assetManager,
+              ctx.diagnostics,
+              ctx.messageId
+            )
+          );
+          continue;
+        }
+      }
+
+      if (tag === 'a' && el.querySelector('img, picture')) {
+        flushInline();
+        const nestedImgs = Array.from(el.querySelectorAll('img'));
+        for (const nestedImg of nestedImgs) {
+          blocks.push(
+            await this.imageExtractor.extract(
+              nestedImg as HTMLImageElement,
+              ctx.role,
+              ctx.assetManager,
+              ctx.diagnostics,
+              ctx.messageId
+            )
+          );
+        }
+        const textOnlyClone = el.cloneNode(true) as HTMLElement;
+        textOnlyClone.querySelectorAll('img, picture, svg').forEach((n) => n.remove());
+        if ((textOnlyClone.textContent ?? '').trim().length > 0) {
+          const linkNode = ctx.linkExtractor.extractLink(
+            el as HTMLAnchorElement,
+            (anchor) => this.extractInlineNodes(anchor, ctx),
+            ctx.diagnostics,
+            ctx.messageId,
+            ctx.references
+          );
+          pendingInline.push(linkNode);
+          flushInline();
+        }
+        continue;
+      }
+
       if (/^h[1-6]$/.test(tag)) {
         flushInline();
         const level = Number(tag[1]) as 1 | 2 | 3 | 4 | 5 | 6;

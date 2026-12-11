@@ -37,10 +37,10 @@ const TURN_OR_MESSAGE_CONTAINER_SELECTOR = [
 ].join(', ');
 
 const ASSISTANT_CONTENT_ANCHOR_SELECTOR =
-  '.markdown, .prose, [class*="markdown"], [data-message-content]';
+  '.markdown, .prose, [data-message-content]';
 
 const USER_CONTENT_ANCHOR_SELECTOR =
-  '.whitespace-pre-wrap, [class*="user-message"], [data-multiline]';
+  '.whitespace-pre-wrap, .user-message-bubble-color, [data-multiline]';
 
 const CHROME_TESTID_PATTERNS = [
   'action-button',
@@ -315,7 +315,7 @@ export class ChatGptDomAdapter {
         if (this.isHeuristicExcluded(el)) return false;
         if (this.containsPromptComposer(el)) return false;
         // Ignore code blocks or whitespace-pre-wrap spans inside assistant markdown bodies
-        if (el.closest('pre, code, .markdown, .prose, [class*="markdown"]')) return false;
+        if (el.closest('pre, code, .markdown, .prose')) return false;
         if (dedupedAssistant.some((a) => a.contains(el) || el.contains(a))) return false;
         return this.hasMeaningfulContent(el);
       }
@@ -561,7 +561,7 @@ export class ChatGptDomAdapter {
   private looksLikeMessageTurn(el: HTMLElement): boolean {
     if (
       el.querySelector(
-        '.markdown, .prose, [class*="markdown"], [data-message-content], .whitespace-pre-wrap'
+        '.markdown, .prose, [data-message-content], .whitespace-pre-wrap, .user-message-bubble-color'
       )
     ) {
       return true;
@@ -587,69 +587,103 @@ export class ChatGptDomAdapter {
     return false;
   }
 
-  private inferRole(el: HTMLElement): MessageRole {
-    // 1. Explicit data-message-author-role on element, descendant, or ancestor
-    const rawAuthorRole = (
-      el.getAttribute('data-message-author-role') ??
-      el
-        .querySelector<HTMLElement>('[data-message-author-role]')
-        ?.getAttribute('data-message-author-role') ??
-      el
-        .closest<HTMLElement>('[data-message-author-role]')
-        ?.getAttribute('data-message-author-role') ??
-      ''
-    ).toLowerCase();
-    if (rawAuthorRole === 'user') return 'user';
-    if (rawAuthorRole === 'assistant') return 'assistant';
+  public getTurnNumber(el: HTMLElement): number | null {
+    const testId =
+      el.getAttribute('data-testid') ??
+      el.closest<HTMLElement>('[data-testid*="conversation-turn" i]')?.getAttribute('data-testid') ??
+      el.querySelector<HTMLElement>('[data-testid*="conversation-turn" i]')?.getAttribute('data-testid');
+    if (!testId) return null;
+    const match = testId.match(/conversation-turn-(\d+)/i);
+    if (!match) return null;
+    const parsed = parseInt(match[1], 10);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
 
-    // 2. Modern ChatGPT data-turn attribute ("user" | "assistant")
-    const rawTurnRole = (
-      el.getAttribute('data-turn') ??
-      el.querySelector<HTMLElement>('[data-turn]')?.getAttribute('data-turn') ??
-      el.closest<HTMLElement>('[data-turn]')?.getAttribute('data-turn') ??
-      ''
-    ).toLowerCase();
-    if (rawTurnRole === 'user') return 'user';
-    if (rawTurnRole === 'assistant') return 'assistant';
+  public inferRole(el: HTMLElement): MessageRole {
+    // 1. Element's own explicit attributes first (highest precision)
+    const selfAuthorRole = (el.getAttribute('data-message-author-role') ?? '').trim().toLowerCase();
+    if (selfAuthorRole === 'user') return 'user';
+    if (selfAuthorRole === 'assistant') return 'assistant';
 
-    // 3. data-testid / class markers
-    if (
-      el.matches('[data-testid*="user-message" i], [class*="user-turn"], [class*="user-message"]') ||
-      el.querySelector(
-        '[data-testid*="user-message" i], [class*="user-turn"], [class*="user-message"]'
-      )
-    ) {
-      return 'user';
+    const selfTurnRole = (el.getAttribute('data-turn') ?? '').trim().toLowerCase();
+    if (selfTurnRole === 'user') return 'user';
+    if (selfTurnRole === 'assistant') return 'assistant';
+
+    // 2. Explicit data-message-author-role or data-turn on direct descendant or ancestor
+    //    (only trusted when unambiguous inside this node)
+    const descendantAuthorRoles = new Set(
+      Array.from(el.querySelectorAll<HTMLElement>('[data-message-author-role]'))
+        .map((n) => (n.getAttribute('data-message-author-role') ?? '').trim().toLowerCase())
+        .filter((r) => r === 'user' || r === 'assistant')
+    );
+    if (descendantAuthorRoles.size === 1) {
+      return descendantAuthorRoles.has('assistant') ? 'assistant' : 'user';
     }
-    if (
-      el.matches(
-        '[data-testid*="assistant-message" i], [class*="agent-turn"], [class*="assistant-turn"]'
-      ) ||
-      el.querySelector(
-        '[data-testid*="assistant-message" i], [class*="agent-turn"], [class*="assistant-turn"], [data-testid*="good-response"], [data-testid*="bad-response"], [data-testid*="regenerate"]'
-      )
-    ) {
-      return 'assistant';
+
+    const ancestorAuthorRole = (
+      el.closest<HTMLElement>('[data-message-author-role]')?.getAttribute('data-message-author-role') ??
+      ''
+    )
+      .trim()
+      .toLowerCase();
+    if (ancestorAuthorRole === 'user') return 'user';
+    if (ancestorAuthorRole === 'assistant') return 'assistant';
+
+    const descendantTurnRoles = new Set(
+      Array.from(el.querySelectorAll<HTMLElement>('[data-turn]'))
+        .map((n) => (n.getAttribute('data-turn') ?? '').trim().toLowerCase())
+        .filter((r) => r === 'user' || r === 'assistant')
+    );
+    if (descendantTurnRoles.size === 1) {
+      return descendantTurnRoles.has('assistant') ? 'assistant' : 'user';
     }
+
+    const ancestorTurnRole = (
+      el.closest<HTMLElement>('[data-turn]')?.getAttribute('data-turn') ?? ''
+    )
+      .trim()
+      .toLowerCase();
+    if (ancestorTurnRole === 'user') return 'user';
+    if (ancestorTurnRole === 'assistant') return 'assistant';
+
+    // 3. Explicit data-testid markers (check assistant & user distinctly, never fuzzy Tailwind class substrings!)
+    const hasAssistantTestId =
+      el.matches('[data-testid="assistant-message" i], [data-testid*="assistant-message" i]') ||
+      Boolean(
+        el.querySelector(
+          '[data-testid="assistant-message" i], [data-testid*="assistant-message" i], [data-testid*="good-response" i], [data-testid*="bad-response" i], [data-testid*="regenerate" i], [data-testid*="model-switcher" i]'
+        )
+      );
+    const hasUserTestId =
+      el.matches('[data-testid="user-message" i], [data-testid*="user-message" i]') ||
+      Boolean(el.querySelector('[data-testid="user-message" i], [data-testid*="user-message" i]'));
+
+    if (hasAssistantTestId && !hasUserTestId) return 'assistant';
+    if (hasUserTestId && !hasAssistantTestId) return 'user';
 
     // 4. Screen-reader turn headings used by ChatGPT ("You said:" / "ChatGPT said:")
     const srHeadings = Array.from(el.querySelectorAll('h5, h6, .sr-only'));
     for (const h of srHeadings) {
       const text = (h.textContent ?? '').trim().toLowerCase();
-      if (text.startsWith('you said')) return 'user';
       if (text.startsWith('chatgpt said') || text.startsWith('assistant said')) return 'assistant';
+      if (text.startsWith('you said')) return 'user';
     }
 
-    // 5. Structural heuristic: ChatGPT renders assistant answers in .markdown / .prose
+    // 5. Exclusive structural signals:
+    //    ChatGPT renders assistant responses inside exact .markdown / .prose / .agent-turn containers.
+    //    NOTE: Never use [class*="user-message"] because ChatGPT Tailwind utilities like
+    //    `max-w-(--user-message-width)` / `[--user-message-width:70%]` appear on assistant turns too!
     if (
-      el.matches('.markdown, .prose, [class*="markdown"]') ||
-      el.querySelector('.markdown, .prose, [class*="markdown"]')
+      el.matches('.markdown, .prose, .agent-turn') ||
+      Boolean(el.querySelector('.markdown, .prose, .agent-turn'))
     ) {
       return 'assistant';
     }
     if (
-      el.matches('.whitespace-pre-wrap, [data-multiline]') ||
-      el.querySelector('.whitespace-pre-wrap, [data-multiline]')
+      el.matches('.user-message-bubble-color, .whitespace-pre-wrap, [data-multiline]') ||
+      Boolean(
+        el.querySelector('.user-message-bubble-color, .whitespace-pre-wrap, [data-multiline]')
+      )
     ) {
       return 'user';
     }

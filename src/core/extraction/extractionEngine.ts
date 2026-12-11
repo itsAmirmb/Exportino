@@ -1,4 +1,4 @@
-import { ChatGptDomAdapter } from '../dom/domAdapter';
+import { ChatGptDomAdapter, type AdaptedMessageNode } from '../dom/domAdapter';
 import { DiagnosticsCollector } from '../model/diagnostics';
 import type {
   ExtractedMessage,
@@ -19,6 +19,7 @@ export interface ExtractionResult {
 
 export interface ExtractionOptions {
   selectedMessageIds: string[];
+  preResolvedNodes?: AdaptedMessageNode[];
   assetManager?: AssetManager;
   diagnostics?: DiagnosticsCollector;
   onProgress?: (event: ExtractionProgressEvent) => void;
@@ -49,9 +50,21 @@ export class ContentExtractionEngine {
     });
 
     const conversationTitle = this.adapter.getConversationTitle(root);
-    const allNodes = this.adapter.getMessageNodes(root);
+    const allNodes = options.preResolvedNodes ?? this.adapter.getMessageNodes(root);
     const selectedSet = new Set(options.selectedMessageIds);
     const targetNodes = allNodes.filter((n) => selectedSet.has(n.id));
+    const foundIds = new Set(targetNodes.map((n) => n.id));
+
+    // Never silently omit selected messages — explicitly report if any requested ID is missing
+    for (const requestedId of options.selectedMessageIds) {
+      if (!foundIds.has(requestedId)) {
+        diagnostics.warn(
+          'MESSAGE_MISSING_FROM_DOM',
+          `Selected message "${requestedId}" was not mounted in the active DOM and could not be recovered.`,
+          { messageId: requestedId }
+        );
+      }
+    }
 
     const extractedMessages: ExtractedMessage[] = [];
 
