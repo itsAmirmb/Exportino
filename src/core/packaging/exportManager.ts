@@ -6,9 +6,15 @@ import type { ExtractionProgressEvent, SemanticDocument } from '../model/documen
 import { DocumentOrganizer } from '../organizer/documentOrganizer';
 import { HtmlDocumentRenderer } from '../renderers/htmlRenderer';
 import { MarkdownRenderer } from '../renderers/markdownRenderer';
-import type { DocumentRenderer, OutputFormatId, RenderedOutput } from '../renderers/rendererInterface';
+import { generatePdfDocument, PdfDocumentRenderer } from '../renderers/pdfRenderer';
+import type {
+  DocumentRenderer,
+  OutputFormatId,
+  RenderedOutput,
+  RenderOptions,
+} from '../renderers/rendererInterface';
 import { AssetManager, type BinaryFetcher } from './assetManager';
-import { PackageBuilder, type BuiltPackage } from './packageBuilder';
+import { PackageBuilder, type BuiltPackage, type BuiltZipEntry } from './packageBuilder';
 
 export interface PipelineRunResult {
   document: SemanticDocument;
@@ -22,6 +28,10 @@ export interface PipelineRunOptions {
   conversationUrl?: string;
   format?: OutputFormatId;
   zipFilename?: string;
+  /** Include clickable "Original prompt / Original response" links in output (default: false) */
+  includeSourceLinks?: boolean;
+  /** Include Table of Contents (defaults to true for PDF, false for Markdown/HTML) */
+  includeTableOfContents?: boolean;
   binaryFetcher?: BinaryFetcher;
   onProgress?: (event: ExtractionProgressEvent) => void;
 }
@@ -29,7 +39,17 @@ export interface PipelineRunOptions {
 export interface CollectionMergeOptions {
   format?: OutputFormatId;
   zipFilename?: string;
+  /** Include clickable "Original prompt / Original response" links in output (default: false) */
+  includeSourceLinks?: boolean;
+  /** Include Table of Contents (defaults to true for PDF, false for Markdown/HTML) */
+  includeTableOfContents?: boolean;
   onProgress?: (event: ExtractionProgressEvent) => void;
+}
+
+function toPdfFilename(rawFilename: string): string {
+  if (/\.pdf$/i.test(rawFilename)) return rawFilename;
+  if (/\.zip$/i.test(rawFilename)) return rawFilename.replace(/\.zip$/i, '.pdf');
+  return `${rawFilename}.pdf`;
 }
 
 export class ExportManager {
@@ -41,6 +61,7 @@ export class ExportManager {
   constructor() {
     this.registerRenderer(new MarkdownRenderer());
     this.registerRenderer(new HtmlDocumentRenderer());
+    this.registerRenderer(new PdfDocumentRenderer());
   }
 
   public registerRenderer(renderer: DocumentRenderer): void {
@@ -91,7 +112,22 @@ export class ExportManager {
       diagnostics: extracted.diagnostics,
     });
 
-    return this.renderAndPackage(semanticDoc, assetManager, format, options.zipFilename, options.onProgress);
+    const renderOptions: RenderOptions = {
+      includeSourceLinks: options.includeSourceLinks === true,
+      includeTableOfContents:
+        options.includeTableOfContents !== undefined
+          ? options.includeTableOfContents
+          : format === 'pdf',
+    };
+
+    return this.renderAndPackage(
+      semanticDoc,
+      assetManager,
+      format,
+      renderOptions,
+      options.zipFilename,
+      options.onProgress
+    );
   }
 
   /**
@@ -120,11 +156,19 @@ export class ExportManager {
     });
 
     const semanticDoc = this.organizer.organize(organizeInput);
+    const renderOptions: RenderOptions = {
+      includeSourceLinks: options.includeSourceLinks === true,
+      includeTableOfContents:
+        options.includeTableOfContents !== undefined
+          ? options.includeTableOfContents
+          : format === 'pdf',
+    };
 
     return this.renderAndPackage(
       semanticDoc,
       assetManager,
       format,
+      renderOptions,
       options.zipFilename ?? 'exportino-merged.zip',
       options.onProgress
     );
@@ -134,9 +178,70 @@ export class ExportManager {
     semanticDoc: SemanticDocument,
     assetManager: AssetManager,
     format: OutputFormatId,
+    renderOptions: RenderOptions,
     zipFilename = 'chatgpt-export.zip',
     onProgress?: (event: ExtractionProgressEvent) => void
   ): Promise<PipelineRunResult> {
+    if (format === 'pdf') {
+      onProgress?.({
+        stage: 'rendering',
+        percent: 88,
+        detail: 'Laying out PDF with Table of Contents',
+      });
+
+      const pdfResult = await generatePdfDocument(semanticDoc, assetManager, renderOptions);
+      const rendered: RenderedOutput = {
+        format: 'pdf',
+        primaryFilename: 'document.pdf',
+        mimeType: 'application/pdf',
+        content: pdfResult.summaryText,
+        binaryBytes: pdfResult.bytes,
+        tocEntries: pdfResult.tocEntries,
+        pageCount: pdfResult.pageCount,
+      };
+
+      onProgress?.({
+        stage: 'packaging',
+        percent: 96,
+        detail: 'Finalizing standalone PDF document',
+      });
+
+      const pdfFilename = toPdfFilename(zipFilename);
+      const entries: BuiltZipEntry[] = [
+        {
+          path: 'document.pdf',
+          byteLength: pdfResult.bytes.byteLength,
+          mimeType: 'application/pdf',
+        },
+        ...assetManager.getAllAssets().map((stored) => ({
+          path: `embedded:${stored.metadata.relativePath}`,
+          byteLength: stored.bytes.byteLength,
+          mimeType: stored.metadata.mimeType,
+          sha256: stored.metadata.sha256,
+        })),
+      ];
+
+      const packageResult: BuiltPackage = {
+        filename: pdfFilename,
+        blob: pdfResult.blob,
+        entries,
+        totalBytes: pdfResult.blob.size,
+      };
+
+      onProgress?.({
+        stage: 'complete',
+        percent: 100,
+        detail: `PDF ready (${pdfResult.pageCount} ${pdfResult.pageCount === 1 ? 'page' : 'pages'})`,
+      });
+
+      return {
+        document: semanticDoc,
+        rendered,
+        assetManager,
+        packageResult,
+      };
+    }
+
     onProgress?.({
       stage: 'rendering',
       percent: 88,
@@ -144,7 +249,7 @@ export class ExportManager {
     });
 
     const renderer = this.getRenderer(format);
-    const rendered = renderer.render(semanticDoc);
+    const rendered = renderer.render(semanticDoc, renderOptions);
 
     onProgress?.({
       stage: 'packaging',

@@ -8,6 +8,7 @@ import type {
 } from '../model/documentModel';
 import { isSafeHttpUrl } from '../navigation/sourceLinks';
 import type { DocumentRenderer, RenderOptions, RenderedOutput } from './rendererInterface';
+import { buildDocumentToc, type DocumentToc } from './tocBuilder';
 
 /**
  * Secondary Format Renderer demonstrating strict format independence.
@@ -21,14 +22,30 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
   public render(doc: SemanticDocument, options: RenderOptions = {}): RenderedOutput {
     const assetBase = options.assetBasePath ?? '';
     const previewUrls = options.previewAssetUrls ?? {};
+    const includeSourceLinks = options.includeSourceLinks === true;
+    const includeToc = options.includeTableOfContents === true;
     const isMultiConv = countDistinctSourceConversations(doc.sections) > 1;
+    const toc = includeToc ? buildDocumentToc(doc) : null;
 
     const bodyParts: string[] = [];
     if (doc.title) {
       bodyParts.push(`<h1>${escapeHtml(doc.title)}</h1>`);
     }
+    if (toc && toc.entries.length > 0) {
+      const tocItems = toc.entries
+        .map(
+          (entry) =>
+            `<li class="toc-item toc-depth-${entry.depth}"><a href="#${escapeHtml(entry.id)}"><span class="toc-num">${escapeHtml(entry.number)}</span><span class="toc-title">${escapeHtml(entry.title)}</span></a></li>`
+        )
+        .join('\n');
+      bodyParts.push(
+        `<nav class="toc" aria-label="Table of contents"><div class="toc-heading">Table of Contents</div><ol class="toc-list">${tocItems}</ol></nav>`
+      );
+    }
     for (const section of doc.sections) {
-      bodyParts.push(this.renderSection(section, assetBase, previewUrls, isMultiConv));
+      bodyParts.push(
+        this.renderSection(section, assetBase, previewUrls, isMultiConv, includeSourceLinks, toc)
+      );
     }
     if (doc.references.length > 0) {
       const items = doc.references
@@ -37,7 +54,10 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
             `<li id="ref-${escapeHtml(r.id)}"><a href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(r.title || r.label)}</a></li>`
         )
         .join('\n');
-      bodyParts.push(`<section class="references"><h2>References</h2><ol>${items}</ol></section>`);
+      const refAnchorAttr = toc?.referencesEntry ? ` id="${escapeHtml(toc.referencesEntry.id)}"` : '';
+      bodyParts.push(
+        `<section class="references"${refAnchorAttr}><h2>References</h2><ol>${items}</ol></section>`
+      );
     }
 
     const html = `<!doctype html>
@@ -400,8 +420,55 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
     .source-link-sep {
       color: #cbd5e1;
     }
+    .toc {
+      margin: 1.5rem 0 2.25rem;
+      padding: 1.15rem 1.35rem;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      background: #f8fafc;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    .toc-heading {
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #475569;
+      margin: 0 0 0.75rem;
+    }
+    .toc-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+    .toc-item { margin: 0.28rem 0; }
+    .toc-item a {
+      display: flex;
+      align-items: baseline;
+      gap: 0.55rem;
+      text-decoration: none;
+      color: #0f172a;
+      font-size: 0.9rem;
+      line-height: 1.45;
+    }
+    .toc-item a:hover .toc-title { color: #0f766e; text-decoration: underline; }
+    .toc-num {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: #0f766e;
+      min-width: 1.75rem;
+      font-variant-numeric: tabular-nums;
+    }
+    .toc-depth-0 a { font-weight: 600; }
+    .toc-depth-1 { padding-left: 1.25rem; }
+    .toc-depth-1 a { color: #334155; font-size: 0.86rem; }
+    .toc-depth-2 { padding-left: 2.4rem; }
+    .toc-depth-2 a { color: #475569; font-size: 0.82rem; }
     @media print {
-      .source-nav { display: none; }
+      body { margin: 0; max-width: none; padding: 0; }
+      .toc { break-inside: avoid; break-after: page; }
+      h2, h3, h4 { break-after: avoid; }
+      pre, table, figure, .callout, .timeline-card, .flow-diagram { break-inside: avoid; }
     }
   </style>
 </head>
@@ -415,6 +482,7 @@ ${bodyParts.join('\n')}
       primaryFilename: 'document.html',
       mimeType: 'text/html;charset=utf-8',
       content: html,
+      tocEntries: toc?.entries,
     };
   }
 
@@ -422,24 +490,36 @@ ${bodyParts.join('\n')}
     section: DocumentSection,
     assetBase: string,
     previewUrls: Record<string, string>,
-    isMultiConv: boolean
+    isMultiConv: boolean,
+    includeSourceLinks: boolean,
+    toc: DocumentToc | null
   ): string {
     const parts: string[] = [];
+    const sectionToc = toc?.sectionEntryMap.get(section.id);
+    const sectionIdAttr = sectionToc ? ` id="${escapeHtml(sectionToc.id)}"` : '';
     if (section.heading) {
       const tag = `h${Math.max(2, Math.min(6, section.level))}`;
       parts.push(`<${tag}>${escapeHtml(section.heading)}</${tag}>`);
     }
-    const sourceNavHtml = this.renderSourceNav(section.sources, isMultiConv);
-    if (sourceNavHtml) {
-      parts.push(sourceNavHtml);
+    if (includeSourceLinks) {
+      const sourceNavHtml = this.renderSourceNav(section.sources, isMultiConv);
+      if (sourceNavHtml) {
+        parts.push(sourceNavHtml);
+      }
     }
-    for (const block of section.blocks) {
-      parts.push(this.renderBlock(block, assetBase, previewUrls));
-    }
+    section.blocks.forEach((block, blockIdx) => {
+      const blockToc = toc?.blockHeadingEntryMap.get(`${section.id}::block-${blockIdx}`);
+      if (block.type === 'heading' && blockToc) {
+        const tag = `h${Math.max(2, Math.min(6, block.level))}`;
+        parts.push(`<${tag} id="${escapeHtml(blockToc.id)}">${this.renderInlines(block.children)}</${tag}>`);
+      } else {
+        parts.push(this.renderBlock(block, assetBase, previewUrls));
+      }
+    });
     for (const sub of section.subsections) {
-      parts.push(this.renderSection(sub, assetBase, previewUrls, isMultiConv));
+      parts.push(this.renderSection(sub, assetBase, previewUrls, isMultiConv, includeSourceLinks, toc));
     }
-    return `<section data-section-kind="${section.kind}">${parts.join('\n')}</section>`;
+    return `<section${sectionIdAttr} data-section-kind="${section.kind}">${parts.join('\n')}</section>`;
   }
 
   private renderSourceNav(

@@ -1,4 +1,5 @@
 import { AlertTriangle, ArrowUpRight } from 'lucide-react';
+import { useMemo } from 'react';
 import type {
   BlockNode,
   DocumentSection,
@@ -8,10 +9,14 @@ import type {
   TableBlockNode,
 } from '../core/model/documentModel';
 import { isSafeHttpUrl } from '../core/navigation/sourceLinks';
+import { buildDocumentToc, type DocumentToc, type TocEntry } from '../core/renderers/tocBuilder';
 
 interface DocumentPreviewProps {
   document: SemanticDocument | null;
   previewAssetUrls: Record<string, string>;
+  includeSourceLinks?: boolean;
+  showTableOfContents?: boolean;
+  tocEntries?: TocEntry[];
   onNavigateToSource?: (source: SourceLinkRef) => void;
 }
 
@@ -37,8 +42,13 @@ function countDistinctSourceConversations(sections: DocumentSection[]): number {
 export function DocumentPreview({
   document: doc,
   previewAssetUrls,
+  includeSourceLinks = false,
+  showTableOfContents = false,
+  tocEntries,
   onNavigateToSource,
 }: DocumentPreviewProps) {
+  const computedToc = useMemo(() => (doc ? buildDocumentToc(doc) : null), [doc]);
+
   if (!doc || (doc.sections.length === 0 && !doc.title)) {
     return (
       <div className="py-16 px-6 text-center text-sm text-slate-500">
@@ -48,6 +58,13 @@ export function DocumentPreview({
   }
 
   const isMultiConv = countDistinctSourceConversations(doc.sections) > 1;
+  const displayTocEntries: TocEntry[] =
+    tocEntries && tocEntries.length > 0 ? tocEntries : (computedToc?.entries ?? []);
+
+  const handleTocJump = (entryId: string) => {
+    const target = document.getElementById(`preview-${entryId}`);
+    target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
 
   return (
     <article className="max-w-[68ch] mx-auto py-8 px-6 text-slate-900 font-serif">
@@ -59,6 +76,52 @@ export function DocumentPreview({
         </header>
       )}
 
+      {showTableOfContents && displayTocEntries.length > 0 && (
+        <nav
+          aria-label="Table of contents"
+          className="mb-8 p-4 rounded-lg border border-slate-200 bg-slate-50/90 font-sans"
+        >
+          <p className="text-[11px] font-bold uppercase tracking-wider text-teal-800 mb-2.5">
+            Table of Contents
+          </p>
+          <ol className="space-y-1.5">
+            {displayTocEntries.map((entry) => (
+              <li
+                key={entry.id}
+                style={{ paddingLeft: `${entry.depth * 14}px` }}
+                className="flex items-baseline gap-2 text-xs"
+              >
+                <span className="font-mono text-[11px] font-semibold text-teal-700 shrink-0 tabular-nums">
+                  {entry.number}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleTocJump(entry.id)}
+                  className={`text-left hover:text-teal-700 hover:underline underline-offset-2 truncate ${
+                    entry.depth === 0
+                      ? 'font-semibold text-slate-900'
+                      : 'font-normal text-slate-700'
+                  }`}
+                >
+                  {entry.title}
+                </button>
+                {entry.pageNumber !== undefined && (
+                  <>
+                    <span
+                      className="flex-1 border-b border-dotted border-slate-300 mx-1"
+                      aria-hidden="true"
+                    />
+                    <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
+                      {entry.pageNumber}
+                    </span>
+                  </>
+                )}
+              </li>
+            ))}
+          </ol>
+        </nav>
+      )}
+
       <div className="space-y-8">
         {doc.sections.map((section) => (
           <SectionView
@@ -66,13 +129,18 @@ export function DocumentPreview({
             section={section}
             assetUrls={previewAssetUrls}
             isMultiConv={isMultiConv}
+            includeSourceLinks={includeSourceLinks}
+            toc={computedToc}
             onNavigateToSource={onNavigateToSource}
           />
         ))}
       </div>
 
       {doc.references.length > 0 && (
-        <section className="mt-10 pt-6 border-t border-slate-200">
+        <section
+          id={computedToc?.referencesEntry ? `preview-${computedToc.referencesEntry.id}` : undefined}
+          className="mt-10 pt-6 border-t border-slate-200"
+        >
           <h2 className="font-sans text-base font-semibold text-slate-900 mb-3">References</h2>
           <ol className="space-y-1.5 text-sm text-slate-700 list-decimal pl-5">
             {doc.references.map((ref) => (
@@ -98,11 +166,15 @@ function SectionView({
   section,
   assetUrls,
   isMultiConv,
+  includeSourceLinks,
+  toc,
   onNavigateToSource,
 }: {
   section: DocumentSection;
   assetUrls: Record<string, string>;
   isMultiConv: boolean;
+  includeSourceLinks: boolean;
+  toc: DocumentToc | null;
   onNavigateToSource?: (source: SourceLinkRef) => void;
 }) {
   const HeadingTag =
@@ -114,14 +186,21 @@ function SectionView({
         ? 'font-sans text-base font-semibold text-slate-800 mb-2'
         : 'font-sans text-sm font-semibold text-slate-800 mb-1.5';
 
-  const validSources = (section.sources ?? []).filter(
-    (src, idx, list) =>
-      isSafeHttpUrl(src.deepLinkUrl) &&
-      list.findIndex((item) => item.deepLinkUrl === src.deepLinkUrl) === idx
-  );
+  const sectionToc = toc?.sectionEntryMap.get(section.id);
+
+  const validSources = includeSourceLinks
+    ? (section.sources ?? []).filter(
+        (src, idx, list) =>
+          isSafeHttpUrl(src.deepLinkUrl) &&
+          list.findIndex((item) => item.deepLinkUrl === src.deepLinkUrl) === idx
+      )
+    : [];
 
   return (
-    <section className="space-y-4">
+    <section
+      id={sectionToc ? `preview-${sectionToc.id}` : undefined}
+      className="space-y-4 scroll-mt-4"
+    >
       <div>
         {section.heading && <HeadingTag className={headingClass}>{section.heading}</HeadingTag>}
         {validSources.length > 0 && (
@@ -173,9 +252,18 @@ function SectionView({
         )}
       </div>
       <div className="space-y-3.5">
-        {section.blocks.map((block, idx) => (
-          <BlockView key={idx} block={block} assetUrls={assetUrls} />
-        ))}
+        {section.blocks.map((block, idx) => {
+          const blockToc = toc?.blockHeadingEntryMap.get(`${section.id}::block-${idx}`);
+          return (
+            <div
+              key={idx}
+              id={blockToc ? `preview-${blockToc.id}` : undefined}
+              className={blockToc ? 'scroll-mt-4' : undefined}
+            >
+              <BlockView block={block} assetUrls={assetUrls} />
+            </div>
+          );
+        })}
       </div>
       {section.subsections.length > 0 && (
         <div className="space-y-6 pt-2">
@@ -185,6 +273,8 @@ function SectionView({
               section={sub}
               assetUrls={assetUrls}
               isMultiConv={isMultiConv}
+              includeSourceLinks={includeSourceLinks}
+              toc={toc}
               onNavigateToSource={onNavigateToSource}
             />
           ))}

@@ -43,6 +43,8 @@ export type ExtensionRequest =
       type: 'EXTRACT_AND_ORGANIZE';
       selectedMessageIds: string[];
       format: OutputFormatId;
+      includeSourceLinks?: boolean;
+      includeTableOfContents?: boolean;
     }
   | {
       type: 'EXTRACT_FOR_COLLECTION';

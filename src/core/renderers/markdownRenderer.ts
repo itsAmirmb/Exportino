@@ -9,6 +9,7 @@ import type {
 } from '../model/documentModel';
 import { isSafeHttpUrl } from '../navigation/sourceLinks';
 import type { DocumentRenderer, RenderOptions, RenderedOutput } from './rendererInterface';
+import { buildDocumentToc } from './tocBuilder';
 
 export class MarkdownRenderer implements DocumentRenderer {
   public readonly format = 'markdown' as const;
@@ -17,6 +18,8 @@ export class MarkdownRenderer implements DocumentRenderer {
 
   public render(doc: SemanticDocument, options: RenderOptions = {}): RenderedOutput {
     const assetBase = options.assetBasePath ?? '';
+    const includeSourceLinks = options.includeSourceLinks === true;
+    const includeToc = options.includeTableOfContents === true;
     const isMultiConv = countDistinctSourceConversations(doc.sections) > 1;
     const chunks: string[] = [];
 
@@ -24,8 +27,22 @@ export class MarkdownRenderer implements DocumentRenderer {
       chunks.push(`# ${doc.title}`);
     }
 
+    const toc = includeToc ? buildDocumentToc(doc) : null;
+    if (toc && toc.entries.length > 0) {
+      const tocLines = toc.entries.map((entry) => {
+        const indent = '  '.repeat(entry.depth);
+        const slug = entry.title
+          .toLowerCase()
+          .replace(/[^a-z0-9\s-]/g, '')
+          .trim()
+          .replace(/\s+/g, '-');
+        return `${indent}- [${entry.number}. ${entry.title}](#${slug || entry.id})`;
+      });
+      chunks.push(`## Table of Contents\n\n${tocLines.join('\n')}`);
+    }
+
     for (const section of doc.sections) {
-      const rendered = this.renderSection(section, assetBase, isMultiConv);
+      const rendered = this.renderSection(section, assetBase, isMultiConv, includeSourceLinks);
       if (rendered.trim()) {
         chunks.push(rendered);
       }
@@ -46,13 +63,15 @@ export class MarkdownRenderer implements DocumentRenderer {
       primaryFilename: 'document.md',
       mimeType: 'text/markdown;charset=utf-8',
       content,
+      tocEntries: toc?.entries,
     };
   }
 
   private renderSection(
     section: DocumentSection,
     assetBase: string,
-    isMultiConv: boolean
+    isMultiConv: boolean,
+    includeSourceLinks: boolean
   ): string {
     const parts: string[] = [];
 
@@ -61,9 +80,11 @@ export class MarkdownRenderer implements DocumentRenderer {
       parts.push(`${hashes} ${section.heading}`);
     }
 
-    const sourceLine = this.renderSourceLinks(section.sources, isMultiConv);
-    if (sourceLine) {
-      parts.push(sourceLine);
+    if (includeSourceLinks) {
+      const sourceLine = this.renderSourceLinks(section.sources, isMultiConv);
+      if (sourceLine) {
+        parts.push(sourceLine);
+      }
     }
 
     for (const block of section.blocks) {
@@ -74,7 +95,7 @@ export class MarkdownRenderer implements DocumentRenderer {
     }
 
     for (const sub of section.subsections) {
-      const renderedSub = this.renderSection(sub, assetBase, isMultiConv);
+      const renderedSub = this.renderSection(sub, assetBase, isMultiConv, includeSourceLinks);
       if (renderedSub.trim()) {
         parts.push(renderedSub);
       }

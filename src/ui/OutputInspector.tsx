@@ -1,5 +1,5 @@
-import { AlertTriangle, Check, Copy, FileArchive, Info } from 'lucide-react';
-import { useLayoutEffect, useRef, useState } from 'react';
+import { AlertTriangle, Check, Copy, FileArchive, FileText, Info } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { SourceLinkRef } from '../core/model/documentModel';
 import type { PipelineRunResult } from '../core/packaging/exportManager';
 import { DocumentPreview } from './DocumentPreview';
@@ -9,6 +9,8 @@ type InspectorTab = 'document' | 'source' | 'ast' | 'package';
 interface OutputInspectorProps {
   result: PipelineRunResult | null;
   previewAssetUrls: Record<string, string>;
+  includeSourceLinks?: boolean;
+  includeTableOfContents?: boolean;
   fullBleed?: boolean;
   onNavigateToSource?: (source: SourceLinkRef) => void;
 }
@@ -22,11 +24,14 @@ function formatBytes(bytes: number): string {
 export function OutputInspector({
   result,
   previewAssetUrls,
+  includeSourceLinks = false,
+  includeTableOfContents = false,
   fullBleed = false,
   onNavigateToSource,
 }: OutputInspectorProps) {
   const [tab, setTab] = useState<InspectorTab>('document');
   const [copied, setCopied] = useState(false);
+  const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null);
   const bodyScrollRef = useRef<HTMLDivElement | null>(null);
   const tabScrollTopRef = useRef<Record<InspectorTab, number>>({
     document: 0,
@@ -34,6 +39,20 @@ export function OutputInspector({
     ast: 0,
     package: 0,
   });
+
+  const isPdf = result?.rendered.format === 'pdf';
+
+  useEffect(() => {
+    if (!result || result.rendered.format !== 'pdf') {
+      setPdfPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(result.packageResult.blob);
+    setPdfPreviewUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [result]);
 
   useLayoutEffect(() => {
     const el = bodyScrollRef.current;
@@ -55,6 +74,12 @@ export function OutputInspector({
   const doc = result?.document ?? null;
   const warningCount =
     doc?.diagnostics.filter((d) => d.severity === 'warning' || d.severity === 'error').length ?? 0;
+  const sourceTabLabel =
+    result?.rendered.format === 'pdf'
+      ? 'PDF'
+      : result?.rendered.format === 'html'
+        ? 'HTML'
+        : 'Markdown';
 
   return (
     <div
@@ -70,9 +95,9 @@ export function OutputInspector({
           {(
             [
               { id: 'document', label: 'Document' },
-              { id: 'source', label: result?.rendered.format === 'html' ? 'HTML' : 'Markdown' },
+              { id: 'source', label: sourceTabLabel },
               { id: 'ast', label: 'Model AST' },
-              { id: 'package', label: 'ZIP & Assets' },
+              { id: 'package', label: isPdf ? 'PDF & Assets' : 'ZIP & Assets' },
             ] as Array<{ id: InspectorTab; label: string }>
           ).map((item) => (
             <button
@@ -93,7 +118,10 @@ export function OutputInspector({
         <div className="flex items-center gap-3 shrink-0">
           {result && (
             <span className="hidden xl:inline text-xs text-slate-500 tabular-nums whitespace-nowrap">
-              {result.packageResult.entries.length} files · {formatBytes(result.packageResult.totalBytes)}
+              {isPdf && result.rendered.pageCount
+                ? `${result.rendered.pageCount} ${result.rendered.pageCount === 1 ? 'page' : 'pages'} · `
+                : `${result.packageResult.entries.length} files · `}
+              {formatBytes(result.packageResult.totalBytes)}
               {warningCount > 0 ? ` · ${warningCount} warning${warningCount === 1 ? '' : 's'}` : ''}
             </span>
           )}
@@ -104,7 +132,7 @@ export function OutputInspector({
               className="px-2.5 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
             >
               {copied ? <Check className="w-3.5 h-3.5 text-teal-700" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>{copied ? 'Copied' : 'Copy'}</span>
+              <span>{copied ? 'Copied' : isPdf && tab === 'source' ? 'Copy TOC' : 'Copy'}</span>
             </button>
           )}
         </div>
@@ -122,16 +150,49 @@ export function OutputInspector({
           <DocumentPreview
             document={doc}
             previewAssetUrls={previewAssetUrls}
+            includeSourceLinks={includeSourceLinks}
+            showTableOfContents={includeTableOfContents}
+            tocEntries={result?.rendered.tocEntries}
             onNavigateToSource={onNavigateToSource}
           />
         )}
 
         {tab === 'source' && (
-          <div className="p-4">
+          <div className={isPdf ? 'h-full flex flex-col' : 'p-4'}>
             {result ? (
-              <pre className="p-4 rounded-md bg-slate-950 text-slate-100 font-mono text-xs leading-relaxed overflow-x-auto whitespace-pre-wrap break-words">
-                {result.rendered.content}
-              </pre>
+              isPdf ? (
+                <div className="flex-1 flex flex-col min-h-[420px]">
+                  <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50/80 flex items-center justify-between gap-2 text-xs text-slate-600">
+                    <span className="flex items-center gap-1.5 font-medium text-slate-800">
+                      <FileText className="w-3.5 h-3.5 text-teal-700" />
+                      <span>{result.packageResult.filename}</span>
+                    </span>
+                    <span className="tabular-nums text-slate-500">
+                      {result.rendered.pageCount ?? 1}{' '}
+                      {(result.rendered.pageCount ?? 1) === 1 ? 'page' : 'pages'} ·{' '}
+                      {formatBytes(result.packageResult.totalBytes)}
+                      {result.rendered.tocEntries && result.rendered.tocEntries.length > 0
+                        ? ` · ${result.rendered.tocEntries.length} TOC entries`
+                        : ''}
+                    </span>
+                  </div>
+                  {pdfPreviewUrl ? (
+                    <iframe
+                      src={pdfPreviewUrl}
+                      title="Generated PDF Preview"
+                      className="w-full flex-1 min-h-[460px] border-0 bg-slate-100"
+                    />
+                  ) : (
+                    <pre className="p-4 font-mono text-xs text-slate-800 whitespace-pre-wrap">
+                      {result.rendered.content}
+                    </pre>
+                  )}
+                </div>
+              ) : (
+                <pre className="p-4 rounded-md bg-slate-950 text-slate-100 font-mono text-xs leading-relaxed overflow-x-auto whitespace-pre-wrap break-words">
+                  {result.rendered.content}
+                </pre>
+              )
             ) : (
               <p className="py-12 text-center text-sm text-slate-500">
                 Select messages to inspect rendered output.

@@ -70,14 +70,42 @@ export async function runFixtureTest(fixture: ConversationFixture): Promise<Fixt
         : 'Output reads as standalone document with zero role prefixes.',
     });
 
-    // 1b. Universal check: Original-source deep links present for selected messages
-    const hasSourceLinks = md.includes(`${fixtureUrl}#exportino-msg=`);
+    // 1b. Universal check: Original-source links are OFF by default and emitted when opted in
+    const omittedByDefault =
+      !md.includes(`${fixtureUrl}#exportino-msg=`) &&
+      !/Original (prompt|response|message)/i.test(md);
+    const optedInMd = exportManager
+      .getRenderer('markdown')
+      .render(doc, { includeSourceLinks: true }).content;
+    const emittedWhenOptedIn = optedInMd.includes(`${fixtureUrl}#exportino-msg=`);
     assertions.push({
-      name: 'Original source navigation links',
-      passed: hasSourceLinks,
-      detail: hasSourceLinks
-        ? 'Embedded clickable ChatGPT deep-link references for exported sections.'
-        : 'Missing #exportino-msg= source deep-link references in rendered output.',
+      name: 'Original source links optional (off by default)',
+      passed: omittedByDefault && emittedWhenOptedIn,
+      detail:
+        omittedByDefault && emittedWhenOptedIn
+          ? 'Source links omitted by default and accurately emitted when includeSourceLinks is enabled.'
+          : !omittedByDefault
+            ? 'Source links leaked into default output even though includeSourceLinks defaults to false.'
+            : 'Missing #exportino-msg= deep links when includeSourceLinks is enabled.',
+    });
+
+    // 1c. Universal check: PDF export with Table of Contents produces valid binary PDF
+    const pdfRendered = exportManager
+      .getRenderer('pdf')
+      .render(doc, { includeTableOfContents: true, includeSourceLinks: false });
+    const pdfHeader = pdfRendered.binaryBytes
+      ? new TextDecoder().decode(pdfRendered.binaryBytes.subarray(0, 5))
+      : '';
+    const pdfValid =
+      pdfHeader === '%PDF-' &&
+      (pdfRendered.pageCount ?? 0) >= 1 &&
+      (pdfRendered.tocEntries?.length ?? 0) >= 1;
+    assertions.push({
+      name: 'PDF export with Table of Contents',
+      passed: pdfValid,
+      detail: pdfValid
+        ? `Generated valid PDF (${pdfRendered.pageCount} page(s), ${pdfRendered.tocEntries?.length} TOC entries).`
+        : 'PDF renderer did not produce a valid %PDF- binary or Table of Contents entries.',
     });
 
     // 2. Universal check: ZIP integrity (actually open the generated ZIP with JSZip and verify entries)

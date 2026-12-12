@@ -623,8 +623,27 @@ function initExportinoContentScript(): void {
               diagnostics: extracted.diagnostics,
             });
 
-            const renderer = request.format === 'html' ? htmlRenderer : markdownRenderer;
-            const rendered = renderer.render(semanticDoc);
+            const renderOpts = {
+              includeSourceLinks: request.includeSourceLinks === true,
+              includeTableOfContents: request.includeTableOfContents === true,
+            };
+
+            let primaryFilename = 'document.md';
+            let mimeType = 'text/markdown;charset=utf-8';
+            let renderedContent = '';
+
+            if (request.format === 'pdf') {
+              // PDF binary generation runs in the Side Panel so content.js stays lean
+              primaryFilename = 'document.pdf';
+              mimeType = 'application/pdf';
+              renderedContent = '';
+            } else {
+              const renderer = request.format === 'html' ? htmlRenderer : markdownRenderer;
+              const rendered = renderer.render(semanticDoc, renderOpts);
+              primaryFilename = rendered.primaryFilename;
+              mimeType = rendered.mimeType;
+              renderedContent = rendered.content;
+            }
 
             const serializedAssets = assetManager.getAllAssets().map((stored) => ({
               id: stored.metadata.id,
@@ -637,9 +656,9 @@ function initExportinoContentScript(): void {
             sendResponse({
               ok: true,
               document: semanticDoc,
-              primaryFilename: rendered.primaryFilename,
-              mimeType: rendered.mimeType,
-              renderedContent: rendered.content,
+              primaryFilename,
+              mimeType,
+              renderedContent,
               assets: serializedAssets,
             });
           } catch (err) {

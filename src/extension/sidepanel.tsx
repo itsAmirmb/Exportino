@@ -22,6 +22,7 @@ import {
 import { AssetManager } from '../core/packaging/assetManager';
 import { ExportManager, type PipelineRunResult } from '../core/packaging/exportManager';
 import type { BuiltZipEntry } from '../core/packaging/packageBuilder';
+import { generatePdfDocument } from '../core/renderers/pdfRenderer';
 import type { OutputFormatId } from '../core/renderers/rendererInterface';
 import '../index.css';
 import { OutputInspector } from '../ui/OutputInspector';
@@ -129,11 +130,83 @@ async function sendMessageWithAutoInject(
 async function buildPipelineResultFromContentResponse(
   payload: ExtractAndOrganizeResponse,
   format: OutputFormatId,
-  zipFilename = 'exportino-export.zip'
+  options: {
+    filename?: string;
+    includeSourceLinks?: boolean;
+    includeTableOfContents?: boolean;
+  } = {}
 ): Promise<{
   result: PipelineRunResult;
   assetUrlMap: Record<string, string>;
 }> {
+  const assetManager = new AssetManager();
+  const assetUrlMap: Record<string, string> = {};
+
+  for (const asset of payload.assets) {
+    const bytes = base64ToUint8Array(asset.base64);
+    const meta = payload.document.assets.find((a) => a.relativePath === asset.relativePath) ?? {
+      id: asset.id,
+      category: asset.relativePath.includes('/charts/')
+        ? ('charts' as const)
+        : asset.relativePath.includes('/diagrams/')
+          ? ('diagrams' as const)
+          : ('images' as const),
+      filename: asset.relativePath.split('/').pop() ?? `${asset.id}.bin`,
+      relativePath: asset.relativePath,
+      mimeType: asset.mimeType,
+      byteLength: bytes.byteLength,
+      sha256: asset.sha256,
+    };
+    assetManager.restoreStoredAsset({ metadata: meta, bytes });
+    const copy = new Uint8Array(bytes);
+    const blob = new Blob([copy], { type: asset.mimeType });
+    assetUrlMap[asset.relativePath] = URL.createObjectURL(blob);
+  }
+
+  if (format === 'pdf') {
+    const pdfFilename = options.filename?.replace(/\.zip$/i, '.pdf') || 'exportino-export.pdf';
+    const pdfResult = await generatePdfDocument(payload.document, assetManager, {
+      includeSourceLinks: options.includeSourceLinks === true,
+      includeTableOfContents: options.includeTableOfContents !== false,
+    });
+
+    const entries: BuiltZipEntry[] = [
+      {
+        path: 'document.pdf',
+        byteLength: pdfResult.bytes.byteLength,
+        mimeType: 'application/pdf',
+      },
+      ...assetManager.getAllAssets().map((stored) => ({
+        path: `embedded:${stored.metadata.relativePath}`,
+        byteLength: stored.bytes.byteLength,
+        mimeType: stored.metadata.mimeType,
+        sha256: stored.metadata.sha256,
+      })),
+    ];
+
+    const result: PipelineRunResult = {
+      document: payload.document,
+      rendered: {
+        format: 'pdf',
+        primaryFilename: 'document.pdf',
+        mimeType: 'application/pdf',
+        content: pdfResult.summaryText,
+        binaryBytes: pdfResult.bytes,
+        tocEntries: pdfResult.tocEntries,
+        pageCount: pdfResult.pageCount,
+      },
+      assetManager,
+      packageResult: {
+        blob: pdfResult.blob,
+        filename: pdfFilename,
+        entries,
+        totalBytes: pdfResult.blob.size,
+      },
+    };
+    return { result, assetUrlMap };
+  }
+
+  const zipFilename = options.filename || 'exportino-export.zip';
   const zip = new JSZip();
   const encoder = new TextEncoder();
   const primaryBytes = encoder.encode(payload.renderedContent);
@@ -147,19 +220,14 @@ async function buildPipelineResultFromContentResponse(
     },
   ];
 
-  const assetUrlMap: Record<string, string> = {};
-  for (const asset of payload.assets) {
-    const bytes = base64ToUint8Array(asset.base64);
-    zip.file(asset.relativePath, bytes, { binary: true });
+  for (const stored of assetManager.getAllAssets()) {
+    zip.file(stored.metadata.relativePath, stored.bytes, { binary: true });
     entries.push({
-      path: asset.relativePath,
-      byteLength: bytes.byteLength,
-      mimeType: asset.mimeType,
-      sha256: asset.sha256,
+      path: stored.metadata.relativePath,
+      byteLength: stored.bytes.byteLength,
+      mimeType: stored.metadata.mimeType,
+      sha256: stored.metadata.sha256,
     });
-    const copy = new Uint8Array(bytes);
-    const blob = new Blob([copy], { type: asset.mimeType });
-    assetUrlMap[asset.relativePath] = URL.createObjectURL(blob);
   }
 
   const blob = await zip.generateAsync({ type: 'blob' });
@@ -171,7 +239,7 @@ async function buildPipelineResultFromContentResponse(
       mimeType: payload.mimeType,
       content: payload.renderedContent,
     },
-    assetManager: new AssetManager(),
+    assetManager,
     packageResult: {
       blob,
       filename: zipFilename,
@@ -195,6 +263,19 @@ function ChromeSidePanelApp() {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [collectionItems, setCollectionItems] = useState<CollectedMessageItem[]>([]);
   const [format, setFormat] = useState<OutputFormatId>('markdown');
+  const [includeSourceLinks, setIncludeSourceLinks] = useState<boolean>(false);
+  const [tocByFormat, setTocByFormat] = useState<Partial<Record<OutputFormatId, boolean>>>({
+    pdf: true,
+    markdown: false,
+    html: false,
+  });
+  const includeTableOfContents = tocByFormat[format] ?? format === 'pdf';
+  const setIncludeTableOfContents = useCallback(
+    (value: boolean) => {
+      setTocByFormat((prev) => ({ ...prev, [format]: value }));
+    },
+    [format]
+  );
   const [progress, setProgress] = useState<ExtractionProgressEvent | null>(null);
   const [diagnostics, setDiagnostics] = useState<DiagnosticItem[]>([]);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -657,7 +738,9 @@ function ChromeSidePanelApp() {
       try {
         const merged = await exportManager.runCollectionPipeline(collectionItems, store, {
           format,
-          zipFilename: 'exportino-merged.zip',
+          includeSourceLinks,
+          includeTableOfContents,
+          zipFilename: format === 'pdf' ? 'exportino-merged.pdf' : 'exportino-merged.zip',
         });
         if (!cancelled) {
           setMergedPreviewResult(merged);
@@ -678,7 +761,17 @@ function ChromeSidePanelApp() {
     return () => {
       cancelled = true;
     };
-  }, [activeTab, previewScope, collectionItems, format, store, exportManager, replaceMergedPreviewUrls]);
+  }, [
+    activeTab,
+    previewScope,
+    collectionItems,
+    format,
+    includeSourceLinks,
+    includeTableOfContents,
+    store,
+    exportManager,
+    replaceMergedPreviewUrls,
+  ]);
 
   // Build Current Chat preview from the active ChatGPT tab when Preview -> Current Chat is active
   const refreshCurrentPreview = useCallback(async () => {
@@ -698,6 +791,8 @@ function ChromeSidePanelApp() {
         type: 'EXTRACT_AND_ORGANIZE',
         selectedMessageIds: selectedIds,
         format,
+        includeSourceLinks,
+        includeTableOfContents,
       });
       if (gen !== previewGenerationRef.current) return;
 
@@ -706,11 +801,11 @@ function ChromeSidePanelApp() {
       }
 
       const payload = res as ExtractAndOrganizeResponse;
-      const { result, assetUrlMap } = await buildPipelineResultFromContentResponse(
-        payload,
-        format,
-        'exportino-export.zip'
-      );
+      const { result, assetUrlMap } = await buildPipelineResultFromContentResponse(payload, format, {
+        filename: format === 'pdf' ? 'exportino-export.pdf' : 'exportino-export.zip',
+        includeSourceLinks,
+        includeTableOfContents,
+      });
       if (gen !== previewGenerationRef.current) {
         Object.values(assetUrlMap).forEach((u) => URL.revokeObjectURL(u));
         return;
@@ -728,7 +823,7 @@ function ChromeSidePanelApp() {
         setIsLoadingPreview(false);
       }
     }
-  }, [selectedIds, format, replaceCurrentPreviewUrls]);
+  }, [selectedIds, format, includeSourceLinks, includeTableOfContents, replaceCurrentPreviewUrls]);
 
   useEffect(() => {
     if (activeTab !== 'preview' || previewScope !== 'current') return;
@@ -813,17 +908,19 @@ function ChromeSidePanelApp() {
         type: 'EXTRACT_AND_ORGANIZE',
         selectedMessageIds: selectedIds,
         format,
+        includeSourceLinks,
+        includeTableOfContents,
       });
       if (!res || !res.ok) {
         throw new Error(res && !res.ok ? res.error : 'Export failed');
       }
 
       const payload = res as ExtractAndOrganizeResponse;
-      const { result, assetUrlMap } = await buildPipelineResultFromContentResponse(
-        payload,
-        format,
-        'exportino-export.zip'
-      );
+      const { result, assetUrlMap } = await buildPipelineResultFromContentResponse(payload, format, {
+        filename: format === 'pdf' ? 'exportino-export.pdf' : 'exportino-export.zip',
+        includeSourceLinks,
+        includeTableOfContents,
+      });
       setCurrentPreviewResult(result);
       replaceCurrentPreviewUrls(assetUrlMap);
       setDiagnostics(result.document.diagnostics);
@@ -834,7 +931,11 @@ function ChromeSidePanelApp() {
         filename: result.packageResult.filename,
         saveAs: true,
       });
-      setProgress({ stage: 'complete', percent: 100, detail: 'Export downloaded' });
+      setProgress({
+        stage: 'complete',
+        percent: 100,
+        detail: format === 'pdf' ? 'PDF downloaded' : 'Export downloaded',
+      });
       setTimeout(() => URL.revokeObjectURL(url), 10000);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -851,7 +952,9 @@ function ChromeSidePanelApp() {
     try {
       const merged = await exportManager.runCollectionPipeline(collectionItems, store, {
         format,
-        zipFilename: 'exportino-merged.zip',
+        includeSourceLinks,
+        includeTableOfContents,
+        zipFilename: format === 'pdf' ? 'exportino-merged.pdf' : 'exportino-merged.zip',
         onProgress: (ev) => setProgress(ev),
       });
       setMergedPreviewResult(merged);
@@ -912,28 +1015,26 @@ function ChromeSidePanelApp() {
 
         <div className="flex items-center gap-1.5">
           <div className="flex items-center gap-0.5 p-0.5 bg-slate-200/70 rounded-md">
-            <button
-              type="button"
-              onClick={() => setFormat('markdown')}
-              className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
-                format === 'markdown'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              MD
-            </button>
-            <button
-              type="button"
-              onClick={() => setFormat('html')}
-              className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
-                format === 'html'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              HTML
-            </button>
+            {(
+              [
+                { id: 'markdown', label: 'MD' },
+                { id: 'html', label: 'HTML' },
+                { id: 'pdf', label: 'PDF' },
+              ] as Array<{ id: OutputFormatId; label: string }>
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setFormat(opt.id)}
+                className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                  format === opt.id
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
           </div>
           {previewScope === 'current' && (
             <button
@@ -947,6 +1048,27 @@ function ChromeSidePanelApp() {
             </button>
           )}
         </div>
+
+        <div className="w-full flex flex-wrap items-center justify-between gap-x-3 gap-y-1 pt-1 border-t border-slate-100 text-[11px] text-slate-600">
+          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={includeSourceLinks}
+              onChange={(e) => setIncludeSourceLinks(e.target.checked)}
+              className="w-3.5 h-3.5 rounded border-slate-300 accent-teal-700"
+            />
+            <span>Original source links</span>
+          </label>
+          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={includeTableOfContents}
+              onChange={(e) => setIncludeTableOfContents(e.target.checked)}
+              className="w-3.5 h-3.5 rounded border-slate-300 accent-teal-700"
+            />
+            <span>Table of contents</span>
+          </label>
+        </div>
       </div>
 
       {/* Live Output Inspector */}
@@ -959,6 +1081,8 @@ function ChromeSidePanelApp() {
           <OutputInspector
             result={activePreviewResult}
             previewAssetUrls={activePreviewAssetUrls}
+            includeSourceLinks={includeSourceLinks}
+            includeTableOfContents={includeTableOfContents}
             onNavigateToSource={(src) => void handleNavigateToSource(src)}
             fullBleed
           />
@@ -978,10 +1102,16 @@ function ChromeSidePanelApp() {
           <Download className="w-3.5 h-3.5 shrink-0" />
           <span>
             {isWorking
-              ? 'Packaging ZIP...'
+              ? format === 'pdf'
+                ? 'Generating PDF...'
+                : 'Packaging ZIP...'
               : previewScope === 'collection'
-                ? `Export Merged ZIP (${collectionItems.length})`
-                : `Export Current Chat ZIP (${selectedIds.length})`}
+                ? format === 'pdf'
+                  ? `Export Merged PDF (${collectionItems.length})`
+                  : `Export Merged ZIP (${collectionItems.length})`
+                : format === 'pdf'
+                  ? `Export Current Chat PDF (${selectedIds.length})`
+                  : `Export Current Chat ZIP (${selectedIds.length})`}
           </span>
         </button>
       </div>
@@ -1018,6 +1148,10 @@ function ChromeSidePanelApp() {
       onChangeTab={handleTabChange}
       format={format}
       onChangeFormat={setFormat}
+      includeSourceLinks={includeSourceLinks}
+      onChangeIncludeSourceLinks={setIncludeSourceLinks}
+      includeTableOfContents={includeTableOfContents}
+      onChangeIncludeTableOfContents={setIncludeTableOfContents}
       progress={progress}
       diagnostics={diagnostics}
       statusNotice={statusNotice}

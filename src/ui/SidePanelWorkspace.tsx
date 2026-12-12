@@ -58,6 +58,10 @@ export interface SidePanelWorkspaceProps {
   onChangeTab?: (tab: SidePanelTab) => void;
   format: OutputFormatId;
   onChangeFormat: (format: OutputFormatId) => void;
+  includeSourceLinks: boolean;
+  onChangeIncludeSourceLinks: (value: boolean) => void;
+  includeTableOfContents: boolean;
+  onChangeIncludeTableOfContents: (value: boolean) => void;
   progress: ExtractionProgressEvent | null;
   diagnostics: DiagnosticItem[];
   statusNotice?: string | null;
@@ -217,6 +221,10 @@ export function SidePanelWorkspace({
   onChangeTab,
   format,
   onChangeFormat,
+  includeSourceLinks,
+  onChangeIncludeSourceLinks,
+  includeTableOfContents,
+  onChangeIncludeTableOfContents,
   progress,
   diagnostics,
   statusNotice,
@@ -571,7 +579,54 @@ export function SidePanelWorkspace({
             )}
           </div>
 
-          <div className="p-3.5 border-t border-slate-200 bg-slate-50 space-y-2">
+          <div className="p-3.5 border-t border-slate-200 bg-slate-50 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-slate-600 font-medium">Format</span>
+              <div className="flex items-center gap-0.5 p-0.5 bg-slate-200/70 rounded-md">
+                {(
+                  [
+                    { id: 'markdown', label: 'MD' },
+                    { id: 'html', label: 'HTML' },
+                    { id: 'pdf', label: 'PDF' },
+                  ] as Array<{ id: OutputFormatId; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onChangeFormat(opt.id)}
+                    className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                      format === opt.id
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-[11px] text-slate-600">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={includeSourceLinks}
+                  onChange={(e) => onChangeIncludeSourceLinks(e.target.checked)}
+                  className="w-3.5 h-3.5 rounded border-slate-300 accent-teal-700"
+                />
+                <span>Original source links</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={includeTableOfContents}
+                  onChange={(e) => onChangeIncludeTableOfContents(e.target.checked)}
+                  className="w-3.5 h-3.5 rounded border-slate-300 accent-teal-700"
+                />
+                <span>Table of contents</span>
+              </label>
+            </div>
+
             <button
               type="button"
               onClick={onAddSelectedToCollection}
@@ -593,7 +648,9 @@ export function SidePanelWorkspace({
               className="w-full py-1.5 px-3 rounded-md border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Export Current Chat Only</span>
+              <span>
+                {format === 'pdf' ? 'Export Current Chat as PDF' : 'Export Current Chat Only'}
+              </span>
             </button>
           </div>
       </div>
@@ -806,30 +863,49 @@ export function SidePanelWorkspace({
 
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="text-slate-600 font-medium">Output format</span>
-              <div className="flex items-center gap-1 p-0.5 bg-slate-200/70 rounded-md">
-                <button
-                  type="button"
-                  onClick={() => onChangeFormat('markdown')}
-                  className={`px-2.5 py-0.5 text-xs font-medium rounded transition-colors ${
-                    format === 'markdown'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Markdown
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onChangeFormat('html')}
-                  className={`px-2.5 py-0.5 text-xs font-medium rounded transition-colors ${
-                    format === 'html'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  HTML
-                </button>
+              <div className="flex items-center gap-0.5 p-0.5 bg-slate-200/70 rounded-md">
+                {(
+                  [
+                    { id: 'markdown', label: 'Markdown' },
+                    { id: 'html', label: 'HTML' },
+                    { id: 'pdf', label: 'PDF' },
+                  ] as Array<{ id: OutputFormatId; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onChangeFormat(opt.id)}
+                    className={`px-2 py-0.5 text-xs font-medium rounded transition-colors ${
+                      format === opt.id
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-[11px] text-slate-600">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={includeSourceLinks}
+                  onChange={(e) => onChangeIncludeSourceLinks(e.target.checked)}
+                  className="w-3.5 h-3.5 rounded border-slate-300 accent-teal-700"
+                />
+                <span>Original source links</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={includeTableOfContents}
+                  onChange={(e) => onChangeIncludeTableOfContents(e.target.checked)}
+                  className="w-3.5 h-3.5 rounded border-slate-300 accent-teal-700"
+                />
+                <span>Table of contents</span>
+              </label>
             </div>
 
             <button
@@ -841,8 +917,12 @@ export function SidePanelWorkspace({
               <Download className="w-4 h-4 shrink-0" />
               <span>
                 {isWorking
-                  ? 'Merging & Packaging...'
-                  : `Merge & Export ZIP (${collectionItems.length})`}
+                  ? format === 'pdf'
+                    ? 'Generating PDF...'
+                    : 'Merging & Packaging...'
+                  : format === 'pdf'
+                    ? `Merge & Export PDF (${collectionItems.length})`
+                    : `Merge & Export ZIP (${collectionItems.length})`}
               </span>
             </button>
           </div>

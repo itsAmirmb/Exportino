@@ -256,6 +256,10 @@ export class AssetManager {
     return metadata;
   }
 
+  public restoreStoredAsset(stored: StoredAsset): void {
+    this.assets.set(stored.metadata.id, stored);
+  }
+
   public getAsset(id: string): StoredAsset | undefined {
     return this.assets.get(id);
   }

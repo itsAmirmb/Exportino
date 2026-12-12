@@ -41,6 +41,19 @@ export default function App() {
   const [detectedMessages, setDetectedMessages] = useState<DetectedMessageSummary[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [format, setFormat] = useState<OutputFormatId>('markdown');
+  const [includeSourceLinks, setIncludeSourceLinks] = useState<boolean>(false);
+  const [tocByFormat, setTocByFormat] = useState<Partial<Record<OutputFormatId, boolean>>>({
+    pdf: true,
+    markdown: false,
+    html: false,
+  });
+  const includeTableOfContents = tocByFormat[format] ?? format === 'pdf';
+  const setIncludeTableOfContents = useCallback(
+    (value: boolean) => {
+      setTocByFormat((prev) => ({ ...prev, [format]: value }));
+    },
+    [format]
+  );
   const [progress, setProgress] = useState<ExtractionProgressEvent | null>(null);
   const [currentResult, setCurrentResult] = useState<PipelineRunResult | null>(null);
   const [mergedResult, setMergedResult] = useState<PipelineRunResult | null>(null);
@@ -134,7 +147,9 @@ export default function App() {
         const result = await exportManager.runPipeline(container, {
           selectedMessageIds: selectedIds,
           format,
-          zipFilename: 'exportino-export.zip',
+          includeSourceLinks,
+          includeTableOfContents,
+          zipFilename: format === 'pdf' ? 'exportino-export.pdf' : 'exportino-export.zip',
           conversationUrl: activeConversationUrl,
         });
         if (!cancelled) {
@@ -148,7 +163,16 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeView, selectedIds, format, renderedHtml, activeConversationUrl, exportManager]);
+  }, [
+    activeView,
+    selectedIds,
+    format,
+    includeSourceLinks,
+    includeTableOfContents,
+    renderedHtml,
+    activeConversationUrl,
+    exportManager,
+  ]);
 
   // Live preview of Multi-Conversation Merged Collection pipeline
   useEffect(() => {
@@ -163,7 +187,9 @@ export default function App() {
       try {
         const result = await exportManager.runCollectionPipeline(collectionItems, collectionStore, {
           format,
-          zipFilename: 'exportino-merged.zip',
+          includeSourceLinks,
+          includeTableOfContents,
+          zipFilename: format === 'pdf' ? 'exportino-merged.pdf' : 'exportino-merged.zip',
         });
         if (!cancelled) {
           setMergedResult(result);
@@ -176,7 +202,15 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeView, collectionItems, collectionStore, format, exportManager]);
+  }, [
+    activeView,
+    collectionItems,
+    collectionStore,
+    format,
+    includeSourceLinks,
+    includeTableOfContents,
+    exportManager,
+  ]);
 
   const activePipelineResult = outputScope === 'collection' ? mergedResult : currentResult;
 
@@ -269,7 +303,9 @@ export default function App() {
       const result = await exportManager.runPipeline(container, {
         selectedMessageIds: selectedIds,
         format,
-        zipFilename: 'exportino-export.zip',
+        includeSourceLinks,
+        includeTableOfContents,
+        zipFilename: format === 'pdf' ? 'exportino-export.pdf' : 'exportino-export.zip',
         conversationUrl: activeConversationUrl,
         onProgress: (ev) => setProgress(ev),
       });
@@ -289,7 +325,9 @@ export default function App() {
     try {
       const result = await exportManager.runCollectionPipeline(collectionItems, collectionStore, {
         format,
-        zipFilename: 'exportino-merged.zip',
+        includeSourceLinks,
+        includeTableOfContents,
+        zipFilename: format === 'pdf' ? 'exportino-merged.pdf' : 'exportino-merged.zip',
         onProgress: (ev) => setProgress(ev),
       });
       setMergedResult(result);
@@ -418,7 +456,13 @@ export default function App() {
           >
             <Download className="w-3.5 h-3.5" />
             <span>
-              {outputScope === 'collection' ? 'Export Merged ZIP' : 'Export ZIP'}
+              {outputScope === 'collection'
+                ? format === 'pdf'
+                  ? 'Export Merged PDF'
+                  : 'Export Merged ZIP'
+                : format === 'pdf'
+                  ? 'Export PDF'
+                  : 'Export ZIP'}
             </span>
           </button>
         </div>
@@ -543,6 +587,10 @@ export default function App() {
                     }}
                     format={format}
                     onChangeFormat={setFormat}
+                    includeSourceLinks={includeSourceLinks}
+                    onChangeIncludeSourceLinks={setIncludeSourceLinks}
+                    includeTableOfContents={includeTableOfContents}
+                    onChangeIncludeTableOfContents={setIncludeTableOfContents}
                     progress={progress}
                     diagnostics={activePipelineResult?.document.diagnostics ?? []}
                     statusNotice={statusNotice}
@@ -610,6 +658,8 @@ export default function App() {
                 <OutputInspector
                   result={activePipelineResult}
                   previewAssetUrls={previewAssetUrls}
+                  includeSourceLinks={includeSourceLinks}
+                  includeTableOfContents={includeTableOfContents}
                   onNavigateToSource={handleNavigateToSource}
                 />
               </div>
