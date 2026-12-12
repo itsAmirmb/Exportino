@@ -252,6 +252,56 @@ export class MarkdownRenderer implements DocumentRenderer {
         }
         return parts.join('\n\n');
       }
+      case 'timeline': {
+        const innerParts: string[] = [];
+        if (block.title) {
+          innerParts.push(`### ${block.title}`);
+        }
+        if (block.subtitle) {
+          innerParts.push(`*${block.subtitle}*`);
+        }
+        const renderedItems = block.items.map((item, idx) => {
+          const marker = block.ordered ? `${item.marker || idx + 1}. ` : '- ';
+          const childIndent = ' '.repeat(marker.length);
+          const itemLines: string[] = [];
+          if (item.title) {
+            itemLines.push(`${marker}**${item.title}**`);
+          }
+          item.blocks.forEach((child, childIdx) => {
+            const rendered = this.renderBlock(child, assetBase, '');
+            if (!rendered.trim()) return;
+            const split = rendered.split('\n');
+            if (!item.title && childIdx === 0) {
+              itemLines.push(
+                split.map((l, li) => (li === 0 ? `${marker}${l}` : `${childIndent}${l}`)).join('\n')
+              );
+            } else {
+              itemLines.push(split.map((l) => `${childIndent}${l}`).join('\n'));
+            }
+          });
+          return itemLines.join('\n\n');
+        });
+        if (renderedItems.length > 0) {
+          innerParts.push(renderedItems.join('\n\n'));
+        }
+        if (block.footerBlocks && block.footerBlocks.length > 0) {
+          const footerText = block.footerBlocks
+            .map((b) => this.renderBlock(b, assetBase, ''))
+            .filter((s) => s.trim().length > 0)
+            .join('\n\n');
+          if (footerText) {
+            innerParts.push(footerText);
+          }
+        }
+        if (indent) {
+          return innerParts
+            .join('\n\n')
+            .split('\n')
+            .map((l) => (l.trim() ? `${indent}${l}` : ''))
+            .join('\n');
+        }
+        return innerParts.join('\n\n');
+      }
       case 'callout': {
         const innerParts: string[] = [];
         if (block.title) {
@@ -276,6 +326,9 @@ export class MarkdownRenderer implements DocumentRenderer {
           parts.push(
             `${indent}> [Chart visual unavailable: ${label} — ${block.warningMessage || 'canvas could not be exported'}]`
           );
+        }
+        if (block.description) {
+          parts.push(`${indent}*${block.description}*`);
         }
         if (block.dataTable) {
           parts.push(this.renderTable(block.dataTable, indent));
@@ -364,6 +417,8 @@ export class MarkdownRenderer implements DocumentRenderer {
       }
       case 'footnoteRef':
         return `[^${node.id}]`;
+      case 'badge':
+        return `**${node.text}**`;
       case 'lineBreak':
         return '  \n';
     }

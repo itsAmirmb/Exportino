@@ -291,6 +291,32 @@ function remapBlocks(
         }
         return next;
       }
+      case 'timeline': {
+        return {
+          ...block,
+          items: block.items.map((item) => ({
+            ...item,
+            blocks: remapBlocks(
+              item.blocks,
+              assetKeyMap,
+              unifiedAssets,
+              refRemap,
+              diagnostics,
+              compositeKey
+            ),
+          })),
+          footerBlocks: block.footerBlocks
+            ? remapBlocks(
+                block.footerBlocks,
+                assetKeyMap,
+                unifiedAssets,
+                refRemap,
+                diagnostics,
+                compositeKey
+              )
+            : undefined,
+        };
+      }
       case 'chart': {
         const next = { ...block };
         if (block.assetId) {

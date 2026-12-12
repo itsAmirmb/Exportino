@@ -583,4 +583,84 @@ def scaled_dot_product_attention(q, k, v):
       </div>
     `,
   },
+  {
+    id: 'chatgpt-dil-timeline-and-zero-false-arrows',
+    name: '15. ChatGPT DIL Timeline, Dividers, Badges & Recharts',
+    category: 'Visual Structure',
+    description: 'Verifies real ChatGPT DIL responses: media rows with subtle dividers, numbered vertical timelines without invented arrows, status badges, Recharts SVG charts, and non-arrow icons.',
+    conversationTitle: 'Social Network Challenges Timeline',
+    html: `
+      <div data-conversation-title="Social Network Challenges Timeline">
+        <article data-message-author-role="user" data-message-id="dil-1">
+          <div data-message-content><p>Outline historical social network challenges and provide a timeline and visual summary.</p></div>
+        </article>
+        <article data-message-author-role="assistant" data-message-id="dil-2">
+          <div data-dil-response="" data-d-direction="col">
+            <div data-d-component="title" data-size="lg">1. Historical development of social networks</div>
+            <div data-d-component="box">
+              <div data-d-component="row" data-d-direction="row" class="flex flex-row gap-3">
+                <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" alt="1970s ARPANET terminal" width="104" height="104" />
+                <div data-d-component="box">
+                  <p><strong>1970–1989: Early online communities</strong></p>
+                  <ul><li>1973: Community Memory.</li><li>1988: IRC.</li></ul>
+                  <span data-d-component="badge" data-color="success">Early foundations established</span>
+                </div>
+              </div>
+              <div data-d-component="divider" role="separator" class="h-px bg-slate-200"></div>
+              <div data-d-component="row" data-d-direction="row" class="flex flex-row gap-3">
+                <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" alt="2010s mobile social apps" width="104" height="104" />
+                <div data-d-component="box">
+                  <p><strong>2010–2016: Mobile and algorithmic era</strong></p>
+                  <ul><li>2010: Instagram.</li><li>2012: Facebook reaches one billion users.</li></ul>
+                  <span data-d-component="badge" data-color="info">New large-scale challenges emerge</span>
+                </div>
+              </div>
+            </div>
+
+            <table>
+              <thead><tr><th>Event</th><th>Date</th></tr></thead>
+              <tbody>
+                <tr><td>Current status</td><td><span data-d-component="badge" data-color="warning">Partially solved</span></td></tr>
+              </tbody>
+            </table>
+
+            <p>Checkmark icon between paragraphs must never become a flow arrow:</p>
+            <div><svg width="16" height="16" viewBox="0 0 24 24"><path d="M4 12 L9 17 L20 6" stroke="currentColor" stroke-width="2" fill="none" /></svg></div>
+            <p>→ Leading arrow prose line must also stay plain prose.</p>
+
+            <div data-d-component="box" class="border rounded-lg p-3" style="border: 1px solid #cbd5e1; border-radius: 12px; padding: 16px;">
+              <div data-d-component="title" data-size="lg">Social Networks: 53 years of evolution</div>
+              <div data-d-component="text" data-color="secondary">1973–2026 · Major milestones and challenges</div>
+              <div data-d-component="list" data-connector="solid" data-marker="number">
+                <div data-d-component="list-item">
+                  <p><strong>1973–1988 · Foundations</strong></p>
+                  <ul><li>1973: Community Memory.</li><li>1988: IRC.</li></ul>
+                  <p>Challenge: Managing online communities.</p>
+                </div>
+                <div data-d-component="list-item">
+                  <p><strong>2025–2026 · Current era</strong></p>
+                  <ul><li>Generative AI and synthetic identities.</li></ul>
+                  <span data-d-component="badge" data-color="danger">Major challenges remain open</span>
+                </div>
+              </div>
+              <div data-d-component="text" data-color="secondary">Historical references preserved.</div>
+            </div>
+
+            <div class="border rounded-lg p-3" data-widget-type="charts_widget_v2">
+              <div data-d-component="title" data-size="md">Evolution of major social-network challenges</div>
+              <p>Illustrative classification of when different challenge areas became prominent.</p>
+              <div class="recharts-wrapper">
+                <svg class="recharts-surface" width="420" height="180" viewBox="0 0 420 180">
+                  <rect x="40" y="120" width="40" height="40" fill="#0f766e" />
+                  <rect x="120" y="60" width="40" height="100" fill="#0f766e" />
+                  <text x="60" y="174" font-size="11" fill="#334155">1973–1989</text>
+                  <text x="140" y="174" font-size="11" fill="#334155">2023–2026</text>
+                </svg>
+              </div>
+            </div>
+          </div>
+        </article>
+      </div>
+    `,
+  },
 ];

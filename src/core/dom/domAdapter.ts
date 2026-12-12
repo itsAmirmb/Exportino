@@ -1372,10 +1372,14 @@ export class ChatGptDomAdapter {
     ) {
       return true;
     }
+    const role = el.getAttribute('role');
+    if (role === 'toolbar' || role === 'status') {
+      return true;
+    }
     if (
-      el.getAttribute('role') === 'toolbar' ||
-      el.getAttribute('role') === 'status' ||
-      el.getAttribute('role') === 'separator'
+      role === 'separator' &&
+      (el.getAttribute('data-d-component') ?? '').toLowerCase() !== 'divider' &&
+      Boolean(el.closest('[role="toolbar"], [role="menu"], [role="menubar"], nav, footer'))
     ) {
       return true;
     }

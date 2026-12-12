@@ -70,6 +70,14 @@ export interface FootnoteRefNode {
   label: string;
 }
 
+export type BadgeTone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
+
+export interface BadgeNode {
+  type: 'badge';
+  text: string;
+  tone: BadgeTone;
+}
+
 export interface LineBreakNode {
   type: 'lineBreak';
 }
@@ -84,6 +92,7 @@ export type InlineNode =
   | InlineMathNode
   | LinkNode
   | FootnoteRefNode
+  | BadgeNode
   | LineBreakNode;
 
 // ─── Block Semantic Nodes ────────────────────────────────────────────────────
@@ -174,6 +183,7 @@ export interface DiagramBlockNode {
 export interface ChartBlockNode {
   type: 'chart';
   title?: string;
+  description?: string;
   assetId: string | null;
   relativePath?: string;
   dataTable?: TableBlockNode;
@@ -204,6 +214,22 @@ export interface FlowDiagramBlockNode {
   warningMessage?: string;
 }
 
+export interface TimelineItemNode {
+  marker?: string;
+  title?: string;
+  blocks: BlockNode[];
+}
+
+export interface TimelineBlockNode {
+  type: 'timeline';
+  title?: string;
+  subtitle?: string;
+  connector: 'solid' | 'dashed' | 'none';
+  ordered: boolean;
+  items: TimelineItemNode[];
+  footerBlocks?: BlockNode[];
+}
+
 export type CalloutVariant = 'note' | 'info' | 'tip' | 'warning' | 'card';
 
 export interface CalloutBlockNode {
@@ -232,6 +258,7 @@ export type BlockNode =
   | ImageBlockNode
   | DiagramBlockNode
   | FlowDiagramBlockNode
+  | TimelineBlockNode
   | CalloutBlockNode
   | ChartBlockNode
   | PlaceholderBlockNode;

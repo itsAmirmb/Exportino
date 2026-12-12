@@ -131,6 +131,13 @@ export function collectReferencedAssetIds(blocks: BlockNode[]): string[] {
         for (const stage of block.stages) {
           walk(stage.blocks);
         }
+      } else if (block.type === 'timeline') {
+        for (const item of block.items) {
+          walk(item.blocks);
+        }
+        if (block.footerBlocks) {
+          walk(block.footerBlocks);
+        }
       } else if (block.type === 'chart' && block.assetId) {
         ids.add(block.assetId);
       } else if (block.type === 'blockquote' || block.type === 'callout') {

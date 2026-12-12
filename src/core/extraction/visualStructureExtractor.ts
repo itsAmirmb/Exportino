@@ -1,11 +1,15 @@
 import type { ChatGptDomAdapter } from '../dom/domAdapter';
 import type {
+  BadgeNode,
+  BadgeTone,
   BlockNode,
   CalloutBlockNode,
   CalloutVariant,
   FlowDiagramBlockNode,
   FlowStageNode,
   InlineNode,
+  TimelineBlockNode,
+  TimelineItemNode,
 } from '../model/documentModel';
 import type { AssetManager } from '../packaging/assetManager';
 
@@ -53,8 +57,73 @@ const STEP_BADGE_RE = /^(?:step|stage|phase|part|tier|layer|level)\s*#?\s*\d+[a-
 
 export class VisualStructureExtractor {
   /**
-   * Detects whether an element is a visual connector (SVG arrow, Unicode arrow, or CSS divider line)
-   * linking adjacent diagram stages or cards.
+   * Detects ChatGPT DIL visual dividers (<divider color="subtle"/>) and semantic separators
+   * so they are preserved as horizontal rules and NEVER mistaken for flow connectors.
+   */
+  public isVisualDivider(el: Element): boolean {
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'hr') return true;
+    const dComp = (el.getAttribute('data-d-component') ?? '').toLowerCase();
+    if (dComp === 'divider' || dComp === 'separator') return true;
+    if (el.getAttribute('role') === 'separator') {
+      const text = (el.textContent ?? '').trim();
+      if (text.length === 0 && !el.querySelector('img, svg, canvas, button')) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Detects ChatGPT DIL <title size="xl|lg|md|sm"> elements rendered as non-heading tags.
+   */
+  public getVisualTitleLevel(el: Element): 2 | 3 | 4 | null {
+    const dComp = (el.getAttribute('data-d-component') ?? '').toLowerCase();
+    if (dComp !== 'title' && dComp !== 'heading') return null;
+    const size = (
+      el.getAttribute('data-size') ||
+      el.getAttribute('data-d-size') ||
+      el.getAttribute('size') ||
+      ''
+    ).toLowerCase();
+    if (size === 'xl' || size === '2xl' || size === 'lg') return 2;
+    if (size === 'md') return 3;
+    if (size === 'sm' || size === 'xs') return 4;
+    return 3;
+  }
+
+  /**
+   * Detects ChatGPT DIL <badge color="success|info|warning|danger"> status pills.
+   */
+  public extractVisualBadge(el: Element): BadgeNode | null {
+    const dComp = (el.getAttribute('data-d-component') ?? '').toLowerCase();
+    const isExplicitBadge =
+      dComp === 'badge' ||
+      dComp === 'status-badge' ||
+      el.hasAttribute('data-badge') ||
+      el.hasAttribute('data-status-badge');
+    if (!isExplicitBadge) return null;
+    if (el.querySelector('p, ul, ol, table, pre, img, canvas, h1, h2, h3, h4, h5, h6')) return null;
+
+    const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (!text || text.length > 80) return null;
+
+    const colorHint = `${el.getAttribute('data-color') ?? ''} ${el.getAttribute('data-d-color') ?? ''} ${el.getAttribute('color') ?? ''} ${el.getAttribute('data-variant') ?? ''} ${el.className?.toString?.() ?? ''}`.toLowerCase();
+    let tone: BadgeTone = 'neutral';
+    if (/\b(danger|error|red|destructive|critical|unsolved)\b/.test(colorHint)) {
+      tone = 'danger';
+    } else if (/\b(warning|warn|amber|yellow|orange|caution)\b/.test(colorHint)) {
+      tone = 'warning';
+    } else if (/\b(success|green|emerald|positive|solved)\b/.test(colorHint)) {
+      tone = 'success';
+    } else if (/\b(info|blue|sky|cyan|teal)\b/.test(colorHint)) {
+      tone = 'info';
+    }
+    return { type: 'badge', text, tone };
+  }
+
+  /**
+   * Detects whether an element is a genuine visual connector (SVG arrow, Unicode arrow, or CSS stem line)
+   * linking adjacent diagram stages or cards. Strictly rejects dividers, badges, chart legends,
+   * prose lines, and non-arrow UI icons (checkmarks, external-link arrows, etc.).
    */
   public inspectConnector(el: Element): ConnectorInfo {
     const tag = el.tagName.toLowerCase();
@@ -68,11 +137,32 @@ export class VisualStructureExtractor {
       tag === 'img' ||
       tag === 'input' ||
       tag === 'select' ||
-      tag === 'textarea'
+      tag === 'textarea' ||
+      tag === 'hr'
     ) {
       return { isConnector: false };
     }
-    if (el.closest('a, button, nav, [data-chatgpt-chrome]')) {
+    if (this.isVisualDivider(el)) {
+      return { isConnector: false };
+    }
+    const dComp = (el.getAttribute('data-d-component') ?? '').toLowerCase();
+    if (
+      dComp === 'divider' ||
+      dComp === 'badge' ||
+      dComp === 'title' ||
+      dComp === 'text' ||
+      dComp === 'list' ||
+      dComp === 'list-item' ||
+      dComp === 'table' ||
+      dComp === 'image'
+    ) {
+      return { isConnector: false };
+    }
+    if (
+      el.closest(
+        'a, button, nav, [data-chatgpt-chrome], [data-d-component="badge"], [data-cite], .recharts-wrapper, .recharts-legend-wrapper'
+      )
+    ) {
       return { isConnector: false };
     }
 
@@ -86,7 +176,7 @@ export class VisualStructureExtractor {
 
     const rawText = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
 
-    // 1. Pure or edge-anchored Unicode arrow connector (never mid-sentence prose like "Client → Server")
+    // 1. Pure or edge-anchored Unicode arrow connector (never prose paragraphs like "→ Privacy violations.")
     if (rawText.length > 0 && rawText.length <= 36) {
       if (HORIZONTAL_ARROW_RE.test(rawText)) {
         return { isConnector: true, kind: 'arrow', direction: 'horizontal' };
@@ -94,17 +184,19 @@ export class VisualStructureExtractor {
       if (VERTICAL_ARROW_RE.test(rawText)) {
         return { isConnector: true, kind: 'arrow', direction: 'vertical' };
       }
-      if (ANY_ARROW_RE.test(rawText)) {
-        // Require arrow glyph(s) at the start or end — reject inline prose with text on both sides of an arrow
+      // On prose <p> tags, only pure arrow glyphs above are connectors — never text-bearing paragraphs
+      if (tag !== 'p' && ANY_ARROW_RE.test(rawText)) {
         const edgeStripped = rawText
           .replace(/^[→➔➜➝➞⟶⇒⇨▶►↦⟹↓⬇⇩▼▾▽⇓⟱\s]+|[→➔➜➝➞⟶⇒⇨▶►↦⟹↓⬇⇩▼▾▽⇓⟱\s]+$/g, '')
           .trim();
         const hadEdgeArrow = edgeStripped !== rawText;
         const hasInteriorArrow = ANY_ARROW_RE.test(edgeStripped);
+        const hasSentencePunctuation = /[.?!:;]/.test(edgeStripped);
         if (
           hadEdgeArrow &&
           !hasInteriorArrow &&
-          edgeStripped.length <= 24 &&
+          !hasSentencePunctuation &&
+          edgeStripped.length <= 20 &&
           !el.querySelector('p, ul, ol, h1, h2, h3, h4, h5, h6, table, pre, a, button')
         ) {
           const direction = /[↓⬇⇩▼▾▽⇓⟱]/.test(rawText) ? 'vertical' : 'horizontal';
@@ -118,10 +210,14 @@ export class VisualStructureExtractor {
       }
     }
 
-    // 2. Inline SVG arrow connector (optionally accompanied by a short edge label)
+    // 2. Inline SVG arrow connector (optionally accompanied by a short non-sentence edge label)
     const svg = tag === 'svg' ? el : el.querySelector('svg');
-    if (svg && !el.querySelector('table, pre, img, canvas, ul, ol, h1, h2, h3, h4, h5, h6, a, button')) {
-      const hasComplexContent = rawText.length > 24;
+    if (
+      svg &&
+      !el.querySelector('table, pre, img, canvas, ul, ol, h1, h2, h3, h4, h5, h6, a, button') &&
+      !svg.closest('.recharts-wrapper, .recharts-legend-wrapper')
+    ) {
+      const hasComplexContent = rawText.length > 24 || /[.?!]/.test(rawText);
       if (!hasComplexContent) {
         const isSmallOrArrowSvg = this.isArrowLikeSvg(svg) || explicitConnector;
         if (isSmallOrArrowSvg) {
@@ -137,7 +233,7 @@ export class VisualStructureExtractor {
       }
     }
 
-    // 3. Explicit connector attribute or pure CSS line divider
+    // 3. Explicit connector attribute or short axis-aligned CSS stem line
     if (explicitConnector && rawText.length <= 28) {
       const cls = el.className?.toString?.() ?? '';
       const direction = /horizontal|right|row/i.test(cls) ? 'horizontal' : 'vertical';
@@ -161,6 +257,90 @@ export class VisualStructureExtractor {
   }
 
   /**
+   * Detects ChatGPT DIL timeline cards (<box border> wrapping <title> + <list connector="solid">)
+   * as well as standalone connected vertical stepper/timeline lists — preserving their vertical
+   * rail line, numbered markers, and rich nested content with ZERO fabricated arrows.
+   */
+  public isTimelineContainer(el: Element, adapter: ChatGptDomAdapter): boolean {
+    if (this.isMessageShell(el)) return false;
+    const tag = el.tagName.toLowerCase();
+    if (!['div', 'section', 'article', 'aside', 'ol', 'ul'].includes(tag)) return false;
+    if (el.querySelector('pre, table, canvas, .recharts-wrapper')) return false;
+
+    return this.inspectTimelineStructure(el, adapter) !== null;
+  }
+
+  /**
+   * Extracts a detected timeline card or connected vertical list into a TimelineBlockNode.
+   */
+  public async extractTimeline(
+    el: Element,
+    adapter: ChatGptDomAdapter,
+    extractBlocksFn: (container: Element) => Promise<BlockNode[]>
+  ): Promise<TimelineBlockNode> {
+    const parsed = this.inspectTimelineStructure(el, adapter);
+    if (!parsed) {
+      const fallback = await extractBlocksFn(el);
+      return {
+        type: 'timeline',
+        connector: 'solid',
+        ordered: true,
+        items: [{ blocks: fallback }],
+      };
+    }
+
+    const items: TimelineItemNode[] = [];
+    for (let i = 0; i < parsed.itemElements.length; i++) {
+      const itemEl = parsed.itemElements[i];
+      const { marker, contentRoot } = this.splitTimelineItemMarker(itemEl, i, parsed.ordered);
+      const rawBlocks = await extractBlocksFn(contentRoot);
+
+      // Promote leading heading or standalone bold first paragraph to the timeline item title
+      let title: string | undefined;
+      let bodyBlocks = rawBlocks;
+      if (bodyBlocks.length > 0) {
+        const first = bodyBlocks[0];
+        if (first.type === 'heading') {
+          title = inlineNodesToPlainText(first.children).trim();
+          bodyBlocks = bodyBlocks.slice(1);
+        } else if (
+          first.type === 'paragraph' &&
+          first.children.length === 1 &&
+          first.children[0].type === 'strong'
+        ) {
+          const candidate = inlineNodesToPlainText(first.children).trim();
+          if (candidate.length > 0 && candidate.length <= 120) {
+            title = candidate;
+            bodyBlocks = bodyBlocks.slice(1);
+          }
+        }
+      }
+
+      items.push({
+        marker,
+        title,
+        blocks: bodyBlocks,
+      });
+    }
+
+    const footerBlocks: BlockNode[] = [];
+    for (const footerEl of parsed.footerElements) {
+      const extracted = await extractBlocksFn(footerEl);
+      footerBlocks.push(...extracted);
+    }
+
+    return {
+      type: 'timeline',
+      title: parsed.title,
+      subtitle: parsed.subtitle,
+      connector: parsed.connector,
+      ordered: parsed.ordered,
+      items,
+      footerBlocks: footerBlocks.length > 0 ? footerBlocks : undefined,
+    };
+  }
+
+  /**
    * Checks whether a container element represents a self-contained connected flow/stage diagram.
    */
   public isFlowDiagramContainer(el: Element, adapter: ChatGptDomAdapter): boolean {
@@ -169,13 +349,20 @@ export class VisualStructureExtractor {
     const tag = el.tagName.toLowerCase();
     if (!['div', 'section', 'figure', 'article', 'aside'].includes(tag)) return false;
     if (el.querySelector('pre, table')) return false;
+    if (this.isTimelineContainer(el, adapter)) return false;
 
-    if (
+    const isExplicitFlow =
       el.hasAttribute('data-flow-diagram') ||
       el.hasAttribute('data-diagram-flow') ||
-      el.hasAttribute('data-pipeline')
-    ) {
+      el.hasAttribute('data-pipeline');
+
+    if (isExplicitFlow) {
       return this.collectWrappedFlowChildren(el, adapter).stages.length >= 2;
+    }
+
+    // Never absorb rich media lists (<AsyncImage> rows) or interactive charts into synthesized vector flow boxes
+    if (el.querySelector('img, canvas, .recharts-wrapper, .recharts-responsive-container')) {
+      return false;
     }
 
     const dComp = (el.getAttribute('data-d-component') ?? '').toLowerCase();
@@ -184,8 +371,7 @@ export class VisualStructureExtractor {
       (dComp.includes('flow') ||
         dComp.includes('diagram') ||
         dComp.includes('pipeline') ||
-        dComp.includes('steps') ||
-        dComp.includes('timeline'))
+        dComp.includes('steps'))
     ) {
       return this.collectWrappedFlowChildren(el, adapter).stages.length >= 2;
     }
@@ -193,7 +379,7 @@ export class VisualStructureExtractor {
     const parsed = this.collectWrappedFlowChildren(el, adapter);
     if (parsed.stages.length < 2) return false;
 
-    // Strongest signal: explicit connectors (SVG arrows / Unicode arrows / CSS connector lines) between stages
+    // Strongest signal: explicit axis-aligned connectors (SVG arrows / Unicode arrows / aligned stem lines) between stages
     if (parsed.connectorCount >= 1) {
       return true;
     }
@@ -229,7 +415,7 @@ export class VisualStructureExtractor {
     const firstEl = startNode as Element;
     if (adapter.isUiChrome(firstEl)) return null;
     if (this.inspectConnector(firstEl).isConnector) return null;
-    if (!this.isCandidateStageElement(firstEl)) return null;
+    if (!this.isUnwrappedFlowStageCandidate(firstEl)) return null;
 
     const stages: StageElementRef[] = [{ element: firstEl, connectorAfter: 'none' }];
     let lastStageIdx = startIndex;
@@ -279,8 +465,26 @@ export class VisualStructureExtractor {
         break;
       }
       const nextStageEl = children[nextIdx] as Element;
-      if (this.inspectConnector(nextStageEl).isConnector || !this.isCandidateStageElement(nextStageEl)) {
+      if (
+        this.inspectConnector(nextStageEl).isConnector ||
+        !this.isUnwrappedFlowStageCandidate(nextStageEl)
+      ) {
         break;
+      }
+
+      const prevStageEl = stages[stages.length - 1].element;
+      // Plain CSS lines (no arrowhead) only link framed visual cards AND must align with their layout axis
+      if (conn.kind === 'line') {
+        if (!this.hasVisualCardFrame(prevStageEl) || !this.hasVisualCardFrame(nextStageEl)) {
+          break;
+        }
+        const pairDir = this.inferDirectionFromElements(prevStageEl.parentElement, [
+          prevStageEl,
+          nextStageEl,
+        ]);
+        if (conn.direction && conn.direction !== pairDir) {
+          break;
+        }
       }
 
       // Attach connector kind & optional label strictly to the preceding stage
@@ -300,7 +504,8 @@ export class VisualStructureExtractor {
     }
 
     const direction =
-      detectedDir ?? this.inferDirectionFromElements(null, stages.map((s) => s.element));
+      detectedDir ??
+      this.inferDirectionFromElements(firstEl.parentElement, stages.map((s) => s.element));
 
     return {
       endIndex: lastStageIdx,
@@ -369,7 +574,7 @@ export class VisualStructureExtractor {
         el.className?.toString?.() ?? ''
       );
 
-    // Exclude wrappers whose sole substantive child is a pre/table/figure/img/svg/flow diagram
+    // Exclude wrappers whose sole substantive child is a pre/table/figure/img/svg/flow diagram/chart/timeline
     const substantiveChildren = Array.from(el.children).filter(
       (c) => !adapter.isUiChrome(c) && (c.textContent?.trim() || c.querySelector('img, svg, canvas, table, pre'))
     );
@@ -378,19 +583,40 @@ export class VisualStructureExtractor {
       if (['pre', 'table', 'figure', 'img', 'canvas', 'svg'].includes(onlyTag)) {
         return false;
       }
-      // If single child is itself a flow diagram or callout, don't double-wrap
-      if (!isExplicit && this.isFlowDiagramContainer(substantiveChildren[0], adapter)) {
+      // If single child is itself a flow diagram, timeline, or callout, don't double-wrap
+      if (
+        !isExplicit &&
+        (this.isFlowDiagramContainer(substantiveChildren[0], adapter) ||
+          this.isTimelineContainer(substantiveChildren[0], adapter))
+      ) {
         return false;
       }
+    }
+
+    // Never swallow interactive chart cards or multi-image media-row sections into generic callouts
+    if (
+      !isExplicit &&
+      (el.querySelector('.recharts-wrapper, .recharts-responsive-container, [data-chart], canvas') ||
+        this.isTimelineContainer(el, adapter))
+    ) {
+      return false;
+    }
+    if (!isExplicit && el.querySelectorAll('img').length >= 2) {
+      return false;
     }
 
     // Avoid capturing an entire multi-section essay if ChatGPT happens to wrap the whole response
     if (!isExplicit && text.length > 2200) return false;
 
-    // Avoid wrapping containers that themselves contain a flow diagram unless explicit
+    // Avoid wrapping containers that themselves contain a flow diagram or timeline unless explicit
     if (!isExplicit) {
       for (const child of substantiveChildren) {
-        if (this.isFlowDiagramContainer(child, adapter)) return false;
+        if (
+          this.isFlowDiagramContainer(child, adapter) ||
+          this.isTimelineContainer(child, adapter)
+        ) {
+          return false;
+        }
       }
     }
 
@@ -401,7 +627,7 @@ export class VisualStructureExtractor {
 
     // Require either a clear heading/title child or >= 2 content blocks so we don't catch random inline wrapper divs
     const hasHeadingOrLead =
-      Boolean(el.querySelector(':scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6, :scope > header')) ||
+      Boolean(el.querySelector(':scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6, :scope > header, :scope > [data-d-component="title"]')) ||
       this.extractVisualTitleCandidate(el) !== null;
     const hasMultipleChildren = substantiveChildren.length >= 2;
 
@@ -695,10 +921,15 @@ export class VisualStructureExtractor {
     }
 
     const stages: StageElementRef[] = [];
+    const stageConnectorDirs: Array<'horizontal' | 'vertical' | undefined> = [];
     let connectorCount = 0;
     let connectorDir: 'horizontal' | 'vertical' | undefined;
     let overlayConnectorKind: 'arrow' | 'line' | null = null;
-    let pendingConnector: { kind: 'arrow' | 'line'; label?: string } | null = null;
+    let pendingConnector: {
+      kind: 'arrow' | 'line';
+      direction?: 'horizontal' | 'vertical';
+      label?: string;
+    } | null = null;
 
     for (const child of workingChildren) {
       if (child.tagName.toLowerCase() === 'svg' && this.isOverlayConnectorSvg(child)) {
@@ -716,9 +947,10 @@ export class VisualStructureExtractor {
           const prevLabel: string | undefined = pendingConnector ? pendingConnector.label : undefined;
           pendingConnector = {
             kind: conn.kind ?? 'arrow',
+            direction: conn.direction,
             label: conn.label ?? prevLabel,
           };
-          if (!connectorDir && conn.direction) {
+          if (!connectorDir && conn.direction && conn.kind === 'arrow') {
             connectorDir = conn.direction;
           }
         }
@@ -729,11 +961,38 @@ export class VisualStructureExtractor {
         if (pendingConnector && stages.length > 0) {
           stages[stages.length - 1].connectorAfter = pendingConnector.kind;
           stages[stages.length - 1].connectorLabel = pendingConnector.label;
+          stageConnectorDirs[stages.length - 1] = pendingConnector.direction;
           connectorCount += 1;
           pendingConnector = null;
         }
         stages.push({ element: child, connectorAfter: 'none' });
+        stageConnectorDirs.push(undefined);
       }
+    }
+
+    const direction =
+      connectorDir ??
+      this.inferDirectionFromElements(
+        layoutRoot,
+        stages.map((s) => s.element)
+      );
+
+    // Axis-alignment guard: a plain CSS line perpendicular to the stage layout direction
+    // (e.g., a horizontal divider between stacked rows or vertical divider between columns)
+    // is a separator rule, NEVER a flow connector.
+    if (connectorCount > 0) {
+      let validConnectors = 0;
+      for (let i = 0; i < stages.length - 1; i++) {
+        const kind = stages[i].connectorAfter;
+        const cDir = stageConnectorDirs[i];
+        if (kind === 'line' && cDir && cDir !== direction) {
+          stages[i].connectorAfter = 'none';
+          stages[i].connectorLabel = undefined;
+        } else if (kind === 'arrow' || kind === 'line') {
+          validConnectors += 1;
+        }
+      }
+      connectorCount = validConnectors;
     }
 
     // If an absolute-positioned SVG connector overlay spanned the cards, propagate its connector type
@@ -744,13 +1003,6 @@ export class VisualStructureExtractor {
       connectorCount = stages.length - 1;
     }
 
-    const direction =
-      connectorDir ??
-      this.inferDirectionFromElements(
-        layoutRoot,
-        stages.map((s) => s.element)
-      );
-
     return {
       title,
       direction,
@@ -759,24 +1011,257 @@ export class VisualStructureExtractor {
     };
   }
 
+  private inspectTimelineStructure(
+    el: Element,
+    adapter: ChatGptDomAdapter
+  ): {
+    title?: string;
+    subtitle?: string;
+    connector: 'solid' | 'dashed' | 'none';
+    ordered: boolean;
+    itemElements: Element[];
+    footerElements: Element[];
+  } | null {
+    // Case A: Element itself is a connected vertical list (e.g., ChatGPT DIL <list connector="solid" marker="number">)
+    const directList = this.matchConnectedListElement(el, adapter);
+    if (directList) {
+      return {
+        connector: directList.connector,
+        ordered: directList.ordered,
+        itemElements: directList.itemElements,
+        footerElements: [],
+      };
+    }
+
+    // Case B: Card/box wrapper (<box border radius="lg">) containing header + connected list + optional footer
+    const children = Array.from(el.children).filter((c) => !adapter.isUiChrome(c));
+    if (children.length < 1 || children.length > 6) return null;
+
+    let listIdx = -1;
+    let matchedList: {
+      connector: 'solid' | 'dashed' | 'none';
+      ordered: boolean;
+      itemElements: Element[];
+    } | null = null;
+
+    for (let i = 0; i < children.length; i++) {
+      const m = this.matchConnectedListElement(children[i], adapter);
+      if (m) {
+        listIdx = i;
+        matchedList = m;
+        break;
+      }
+    }
+
+    if (!matchedList || listIdx === -1) return null;
+
+    let title =
+      el.getAttribute('data-timeline-title')?.trim() ||
+      el.getAttribute('data-card-title')?.trim() ||
+      undefined;
+    let subtitle: string | undefined;
+
+    for (let i = 0; i < listIdx; i++) {
+      const headerEl = children[i];
+      const txt = (headerEl.textContent ?? '').replace(/\s+/g, ' ').trim();
+      if (!txt) continue;
+      if (!title) {
+        title = txt;
+      } else if (!subtitle && txt.length <= 160) {
+        subtitle = txt;
+      }
+    }
+
+    const footerElements = children
+      .slice(listIdx + 1)
+      .filter((c) => (c.textContent ?? '').trim().length > 0);
+
+    return {
+      title,
+      subtitle,
+      connector: matchedList.connector,
+      ordered: matchedList.ordered,
+      itemElements: matchedList.itemElements,
+      footerElements,
+    };
+  }
+
+  private matchConnectedListElement(
+    el: Element,
+    adapter: ChatGptDomAdapter
+  ): {
+    connector: 'solid' | 'dashed' | 'none';
+    ordered: boolean;
+    itemElements: Element[];
+  } | null {
+    const dComp = (el.getAttribute('data-d-component') ?? '').toLowerCase();
+    const connectorAttr = (
+      el.getAttribute('data-connector') ||
+      el.getAttribute('data-d-connector') ||
+      el.getAttribute('connector') ||
+      ''
+    ).toLowerCase();
+    const markerAttr = (
+      el.getAttribute('data-marker') ||
+      el.getAttribute('data-d-marker') ||
+      el.getAttribute('marker') ||
+      ''
+    ).toLowerCase();
+    const hasExplicitTimelineAttr =
+      el.hasAttribute('data-timeline') ||
+      dComp === 'timeline' ||
+      (dComp === 'list' && (connectorAttr === 'solid' || connectorAttr === 'dashed')) ||
+      connectorAttr === 'solid' ||
+      connectorAttr === 'dashed';
+
+    const rawItems = Array.from(el.children).filter(
+      (c) =>
+        !adapter.isUiChrome(c) &&
+        !this.isVisualDivider(c) &&
+        (c.textContent ?? '').trim().length > 0
+    );
+
+    if (rawItems.length < 2) return null;
+
+    if (hasExplicitTimelineAttr) {
+      const ordered =
+        el.tagName.toLowerCase() === 'ol' ||
+        markerAttr === 'number' ||
+        markerAttr === 'decimal' ||
+        markerAttr === 'ordered' ||
+        this.itemsHaveNumberedMarkers(rawItems);
+      return {
+        connector: connectorAttr === 'dashed' ? 'dashed' : 'solid',
+        ordered,
+        itemElements: rawItems,
+      };
+    }
+
+    // Heuristic: vertical stepper / timeline rendered without data-connector attribute,
+    // where >= 2 consecutive items each have a left rail containing a small numeric/dot marker + vertical stem line
+    let railMatches = 0;
+    for (const item of rawItems) {
+      if (this.hasTimelineItemRail(item)) {
+        railMatches += 1;
+      }
+    }
+    if (railMatches >= 2 && railMatches >= Math.floor(rawItems.length * 0.6)) {
+      return {
+        connector: 'solid',
+        ordered: this.itemsHaveNumberedMarkers(rawItems) || el.tagName.toLowerCase() === 'ol',
+        itemElements: rawItems,
+      };
+    }
+
+    return null;
+  }
+
+  private hasTimelineItemRail(itemEl: Element): boolean {
+    const children = Array.from(itemEl.children);
+    if (children.length < 2) return false;
+    const first = children[0];
+    const firstText = (first.textContent ?? '').trim();
+    const isShortMarker = firstText.length <= 4 && (/^\d{1,2}$/.test(firstText) || firstText === '');
+    if (!isShortMarker) return false;
+
+    // Look for a vertical stem line element inside the marker rail column
+    const railLines = Array.from(first.querySelectorAll('div, span')).some((child) => {
+      const cls = child.className?.toString?.() ?? '';
+      if (/\b(w-px|w-0\.5|w-\[1px\]|w-\[2px\]|border-l)\b/.test(cls)) return true;
+      const st = getSafeComputedStyle(child);
+      if (st) {
+        const rect = typeof child.getBoundingClientRect === 'function' ? child.getBoundingClientRect() : null;
+        if (rect && rect.width <= 4 && rect.height >= 10 && !isTransparentColor(st.backgroundColor)) {
+          return true;
+        }
+      }
+      return false;
+    });
+    return railLines;
+  }
+
+  private itemsHaveNumberedMarkers(items: Element[]): boolean {
+    let numbered = 0;
+    for (let i = 0; i < items.length; i++) {
+      const firstChild = items[i].firstElementChild;
+      const txt = (firstChild?.textContent ?? '').trim();
+      if (/^\d{1,2}$/.test(txt)) {
+        numbered += 1;
+      }
+    }
+    return numbered >= 2;
+  }
+
+  private splitTimelineItemMarker(
+    itemEl: Element,
+    index: number,
+    ordered: boolean
+  ): { marker?: string; contentRoot: Element } {
+    const children = Array.from(itemEl.children);
+    if (children.length >= 2) {
+      const first = children[0];
+      const firstText = (first.textContent ?? '').trim();
+      const firstIsRail =
+        (firstText.length <= 4 && (/^\d{1,2}$/.test(firstText) || firstText === '')) &&
+        !first.querySelector('ul, ol, table, pre, img, h1, h2, h3, h4, h5, h6');
+      if (firstIsRail && children.length === 2) {
+        return {
+          marker: /^\d{1,2}$/.test(firstText) ? firstText : ordered ? String(index + 1) : undefined,
+          contentRoot: children[1],
+        };
+      }
+    }
+    return {
+      marker: ordered ? String(index + 1) : undefined,
+      contentRoot: itemEl,
+    };
+  }
+
   private isCandidateStageElement(el: Element): boolean {
     const tag = el.tagName.toLowerCase();
     if (['script', 'style', 'br', 'hr', 'button', 'svg', 'pre', 'table'].includes(tag)) {
       return false;
     }
+    if (this.isVisualDivider(el)) return false;
     const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
     if (text.length < 2) return false;
     return true;
   }
 
+  private isUnwrappedFlowStageCandidate(el: Element): boolean {
+    if (!this.isCandidateStageElement(el)) return false;
+    const tag = el.tagName.toLowerCase();
+    // Never swallow rich media, tables, code blocks, or charts into unwrapped flow sequences
+    if (el.querySelector('img, table, pre, canvas, .recharts-wrapper')) {
+      return false;
+    }
+    if (this.hasVisualCardFrame(el)) return true;
+    // Unframed headings, lists, blockquotes, and long prose paragraphs are document flow, NOT diagram boxes
+    if (['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'blockquote'].includes(tag)) {
+      return false;
+    }
+    const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (tag === 'p' && text.length > 220) {
+      return false;
+    }
+    return true;
+  }
+
   private isArrowLikeSvg(svg: Element): boolean {
     const cls = `${svg.className?.toString?.() ?? ''} ${svg.getAttribute('aria-label') ?? ''} ${svg.getAttribute('data-icon') ?? ''}`;
-    if (/\b(arrow|chevron|connector|flow-arrow|stage-arrow|step-arrow)\b/i.test(cls)) {
+    // Reject explicitly decorative, external-link, or UI action icon classes FIRST
+    if (
+      /\b(check|plus|minus|close|times|external|open|share|north-east|up-right|star|info|warn|alert|sparkle|logo|avatar|favicon|badge|globe|search|copy|link|quote|bookmark|flag|calendar|clock|user|file|doc|shield|lock|eye|heart|thumb|menu|dots|edit|trash)\b/i.test(
+        cls
+      )
+    ) {
+      return false;
+    }
+    if (/\b(flow-arrow|stage-arrow|step-arrow|arrow-connector|connector-arrow|arrow-down|arrow-right|arrow-left|arrow-up)\b/i.test(cls)) {
       return true;
     }
-    // Reject explicitly decorative / non-connector icon classes
-    if (/\b(check|star|info|warn|alert|sparkle|logo|avatar|favicon|badge|globe|search|copy|link|external)\b/i.test(cls)) {
-      return false;
+    if (/\b(arrow)\b/i.test(cls) && !/\b(up-right|external|back|return|undo|redo)\b/i.test(cls)) {
+      return true;
     }
     // Reject icons containing circles, ellipses, rectangles, text, or embedded images
     // (badges, info circles, checkmarks-in-circles, thumbnails, numbered markers)
@@ -807,36 +1292,80 @@ export class VisualStructureExtractor {
       return false;
     }
 
-    const lines = svg.querySelectorAll('line').length;
+    const lines = Array.from(svg.querySelectorAll('line'));
     const paths = Array.from(svg.querySelectorAll('path'));
-    const polys = svg.querySelectorAll('polyline, polygon').length;
-    const totalPrimitives = lines + paths.length + polys;
+    const polygons = Array.from(svg.querySelectorAll('polygon'));
+    const polylines = Array.from(svg.querySelectorAll('polyline'));
+    const totalPrimitives = lines.length + paths.length + polygons.length + polylines.length;
 
     if (totalPrimitives === 0 || totalPrimitives > 4) {
       return false;
     }
 
-    // Classic shaft (<line>) + arrowhead (<path> / <polygon> / <polyline>)
-    if (lines >= 1 && (paths.length >= 1 || polys >= 1)) {
+    // Classic shaft (<line>) + arrowhead (<path> / <polygon> / <polyline>):
+    // Require the shaft line to be strictly horizontal or vertical (rejects diagonal X / ↗ icons)
+    if (lines.length >= 1 && (paths.length >= 1 || polygons.length >= 1 || polylines.length >= 1)) {
+      const hasAxisAlignedShaft = lines.some((line) => {
+        const x1 = parseFloat(line.getAttribute('x1') ?? '0');
+        const y1 = parseFloat(line.getAttribute('y1') ?? '0');
+        const x2 = parseFloat(line.getAttribute('x2') ?? '0');
+        const y2 = parseFloat(line.getAttribute('y2') ?? '0');
+        const dx = Math.abs(x2 - x1);
+        const dy = Math.abs(y2 - y1);
+        return (dx >= 4 && dy <= 1.5) || (dy >= 4 && dx <= 1.5);
+      });
+      if (hasAxisAlignedShaft) {
+        return true;
+      }
+      return false;
+    }
+
+    // Closed arrowhead triangle (<polygon>)
+    if (polygons.length === 1 && totalPrimitives <= 2) {
       return true;
     }
 
-    // Simple straight-segment arrow/chevron SVG (no curved arcs or complex multi-curve glyphs)
-    if (totalPrimitives <= 3) {
-      const allStraightOrSimple = paths.every((p) => {
+    // Single/multi-<path> arrow: require EITHER a multi-subpath shaft+head (>= 2 'M' commands across paths,
+    // or >= 2 paths where one is a straight H/V shaft) OR a closed arrow shape (Z with >= 6 commands).
+    // Strictly rejects simple 2-segment checkmarks (M4 12 L9 17 L20 6) and decorative chevrons!
+    if (paths.length >= 1 && paths.length <= 2 && totalPrimitives <= 3) {
+      const validPaths = paths.every((p) => {
         const d = (p.getAttribute('d') ?? '').trim();
-        if (!d || d.length > 140) return false;
-        // Reject elliptical arcs or heavy Bezier illustrations (stars, clouds, gears, sparkles)
+        if (!d || d.length > 160) return false;
         if (/[aA]/.test(d)) return false;
         const curveCommands = d.match(/[cCsSqQtT]/g)?.length ?? 0;
-        if (curveCommands > 1) return false;
-        return /[lLhHvV]/.test(d);
+        return curveCommands <= 1 && /[lLhHvV]/.test(d);
       });
-      if (allStraightOrSimple && (paths.length >= 1 || polys >= 1)) {
+      if (!validPaths) return false;
+
+      const combinedD = paths.map((p) => (p.getAttribute('d') ?? '').trim()).join(' ');
+      const subpathCount = (combinedD.match(/[mM]/g) ?? []).length;
+      const hasAxisShaft = /[hHvV]\s*[-+]?\d/.test(combinedD) || this.pathHasAxisAlignedShaft(combinedD);
+      const isClosedMultiVertex =
+        /[zZ]/.test(combinedD) && (combinedD.match(/[lLhHvV]/g) ?? []).length >= 5;
+
+      if ((subpathCount >= 2 && hasAxisShaft) || isClosedMultiVertex) {
         return true;
       }
     }
 
+    return false;
+  }
+
+  private pathHasAxisAlignedShaft(d: string): boolean {
+    const segRe = /[mM]\s*([-+]?\d*\.?\d+)[,\s]+([-+]?\d*\.?\d+)\s*[lL]\s*([-+]?\d*\.?\d+)[,\s]+([-+]?\d*\.?\d+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = segRe.exec(d)) !== null) {
+      const x1 = parseFloat(m[1]);
+      const y1 = parseFloat(m[2]);
+      const x2 = parseFloat(m[3]);
+      const y2 = parseFloat(m[4]);
+      const dx = Math.abs(x2 - x1);
+      const dy = Math.abs(y2 - y1);
+      if ((dx >= 4 && dy <= 1.5) || (dy >= 4 && dx <= 1.5)) {
+        return true;
+      }
+    }
     return false;
   }
 
@@ -877,10 +1406,11 @@ export class VisualStructureExtractor {
   }
 
   private detectCssConnectorLine(el: Element): 'horizontal' | 'vertical' | null {
+    if (this.isVisualDivider(el)) return null;
     const style = getSafeComputedStyle(el);
     const cls = el.className?.toString?.() ?? '';
     // Reject full-width horizontal rules / section dividers
-    if (/\b(w-full|w-screen)\b/.test(cls)) return null;
+    if (/\b(w-full|w-screen|divider|separator)\b/i.test(cls)) return null;
     if (/\b(w-px|w-0\.5|w-1)\b/.test(cls) && /\b(h-\d|min-h-)\b/.test(cls)) {
       return 'vertical';
     }
@@ -896,7 +1426,17 @@ export class VisualStructureExtractor {
       parseFloat(style.borderTopWidth) > 0;
     if (!hasInk) return null;
     if (rect.width <= 4 && rect.height >= 12 && rect.height <= 64) return 'vertical';
-    if (rect.height <= 4 && rect.width >= 12 && rect.width <= 64) return 'horizontal';
+    if (rect.height <= 4 && rect.width >= 12 && rect.width <= 64) {
+      // Reject wide horizontal rules spanning a large fraction of the parent width
+      const parentRect =
+        el.parentElement && typeof el.parentElement.getBoundingClientRect === 'function'
+          ? el.parentElement.getBoundingClientRect()
+          : null;
+      if (parentRect && parentRect.width > 0 && rect.width > parentRect.width * 0.4) {
+        return null;
+      }
+      return 'horizontal';
+    }
     return null;
   }
 
@@ -1018,7 +1558,7 @@ export class VisualStructureExtractor {
     let matches = 0;
     for (const el of els) {
       const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
-      if (/^(?:step|stage|phase|tier|layer|part)\s*\d|\b(?:0?[1-9])[.)]\s+\S/i.test(text)) {
+      if (/^(?:step|stage|phase|tier|layer|part)\s*#?\s*\d+\b|^(?:0?[1-9])[.)]\s+\S/i.test(text)) {
         matches += 1;
       }
     }
@@ -1521,6 +2061,8 @@ function inlineNodesToPlainText(nodes: InlineNode[]): string {
           return inlineNodesToPlainText(n.children);
         case 'footnoteRef':
           return '';
+        case 'badge':
+          return n.text;
         case 'lineBreak':
           return ' ';
       }
@@ -1545,6 +2087,15 @@ function blocksToPlainLines(blocks: BlockNode[]): string[] {
             const prefix = b.ordered ? `${(b.start ?? 1) + idx}. ` : '• ';
             lines.push(`${prefix}${itemText}`);
           }
+        });
+        break;
+      }
+      case 'timeline': {
+        b.items.forEach((item, idx) => {
+          const heading = item.title ? `${item.title}: ` : '';
+          const body = blocksToPlainLines(item.blocks).join(' ').trim();
+          const prefix = item.marker ? `${item.marker}. ` : `${idx + 1}. `;
+          if (heading || body) lines.push(`${prefix}${heading}${body}`.trim());
         });
         break;
       }

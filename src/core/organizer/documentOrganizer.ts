@@ -653,6 +653,7 @@ export class DocumentOrganizer {
           b.type === 'table' ||
           b.type === 'diagram' ||
           b.type === 'flowDiagram' ||
+          b.type === 'timeline' ||
           b.type === 'callout' ||
           b.type === 'chart' ||
           b.type === 'mathBlock'
@@ -945,6 +946,8 @@ export class DocumentOrganizer {
             return this.inlineToPlainText(n.children);
           case 'footnoteRef':
             return '';
+          case 'badge':
+            return n.text;
           case 'lineBreak':
             return ' ';
         }

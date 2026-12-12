@@ -368,6 +368,47 @@ export async function runFixtureTest(fixture: ConversationFixture): Promise<Fixt
         });
         break;
       }
+      case 'chatgpt-dil-timeline-and-zero-false-arrows': {
+        const htmlResult = await exportManager.runPipeline(host, {
+          selectedMessageIds: selectedIds,
+          format: 'html',
+        });
+        const html = htmlResult.rendered.content;
+        const hasNoFalseFlowArrows =
+          !md.includes('```mermaid') &&
+          !doc.assets.some((a) => a.relativePath.startsWith('assets/diagrams/flow-')) &&
+          !html.includes('class="flow-connector"');
+        const hasTimelineCard =
+          html.includes('class="timeline-card"') &&
+          html.includes('class="timeline-line"') &&
+          html.includes('Social Networks: 53 years of evolution') &&
+          md.includes('### Social Networks: 53 years of evolution') &&
+          md.includes('1. **1973–1988 · Foundations**');
+        const hasBadgesAndDivider =
+          html.includes('class="status-badge status-badge-warning"') &&
+          html.includes('class="status-badge status-badge-danger"') &&
+          html.includes('<hr />');
+        const hasRechartsSvg =
+          doc.assets.some((a) => a.relativePath.startsWith('assets/charts/chart-') && a.relativePath.endsWith('.svg')) &&
+          md.includes('Evolution of major social-network challenges');
+
+        assertions.push({
+          name: 'Zero invented arrows on DIL media rows, dividers, checkmarks & timeline',
+          passed: hasNoFalseFlowArrows,
+          detail: hasNoFalseFlowArrows
+            ? 'Zero false-positive flow arrows or Mermaid edges produced.'
+            : 'False-positive flow diagram or connector arrow was generated.',
+        });
+        assertions.push({
+          name: 'DIL Timeline card, badges & Recharts SVG preserved',
+          passed: hasTimelineCard && hasBadgesAndDivider && hasRechartsSvg,
+          detail:
+            hasTimelineCard && hasBadgesAndDivider && hasRechartsSvg
+              ? 'Preserved bordered numbered timeline with vertical line (no arrows), status badges, dividers, and Recharts SVG chart.'
+              : `Missing structure: timeline=${hasTimelineCard}, badges=${hasBadgesAndDivider}, chart=${hasRechartsSvg}`,
+        });
+        break;
+      }
     }
 
     const passed = assertions.every((a) => a.passed);

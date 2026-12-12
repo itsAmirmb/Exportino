@@ -496,6 +496,69 @@ function BlockView({
         </figure>
       );
     }
+    case 'timeline': {
+      return (
+        <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-4">
+          {(block.title || block.subtitle) && (
+            <div className="pb-2.5 border-b border-slate-100 space-y-0.5 font-sans">
+              {block.title && (
+                <div className="text-sm font-bold text-slate-950">{block.title}</div>
+              )}
+              {block.subtitle && (
+                <div className="text-xs text-slate-500">{block.subtitle}</div>
+              )}
+            </div>
+          )}
+          <ol className="list-none m-0 p-0">
+            {block.items.map((item, idx) => {
+              const isLast = idx === block.items.length - 1;
+              return (
+                <li key={idx} className="flex items-stretch gap-3">
+                  <div className="flex flex-col items-center shrink-0 w-6">
+                    {block.ordered ? (
+                      <div className="w-6 h-6 rounded-full bg-slate-100 border border-slate-300 text-slate-900 font-sans text-[11px] font-bold flex items-center justify-center shrink-0">
+                        {item.marker || idx + 1}
+                      </div>
+                    ) : (
+                      <div className="w-2.5 h-2.5 mt-1.5 rounded-full bg-teal-700 shrink-0" />
+                    )}
+                    {!isLast && block.connector !== 'none' && (
+                      <div
+                        className={`flex-1 w-0 min-h-4 my-1 border-l ${
+                          block.connector === 'dashed'
+                            ? 'border-dashed border-slate-300'
+                            : 'border-slate-300'
+                        }`}
+                        aria-hidden="true"
+                      />
+                    )}
+                  </div>
+                  <div className={`flex-1 min-w-0 ${isLast ? 'pb-0' : 'pb-4'}`}>
+                    {item.title && (
+                      <div className="font-sans text-[13.5px] font-bold text-slate-950 leading-snug mb-1.5">
+                        {item.title}
+                      </div>
+                    )}
+                    <div className="space-y-1.5">
+                      {item.blocks.map((child, cIdx) => (
+                        <BlockView key={cIdx} block={child} assetUrls={assetUrls} />
+                      ))}
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+          {block.footerBlocks && block.footerBlocks.length > 0 && (
+            <div className="pt-2.5 border-t border-slate-100 font-sans text-xs text-slate-500 space-y-1">
+              {block.footerBlocks.map((child, idx) => (
+                <BlockView key={idx} block={child} assetUrls={assetUrls} />
+              ))}
+            </div>
+          )}
+        </section>
+      );
+    }
     case 'chart': {
       const src = block.relativePath ? assetUrls[block.relativePath] : undefined;
       return (
@@ -510,8 +573,11 @@ function BlockView({
                   className="max-w-full h-auto"
                 />
               </div>
-              <figcaption className="font-sans text-xs text-slate-500">
-                {block.title || 'Chart'} · <span className="font-mono">{block.relativePath}</span>
+              <figcaption className="font-sans text-xs text-slate-500 space-y-0.5">
+                <div>
+                  {block.title || 'Chart'} · <span className="font-mono">{block.relativePath}</span>
+                </div>
+                {block.description && <div className="text-slate-400">{block.description}</div>}
               </figcaption>
             </figure>
           ) : (
@@ -643,6 +709,23 @@ function InlineSequence({ nodes }: { nodes: InlineNode[] }) {
                 [{node.id}]
               </sup>
             );
+          case 'badge': {
+            const toneStyles: Record<string, string> = {
+              success: 'bg-emerald-50 border-emerald-200 text-emerald-800',
+              info: 'bg-sky-50 border-sky-200 text-sky-800',
+              warning: 'bg-amber-50 border-amber-200 text-amber-800',
+              danger: 'bg-rose-50 border-rose-200 text-rose-800',
+              neutral: 'bg-slate-100 border-slate-200 text-slate-700',
+            };
+            return (
+              <span
+                key={idx}
+                className={`inline-block font-sans text-[11px] font-semibold px-2 py-0.5 rounded-full border align-middle ${toneStyles[node.tone] ?? toneStyles.neutral}`}
+              >
+                {node.text}
+              </span>
+            );
+          }
           case 'lineBreak':
             return <br key={idx} />;
         }

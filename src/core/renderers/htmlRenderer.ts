@@ -235,6 +235,128 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
       padding: 0.12rem 0.55rem;
       white-space: nowrap;
     }
+    .timeline-card {
+      margin: 1.65rem 0;
+      padding: 1.35rem 1.4rem;
+      border: 1.5px solid #e2e8f0;
+      border-radius: 12px;
+      background: #ffffff;
+    }
+    .timeline-header {
+      margin-bottom: 1.1rem;
+      padding-bottom: 0.75rem;
+      border-bottom: 1px solid #f1f5f9;
+    }
+    .timeline-title {
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      font-size: 1.1rem;
+      font-weight: 700;
+      color: #0f172a;
+      margin: 0 0 0.25rem;
+    }
+    .timeline-subtitle {
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      font-size: 0.82rem;
+      color: #64748b;
+      margin: 0;
+    }
+    .timeline-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+    .timeline-item {
+      display: flex;
+      gap: 0.9rem;
+      align-items: stretch;
+    }
+    .timeline-rail {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      flex-shrink: 0;
+      width: 26px;
+    }
+    .timeline-marker {
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      background: #f1f5f9;
+      border: 1.5px solid #cbd5e1;
+      color: #0f172a;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      font-size: 0.74rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .timeline-dot {
+      width: 10px;
+      height: 10px;
+      margin-top: 6px;
+      border-radius: 999px;
+      background: #0f766e;
+      flex-shrink: 0;
+    }
+    .timeline-line {
+      flex: 1;
+      width: 0;
+      min-height: 16px;
+      margin: 4px 0;
+      border-left: 1.5px solid #cbd5e1;
+    }
+    .timeline-line-dashed {
+      border-left-style: dashed;
+    }
+    .timeline-content {
+      flex: 1;
+      min-width: 0;
+      padding-bottom: 1.15rem;
+    }
+    .timeline-item:last-child .timeline-content {
+      padding-bottom: 0;
+    }
+    .timeline-item-title {
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      font-size: 0.96rem;
+      font-weight: 700;
+      color: #0f172a;
+      margin: 0 0 0.45rem;
+      line-height: 1.35;
+    }
+    .timeline-item-body > *:last-child {
+      margin-bottom: 0;
+    }
+    .timeline-footer {
+      margin-top: 1rem;
+      padding-top: 0.75rem;
+      border-top: 1px solid #f1f5f9;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      font-size: 0.8rem;
+      color: #64748b;
+    }
+    .timeline-footer > *:last-child {
+      margin-bottom: 0;
+    }
+    .status-badge {
+      display: inline-block;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      font-size: 0.76rem;
+      font-weight: 600;
+      line-height: 1.25;
+      padding: 0.18rem 0.55rem;
+      border-radius: 999px;
+      border: 1px solid #cbd5e1;
+      background: #f1f5f9;
+      color: #334155;
+      vertical-align: middle;
+    }
+    .status-badge-success { background: #ecfdf5; border-color: #a7f3d0; color: #065f46; }
+    .status-badge-info { background: #f0f9ff; border-color: #bae6fd; color: #075985; }
+    .status-badge-warning { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+    .status-badge-danger { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
     .references { margin-top: 2.5rem; padding-top: 1.25rem; border-top: 1.5px solid #e2e8f0; }
     .source-nav {
       display: flex;
@@ -468,11 +590,57 @@ ${bodyParts.join('\n')}
           .join(' ');
         return `<figure class="flow-diagram">${titleHtml}<div class="${trackClasses}">${itemsHtml}</div></figure>`;
       }
+      case 'timeline': {
+        const headerParts: string[] = [];
+        if (block.title) {
+          headerParts.push(`<div class="timeline-title">${escapeHtml(block.title)}</div>`);
+        }
+        if (block.subtitle) {
+          headerParts.push(`<div class="timeline-subtitle">${escapeHtml(block.subtitle)}</div>`);
+        }
+        const headerHtml =
+          headerParts.length > 0 ? `<div class="timeline-header">${headerParts.join('')}</div>` : '';
+
+        const lineClass =
+          block.connector === 'dashed' ? 'timeline-line timeline-line-dashed' : 'timeline-line';
+
+        const itemsHtml = block.items
+          .map((item, idx) => {
+            const isLast = idx === block.items.length - 1;
+            const markerHtml = block.ordered
+              ? `<div class="timeline-marker">${escapeHtml(item.marker || String(idx + 1))}</div>`
+              : `<div class="timeline-dot"></div>`;
+            const stemHtml =
+              !isLast && block.connector !== 'none'
+                ? `<div class="${lineClass}" aria-hidden="true"></div>`
+                : '';
+            const titleHtml = item.title
+              ? `<div class="timeline-item-title">${escapeHtml(item.title)}</div>`
+              : '';
+            const bodyHtml = item.blocks
+              .map((b) => this.renderBlock(b, assetBase, previewUrls))
+              .join('\n');
+            return `<li class="timeline-item"><div class="timeline-rail">${markerHtml}${stemHtml}</div><div class="timeline-content">${titleHtml}<div class="timeline-item-body">${bodyHtml}</div></div></li>`;
+          })
+          .join('\n');
+
+        const footerHtml =
+          block.footerBlocks && block.footerBlocks.length > 0
+            ? `<div class="timeline-footer">${block.footerBlocks.map((b) => this.renderBlock(b, assetBase, previewUrls)).join('\n')}</div>`
+            : '';
+
+        return `<section class="timeline-card">${headerHtml}<ol class="timeline-list">${itemsHtml}</ol>${footerHtml}</section>`;
+      }
       case 'chart': {
         const parts: string[] = [];
         if (block.relativePath) {
           const resolved = previewUrls[block.relativePath] ?? `${assetBase}${block.relativePath}`;
-          parts.push(`<figure><img src="${escapeHtml(resolved)}" alt="${escapeHtml(block.title || 'Chart')}" /></figure>`);
+          const capParts = [block.title, block.description].filter(Boolean);
+          const cap =
+            capParts.length > 0
+              ? `<figcaption>${capParts.map((c) => escapeHtml(c!)).join(' — ')}</figcaption>`
+              : '';
+          parts.push(`<figure><img src="${escapeHtml(resolved)}" alt="${escapeHtml(block.title || 'Chart')}" />${cap}</figure>`);
         }
         if (block.dataTable) {
           parts.push(this.renderTable(block.dataTable));
@@ -529,6 +697,8 @@ ${bodyParts.join('\n')}
             return `<a href="${escapeHtml(node.url)}" target="_blank" rel="noopener noreferrer">${this.renderInlines(node.children)}</a>`;
           case 'footnoteRef':
             return `<sup><a href="#ref-${escapeHtml(node.id)}">[${escapeHtml(node.id)}]</a></sup>`;
+          case 'badge':
+            return `<span class="status-badge status-badge-${escapeHtml(node.tone)}">${escapeHtml(node.text)}</span>`;
           case 'lineBreak':
             return '<br />';
         }

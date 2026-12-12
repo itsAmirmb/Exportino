@@ -84,6 +84,30 @@ export class TextExtractor {
 
       const tag = el.tagName.toLowerCase();
 
+      // Specialized ChatGPT DIL visual primitives (dividers, titles, standalone badges)
+      if (this.visualExtractor.isVisualDivider(el)) {
+        flushInline();
+        blocks.push({ type: 'horizontalRule' });
+        continue;
+      }
+
+      const dilTitleLevel = this.visualExtractor.getVisualTitleLevel(el);
+      if (dilTitleLevel !== null) {
+        flushInline();
+        const children = this.normalizeInlineNodes(this.extractInlineNodes(el, ctx));
+        if (children.length > 0) {
+          blocks.push({ type: 'heading', level: dilTitleLevel, children });
+        }
+        continue;
+      }
+
+      const standaloneBadge = this.visualExtractor.extractVisualBadge(el);
+      if (standaloneBadge) {
+        flushInline();
+        blocks.push({ type: 'paragraph', children: [standaloneBadge] });
+        continue;
+      }
+
       // Specialized block elements first
       if (this.chartExtractor.isChartElement(el)) {
         flushInline();
@@ -95,6 +119,16 @@ export class TextExtractor {
         flushInline();
         blocks.push(
           await this.diagramExtractor.extractContainer(el, ctx.assetManager, ctx.diagnostics, ctx.messageId)
+        );
+        continue;
+      }
+
+      if (this.visualExtractor.isTimelineContainer(el, ctx.adapter)) {
+        flushInline();
+        blocks.push(
+          await this.visualExtractor.extractTimeline(el, ctx.adapter, (innerEl) =>
+            this.extractBlocks(innerEl, ctx)
+          )
         );
         continue;
       }
@@ -366,6 +400,11 @@ export class TextExtractor {
 
     if (this.mathExtractor.isMathElement(el)) {
       return [this.mathExtractor.extractInline(el, ctx.diagnostics, ctx.messageId)];
+    }
+
+    const inlineBadge = this.visualExtractor.extractVisualBadge(el);
+    if (inlineBadge) {
+      return [inlineBadge];
     }
 
     const tag = el.tagName.toLowerCase();
