@@ -86,7 +86,18 @@ export class ConversationHydrator {
         // Ignore detached/non-layout elements
       }
 
-      const existing = this.cache.get(node.id);
+      let existing = this.cache.get(node.id);
+      if (!existing) {
+        for (const [cachedId, cachedRec] of this.cache.entries()) {
+          if (cachedRec.liveElement === node.element) {
+            existing = cachedRec;
+            if (cachedId !== node.id) {
+              this.cache.delete(cachedId);
+            }
+            break;
+          }
+        }
+      }
       const cloned = node.element.cloneNode(true) as HTMLElement;
 
       if (!existing) {
@@ -110,12 +121,13 @@ export class ConversationHydrator {
 
         this.cache.set(node.id, {
           ...existing,
+          id: node.id,
           role: nextRole,
           turnNumber: turnNumber ?? existing.turnNumber,
           verticalOffset: verticalOffset ?? existing.verticalOffset,
           summary: shouldRefreshSnapshot
-            ? { ...summary, role: nextRole }
-            : { ...existing.summary, role: nextRole },
+            ? { ...summary, id: node.id, role: nextRole }
+            : { ...existing.summary, id: node.id, role: nextRole },
           liveElement: node.element.isConnected ? node.element : existing.liveElement,
           snapshotElement: shouldRefreshSnapshot ? cloned : existing.snapshotElement,
         });

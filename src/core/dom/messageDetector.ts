@@ -82,7 +82,7 @@ export class MessageDetector {
         'button, [data-chatgpt-chrome], .sr-only, annotation, style, script, [role="toolbar"]'
       )
       .forEach((n) => n.remove());
-    clone.querySelectorAll('h5, h6').forEach((h) => {
+    clone.querySelectorAll('h4, h5, h6').forEach((h) => {
       const txt = (h.textContent ?? '').trim().toLowerCase();
       if (txt === 'you said:' || txt === 'chatgpt said:' || txt === 'assistant said:') {
         h.remove();

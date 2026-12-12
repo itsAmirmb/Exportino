@@ -16,31 +16,32 @@ export interface DetectionDiagnostics {
     | 'semantic-section'
     | 'content-anchored'
     | 'toolbar-siblings'
+    | 'hybrid-rescued'
     | 'none';
   scope: 'main' | 'document';
   detectedCount: number;
+  userCount: number;
+  assistantCount: number;
   mainCount: number;
   hasThreadId: boolean;
 }
 
-const AUTHOR_ROLE_SELECTOR =
-  '[data-message-author-role="user" i], [data-message-author-role="assistant" i]';
+const AUTHOR_ROLE_SELECTOR = '[data-message-author-role]';
 
-const TURN_ROLE_SELECTOR = '[data-turn="user" i], [data-turn="assistant" i]';
+const TURN_ROLE_SELECTOR = '[data-turn]';
 
-const TURN_OR_MESSAGE_CONTAINER_SELECTOR = [
+const TURN_CONTAINER_SELECTOR = [
   '[data-testid*="conversation-turn" i]',
   '[data-turn-id]',
-  '[data-message-id]',
   '[data-testid="user-message" i]',
   '[data-testid="assistant-message" i]',
 ].join(', ');
 
 const ASSISTANT_CONTENT_ANCHOR_SELECTOR =
-  '.markdown, .prose, [data-message-content]';
+  '.markdown, .prose, .agent-turn, [data-message-content]';
 
 const USER_CONTENT_ANCHOR_SELECTOR =
-  '.whitespace-pre-wrap, .user-message-bubble-color, [data-multiline]';
+  '.user-message-bubble-color, .whitespace-pre-wrap, [data-multiline]';
 
 const CHROME_TESTID_PATTERNS = [
   'action-button',
@@ -52,24 +53,39 @@ const CHROME_TESTID_PATTERNS = [
   'turn-action',
 ];
 
+const ASSISTANT_ROLE_VALUES = new Set(['assistant', 'model', 'chatgpt']);
+
+interface CandidateSet {
+  strategy: DetectionDiagnostics['strategy'];
+  tierPriority: number;
+  isExplicitTier: boolean;
+  elements: HTMLElement[];
+  userCount: number;
+  assistantCount: number;
+  unknownCount: number;
+}
+
 /**
  * DOM Adapter isolates ChatGPT DOM structure specifics from the extraction engine.
  *
- * Uses a resilient, multi-scope, 6-tier detection pipeline covering legacy and current
- * chatgpt.com / chat.openai.com layouts (including Canvas/split views, Projects,
- * multiple <main> regions, attribute-less <div> threads, and open Shadow DOM):
- *   1. [data-message-author-role="user" | "assistant"]
- *   2. [data-turn="user" | "assistant"]
- *   3. [data-testid*="conversation-turn"] / [data-turn-id] / [data-message-id] / user/assistant testids
- *   4. Semantic <article> / <section> turns
- *   5. Content-anchored discovery (.markdown/.prose + .whitespace-pre-wrap) for plain <div> layouts
- *   6. Toolbar / speaker-heading sibling discovery when classes and data attributes are obfuscated
+ * Uses a resilient, multi-scope, non-short-circuiting detection pipeline designed for
+ * both modern (2025/2026 `data-turn` / `data-turn-id` / `conversation-turn-*`) and
+ * legacy (`data-message-author-role`) chatgpt.com / chat.openai.com DOMs:
+ *
+ *  - Evaluates all structural strategies instead of short-circuiting on a single-role
+ *    match (preventing user-only `data-message-author-role="user"` matches from dropping
+ *    assistant turns that use `data-turn="assistant"` or `.markdown`).
+ *  - Splits any composite container that wraps both a user prompt and an assistant response.
+ *  - Rescues non-overlapping assistant/user turns in hybrid conversations (e.g., Canvas,
+ *    Search, Deep Research, or Reasoning turns lacking legacy attributes).
  */
 export class ChatGptDomAdapter {
   private lastDiagnostics: DetectionDiagnostics = {
     strategy: 'none',
     scope: 'document',
     detectedCount: 0,
+    userCount: 0,
+    assistantCount: 0,
     mainCount: 0,
     hasThreadId: false,
   };
@@ -146,45 +162,41 @@ export class ChatGptDomAdapter {
         )
       : [];
 
-    // Try dedicated thread/main scopes first; pick the scope with the richest match.
     let bestMatch: {
-      elements: HTMLElement[];
-      strategy: DetectionDiagnostics['strategy'];
+      candidate: CandidateSet | null;
       scope: DetectionDiagnostics['scope'];
-    } = { elements: [], strategy: 'none', scope: 'document' };
+    } = { candidate: null, scope: 'document' };
 
     for (const scopeEl of mainScopes) {
       const attempt = this.detectWithinScope(scopeEl);
-      if (attempt.elements.length > bestMatch.elements.length) {
-        bestMatch = { ...attempt, scope: 'main' };
+      if (attempt && this.isBetterCandidateSet(attempt, bestMatch.candidate)) {
+        bestMatch = { candidate: attempt, scope: 'main' };
       }
     }
 
-    // Automatic fallback: if <main> scopes were absent, empty, or missed split-view/Canvas/dialog
-    // threads, search the full root document (including open Shadow DOM & accessible iframes).
-    if (bestMatch.elements.length === 0) {
+    // Fallback to full root if <main> scopes found nothing OR only found one role (e.g., split-view
+    // Canvas or modal assistant panel outside <main>).
+    const mainHasBothRoles = Boolean(
+      bestMatch.candidate &&
+        bestMatch.candidate.userCount > 0 &&
+        bestMatch.candidate.assistantCount > 0
+    );
+    if (!bestMatch.candidate || !mainHasBothRoles) {
       const fullAttempt = this.detectWithinScope(root);
-      if (fullAttempt.elements.length > 0) {
-        bestMatch = { ...fullAttempt, scope: 'document' };
+      if (fullAttempt && this.isBetterCandidateSet(fullAttempt, bestMatch.candidate)) {
+        bestMatch = { candidate: fullAttempt, scope: 'document' };
       }
     }
 
-    // Ensure exact DOM document order
-    const candidates = [...bestMatch.elements].sort((a, b) => this.compareDomOrder(a, b));
-
-    this.lastDiagnostics = {
-      strategy: bestMatch.strategy,
-      scope: bestMatch.scope,
-      detectedCount: candidates.length,
-      mainCount: mainScopes.length,
-      hasThreadId: Boolean(isDoc && this.queryFirstDeep(root, '#thread')),
-    };
+    const candidates = bestMatch.candidate
+      ? [...bestMatch.candidate.elements].sort((a, b) => this.compareDomOrder(a, b))
+      : [];
 
     const usedIds = new Set<string>();
     const rawRoles = candidates.map((el) => this.inferRole(el));
 
     // If a turn is 'unknown' but sits directly next to an identified turn in an alternating thread,
-    // infer the opposite role only when adjacent context is unambiguous.
+    // infer the opposite role when adjacent context is unambiguous.
     const resolvedRoles = rawRoles.map((role, idx) => {
       if (role !== 'unknown') return role;
       const prev = idx > 0 ? rawRoles[idx - 1] : 'unknown';
@@ -195,6 +207,19 @@ export class ChatGptDomAdapter {
       if (prev === 'unknown' && next === 'user') return 'assistant';
       return 'unknown';
     });
+
+    const userCount = resolvedRoles.filter((r) => r === 'user').length;
+    const assistantCount = resolvedRoles.filter((r) => r === 'assistant').length;
+
+    this.lastDiagnostics = {
+      strategy: bestMatch.candidate?.strategy ?? 'none',
+      scope: bestMatch.scope,
+      detectedCount: candidates.length,
+      userCount,
+      assistantCount,
+      mainCount: mainScopes.length,
+      hasThreadId: Boolean(isDoc && this.queryFirstDeep(root, '#thread')),
+    };
 
     return candidates.map((el, index) => {
       const role = resolvedRoles[index];
@@ -219,83 +244,315 @@ export class ChatGptDomAdapter {
     });
   }
 
-  private detectWithinScope(searchRoot: ParentNode): {
-    elements: HTMLElement[];
-    strategy: DetectionDiagnostics['strategy'];
-  } {
-    // Strategy 1: Explicit [data-message-author-role="user" | "assistant"]
-    const roleNodes = this.queryAllDeep(searchRoot, AUTHOR_ROLE_SELECTOR).filter(
-      (el) => !this.isHardExcluded(el) && this.hasMeaningfulContent(el)
+  /**
+   * Evaluates structural strategies without prematurely short-circuiting on a single-role match,
+   * picks the best complete candidate set, and performs a non-overlapping rescue pass for hybrid
+   * threads where some turns use newer DOM wrappers without legacy attributes.
+   */
+  private detectWithinScope(searchRoot: ParentNode): CandidateSet | null {
+    const sets: CandidateSet[] = [];
+
+    // Tier 1: Modern ChatGPT [data-turn="user" | "assistant"]
+    const rawTurnRoleNodes = this.queryAllDeep(searchRoot, TURN_ROLE_SELECTOR).filter((el) => {
+      const val = (el.getAttribute('data-turn') ?? '').trim().toLowerCase();
+      if (val !== 'user' && !ASSISTANT_ROLE_VALUES.has(val)) return false;
+      return !this.isHardExcluded(el) && this.hasMeaningfulContent(el);
+    });
+    const turnRoleElements = this.normalizeTurnElements(
+      this.deduplicateKeepOutermost(rawTurnRoleNodes)
     );
-    if (roleNodes.length > 0) {
-      return {
-        elements: this.deduplicateKeepInnermost(roleNodes),
-        strategy: 'author-role',
-      };
+    if (turnRoleElements.length > 0) {
+      sets.push(this.buildCandidateSet('turn-role', 6, true, turnRoleElements));
     }
 
-    // Strategy 2: Modern ChatGPT [data-turn="user" | "assistant"]
-    const turnRoleNodes = this.queryAllDeep(searchRoot, TURN_ROLE_SELECTOR).filter(
-      (el) => !this.isHardExcluded(el) && this.hasMeaningfulContent(el)
+    // Tier 2: Explicit [data-message-author-role="user" | "assistant" | "model"]
+    const rawAuthorRoleNodes = this.queryAllDeep(searchRoot, AUTHOR_ROLE_SELECTOR).filter((el) => {
+      const val = (el.getAttribute('data-message-author-role') ?? '').trim().toLowerCase();
+      if (val !== 'user' && !ASSISTANT_ROLE_VALUES.has(val)) return false;
+      return !this.isHardExcluded(el) && this.hasMeaningfulContent(el);
+    });
+    const authorRoleElements = this.normalizeTurnElements(
+      this.deduplicateKeepInnermost(rawAuthorRoleNodes)
     );
-    if (turnRoleNodes.length > 0) {
-      return {
-        elements: this.deduplicateKeepInnermost(turnRoleNodes),
-        strategy: 'turn-role',
-      };
+    if (authorRoleElements.length > 0) {
+      sets.push(this.buildCandidateSet('author-role', 6, true, authorRoleElements));
     }
 
-    // Strategy 3: Turn & message ID containers ([data-testid*="conversation-turn"], [data-turn-id], [data-message-id], ...)
-    const turnContainers = this.queryAllDeep(
-      searchRoot,
-      TURN_OR_MESSAGE_CONTAINER_SELECTOR
-    ).filter((el) => !this.isHardExcluded(el) && this.hasMeaningfulContent(el));
-    if (turnContainers.length > 0) {
-      return {
-        elements: this.deduplicateKeepInnermost(turnContainers),
-        strategy: 'turn-or-message-id',
-      };
+    // Tier 3: Turn containers ([data-testid*="conversation-turn"], [data-turn-id], user/assistant testids)
+    const rawTurnContainers = this.queryAllDeep(searchRoot, TURN_CONTAINER_SELECTOR).filter(
+      (el) => !this.isHardExcluded(el) && !this.containsPromptComposer(el) && this.hasMeaningfulContent(el)
+    );
+    const turnContainerElements = this.normalizeTurnElements(
+      this.deduplicateKeepOutermost(rawTurnContainers)
+    );
+    if (turnContainerElements.length > 0) {
+      sets.push(this.buildCandidateSet('turn-or-message-id', 5, true, turnContainerElements));
     }
 
-    // Strategy 4: Semantic <article> / <section> turns
-    const structural = this.queryAllDeep(searchRoot, 'article, section').filter((el) => {
+    // Tier 4: Semantic <article> / <section> turns
+    const rawStructural = this.queryAllDeep(searchRoot, 'article, section').filter((el) => {
       if (this.isHeuristicExcluded(el)) return false;
       if (this.containsPromptComposer(el)) return false;
       return this.looksLikeMessageTurn(el) && this.hasMeaningfulContent(el);
     });
-    if (structural.length > 0) {
-      // Keep outermost turn-level article/section so nested citation/card sections inside a response aren't split
-      return {
-        elements: this.deduplicateKeepOutermost(structural),
-        strategy: 'semantic-section',
-      };
+    const structuralElements = this.normalizeTurnElements(
+      this.deduplicateKeepOutermost(rawStructural)
+    );
+    if (structuralElements.length > 0) {
+      sets.push(this.buildCandidateSet('semantic-section', 4, false, structuralElements));
     }
 
-    // Strategy 5: Content-anchored discovery (works on plain <div> layouts with zero data-* attributes)
-    const anchored = this.detectByContentAnchors(searchRoot);
-    if (anchored.length > 0) {
-      return {
-        elements: anchored,
-        strategy: 'content-anchored',
-      };
+    // Check if an explicit tier already gives a strong two-role conversation.
+    // Still compute content-anchored when no explicit tier has both roles (or to rescue missing responses).
+    const bestSoFar = sets.reduce<CandidateSet | null>(
+      (best, next) => (this.isBetterCandidateSet(next, best) ? next : best),
+      null
+    );
+
+    const needsFallbackOrRescue =
+      !bestSoFar ||
+      bestSoFar.assistantCount === 0 ||
+      bestSoFar.userCount === 0 ||
+      !bestSoFar.isExplicitTier;
+
+    let anchoredSet: CandidateSet | null = null;
+    if (needsFallbackOrRescue) {
+      const anchored = this.normalizeTurnElements(this.detectByContentAnchors(searchRoot));
+      if (anchored.length > 0) {
+        anchoredSet = this.buildCandidateSet('content-anchored', 3, false, anchored);
+        sets.push(anchoredSet);
+      }
     }
 
-    // Strategy 6: Toolbar / speaker-heading sibling discovery (resilient against full class & attribute obfuscation)
-    const toolbarTurns = this.detectByTurnToolbars(searchRoot);
-    if (toolbarTurns.length > 0) {
-      return {
-        elements: toolbarTurns,
-        strategy: 'toolbar-siblings',
-      };
+    if (sets.length === 0) {
+      const toolbarTurns = this.normalizeTurnElements(this.detectByTurnToolbars(searchRoot));
+      if (toolbarTurns.length > 0) {
+        sets.push(this.buildCandidateSet('toolbar-siblings', 2, false, toolbarTurns));
+      }
     }
 
-    return { elements: [], strategy: 'none' };
+    let winner: CandidateSet | null = null;
+    for (const set of sets) {
+      if (this.isBetterCandidateSet(set, winner)) {
+        winner = set;
+      }
+    }
+    if (!winner) return null;
+
+    // Non-overlapping rescue pass:
+    // In hybrid threads (e.g., user prompts carry data-message-author-role="user" while some or all
+    // assistant responses use data-turn="assistant", conversation-turn, or .markdown), rescue any
+    // disjoint message nodes from the other candidate sets that don't overlap with winner.elements.
+    const rescued = [...winner.elements];
+    let addedAny = false;
+
+    const rescueSources = sets.filter((s) => s !== winner);
+    if (!anchoredSet && (winner.assistantCount === 0 || winner.userCount === 0)) {
+      const anchored = this.normalizeTurnElements(this.detectByContentAnchors(searchRoot));
+      if (anchored.length > 0) {
+        rescueSources.push(this.buildCandidateSet('content-anchored', 3, false, anchored));
+      }
+    }
+
+    for (const source of rescueSources) {
+      for (const candidateEl of source.elements) {
+        const overlapsExisting = rescued.some(
+          (existing) =>
+            existing === candidateEl ||
+            existing.contains(candidateEl) ||
+            candidateEl.contains(existing)
+        );
+        if (overlapsExisting) continue;
+
+        const role = this.inferRole(candidateEl);
+        if (role === 'unknown') continue;
+        if (!source.isExplicitTier && this.isHeuristicExcluded(candidateEl)) continue;
+        if (this.containsPromptComposer(candidateEl)) continue;
+        if (!this.hasMeaningfulContent(candidateEl)) continue;
+
+        rescued.push(candidateEl);
+        addedAny = true;
+      }
+    }
+
+    if (!addedAny) {
+      return winner;
+    }
+
+    const mergedElements = rescued.sort((a, b) => this.compareDomOrder(a, b));
+    return this.buildCandidateSet('hybrid-rescued', winner.tierPriority, winner.isExplicitTier, mergedElements);
+  }
+
+  private buildCandidateSet(
+    strategy: DetectionDiagnostics['strategy'],
+    tierPriority: number,
+    isExplicitTier: boolean,
+    elements: HTMLElement[]
+  ): CandidateSet {
+    let userCount = 0;
+    let assistantCount = 0;
+    let unknownCount = 0;
+
+    for (const el of elements) {
+      const role = this.inferRole(el);
+      if (role === 'user') userCount += 1;
+      else if (role === 'assistant') assistantCount += 1;
+      else unknownCount += 1;
+    }
+
+    return {
+      strategy,
+      tierPriority,
+      isExplicitTier,
+      elements,
+      userCount,
+      assistantCount,
+      unknownCount,
+    };
   }
 
   /**
-   * Strategy 5: Finds message bodies via stable content classes (.markdown / .prose for assistant,
-   * .whitespace-pre-wrap / user-message for prompts), filtering out code blocks & prompt composers,
-   * then lifts each body to its own non-overlapping turn container.
+   * Decides whether candidate set `next` is strictly better than `current`.
+   *
+   * Core invariant:
+   *  1. A set detecting BOTH user prompts AND assistant responses ALWAYS beats a single-role set
+   *     (preventing user-only matches from dropping assistant responses!).
+   *  2. Between explicit two-role sets (e.g., `turn-role` vs `author-role` vs `turn-or-message-id`),
+   *     prefer higher coverage of known-role turns, breaking ties by tierPriority.
+   *  3. A heuristic set (`semantic-section` / `content-anchored`) does NOT override a complete
+   *     explicit two-role set merely by fragmenting an assistant turn into multiple `.markdown` blocks.
+   */
+  private isBetterCandidateSet(next: CandidateSet, current: CandidateSet | null): boolean {
+    if (!current) return true;
+
+    const nextHasBoth = next.userCount > 0 && next.assistantCount > 0;
+    const currHasBoth = current.userCount > 0 && current.assistantCount > 0;
+
+    if (nextHasBoth !== currHasBoth) {
+      return nextHasBoth;
+    }
+
+    // If current is already an explicit two-role set and next is heuristic, keep current
+    // (any genuinely disjoint turns will be picked up by the hybrid rescue pass).
+    if (currHasBoth && current.isExplicitTier && !next.isExplicitTier) {
+      return false;
+    }
+    if (nextHasBoth && next.isExplicitTier && !current.isExplicitTier) {
+      return true;
+    }
+
+    const nextKnown = next.userCount + next.assistantCount;
+    const currKnown = current.userCount + current.assistantCount;
+    if (nextKnown !== currKnown) {
+      return nextKnown > currKnown;
+    }
+
+    if (next.elements.length !== current.elements.length) {
+      return next.elements.length > current.elements.length;
+    }
+
+    return next.tierPriority > current.tierPriority;
+  }
+
+  /**
+   * Splits any composite container that accidentally wraps BOTH a user prompt and an assistant
+   * response into its separate message nodes, then sorts in exact DOM order.
+   */
+  private normalizeTurnElements(elements: HTMLElement[]): HTMLElement[] {
+    const expanded: HTMLElement[] = [];
+    for (const el of elements) {
+      expanded.push(...this.splitCompositeTurnIfNeeded(el));
+    }
+
+    const deduped: HTMLElement[] = [];
+    for (const el of expanded) {
+      if (!deduped.includes(el)) {
+        deduped.push(el);
+      }
+    }
+    return deduped.sort((a, b) => this.compareDomOrder(a, b));
+  }
+
+  private splitCompositeTurnIfNeeded(el: HTMLElement): HTMLElement[] {
+    // 1. Check for distinct nested [data-message-author-role] nodes of both roles
+    const nestedAuthorNodes = Array.from(
+      el.querySelectorAll<HTMLElement>(AUTHOR_ROLE_SELECTOR)
+    ).filter((n) => {
+      if (n === el) return false;
+      const role = this.normalizeRoleToken(n.getAttribute('data-message-author-role'));
+      return role !== 'unknown' && !this.isHardExcluded(n) && this.hasMeaningfulContent(n);
+    });
+    if (nestedAuthorNodes.length >= 2) {
+      const inner = this.deduplicateKeepInnermost(nestedAuthorNodes);
+      const roles = new Set(inner.map((n) => this.normalizeRoleToken(n.getAttribute('data-message-author-role'))));
+      if (roles.has('user') && roles.has('assistant')) {
+        return inner.sort((a, b) => this.compareDomOrder(a, b));
+      }
+    }
+
+    // 2. Check for distinct nested [data-turn] nodes of both roles
+    const nestedTurnNodes = Array.from(el.querySelectorAll<HTMLElement>(TURN_ROLE_SELECTOR)).filter(
+      (n) => {
+        if (n === el) return false;
+        const role = this.normalizeRoleToken(n.getAttribute('data-turn'));
+        return role !== 'unknown' && !this.isHardExcluded(n) && this.hasMeaningfulContent(n);
+      }
+    );
+    if (nestedTurnNodes.length >= 2) {
+      const inner = this.deduplicateKeepOutermost(nestedTurnNodes);
+      const roles = new Set(inner.map((n) => this.normalizeRoleToken(n.getAttribute('data-turn'))));
+      if (roles.has('user') && roles.has('assistant')) {
+        return inner.sort((a, b) => this.compareDomOrder(a, b));
+      }
+    }
+
+    // 3. Check if a single wrapper contains BOTH a user message block AND an assistant markdown block
+    //    (e.g., paired prompt+response turn wrapper without data-message-author-role on assistant)
+    const assistantBlocks = this.deduplicateKeepOutermost(
+      Array.from(
+        el.querySelectorAll<HTMLElement>(
+          '[data-testid*="assistant-message" i], [data-message-author-role="assistant" i], [data-turn="assistant" i], .markdown, .prose, .agent-turn'
+        )
+      ).filter((n) => n !== el && !this.isHardExcluded(n) && this.hasMeaningfulContent(n))
+    );
+
+    const userBlocks = this.deduplicateKeepOutermost(
+      Array.from(
+        el.querySelectorAll<HTMLElement>(
+          '[data-testid*="user-message" i], [data-message-author-role="user" i], [data-turn="user" i], .user-message-bubble-color'
+        )
+      ).filter(
+        (n) =>
+          n !== el &&
+          !this.isHardExcluded(n) &&
+          !n.closest('pre, code, .markdown, .prose, .agent-turn') &&
+          !assistantBlocks.some((a) => a.contains(n) || n.contains(a)) &&
+          this.hasMeaningfulContent(n)
+      )
+    );
+
+    if (userBlocks.length > 0 && assistantBlocks.length > 0) {
+      const allParts = [...userBlocks, ...assistantBlocks];
+      const lifted = allParts.map((part) => {
+        let curr = part;
+        while (curr.parentElement && curr.parentElement !== el) {
+          const parent = curr.parentElement;
+          const containedCount = allParts.filter((other) => parent.contains(other)).length;
+          if (containedCount > 1) break;
+          curr = parent;
+        }
+        return curr;
+      });
+      return this.deduplicateKeepOutermost(lifted).sort((a, b) => this.compareDomOrder(a, b));
+    }
+
+    return [el];
+  }
+
+  /**
+   * Finds message bodies via stable content classes (.markdown / .prose / .agent-turn for assistant,
+   * .whitespace-pre-wrap / .user-message-bubble-color for prompts), filtering out code blocks & prompt
+   * composers, then lifts each body to its own non-overlapping turn container.
    */
   private detectByContentAnchors(searchRoot: ParentNode): HTMLElement[] {
     const assistantAnchors = this.queryAllDeep(
@@ -305,6 +562,7 @@ export class ChatGptDomAdapter {
       (el) =>
         !this.isHeuristicExcluded(el) &&
         !this.containsPromptComposer(el) &&
+        !el.closest('[data-message-author-role="user" i], [data-turn="user" i], .user-message-bubble-color') &&
         this.hasMeaningfulContent(el)
     );
 
@@ -315,7 +573,7 @@ export class ChatGptDomAdapter {
         if (this.isHeuristicExcluded(el)) return false;
         if (this.containsPromptComposer(el)) return false;
         // Ignore code blocks or whitespace-pre-wrap spans inside assistant markdown bodies
-        if (el.closest('pre, code, .markdown, .prose')) return false;
+        if (el.closest('pre, code, .markdown, .prose, .agent-turn')) return false;
         if (dedupedAssistant.some((a) => a.contains(el) || el.contains(a))) return false;
         return this.hasMeaningfulContent(el);
       }
@@ -329,7 +587,7 @@ export class ChatGptDomAdapter {
     const lifted = allAnchors.map((anchor) => {
       let current: HTMLElement = anchor;
       let steps = 0;
-      while (steps < 5 && current.parentElement && current.parentElement !== searchRoot) {
+      while (steps < 6 && current.parentElement && current.parentElement !== searchRoot) {
         const parent = current.parentElement;
         const parentTag = parent.tagName.toLowerCase();
         if (parentTag === 'main' || parentTag === 'body' || parentTag === 'html') break;
@@ -346,9 +604,9 @@ export class ChatGptDomAdapter {
   }
 
   /**
-   * Strategy 6: Even if OpenAI strips data attributes AND renames .markdown/.whitespace-pre-wrap,
+   * Last-resort fallback: Even if OpenAI strips data attributes AND renames .markdown/.whitespace-pre-wrap,
    * each assistant turn still renders an action toolbar (Copy / Good / Bad / Regenerate) and lives
-   * as a direct sibling inside the scrollable conversation list container.
+   * as a sibling inside the scrollable conversation list container.
    */
   private detectByTurnToolbars(searchRoot: ParentNode): HTMLElement[] {
     const toolbarTriggers = this.queryAllDeep(
@@ -359,12 +617,13 @@ export class ChatGptDomAdapter {
         '[data-testid*="bad-response"]',
         '[data-testid*="turn-action"]',
         'button[aria-label="Copy" i]',
+        'button[aria-label="Good response" i]',
+        'button[aria-label="Bad response" i]',
       ].join(', ')
     ).filter((el) => !this.isHeuristicExcluded(el) && !el.closest('pre, code'));
 
     if (toolbarTriggers.length === 0) return [];
 
-    // Walk up from each toolbar button to find a shared conversation list container
     const listCandidateCounts = new Map<HTMLElement, number>();
     for (const trigger of toolbarTriggers) {
       let node: HTMLElement | null = trigger.parentElement;
@@ -419,7 +678,6 @@ export class ChatGptDomAdapter {
         // Ignore selector errors on exotic nodes
       }
 
-      // Traverse open Shadow DOM roots and accessible same-origin iframes if present
       const allElements = node.querySelectorAll('*');
       for (const el of allElements) {
         if (el.shadowRoot) {
@@ -489,20 +747,12 @@ export class ChatGptDomAdapter {
     return false;
   }
 
-  /**
-   * Minimal exclusion for explicit ChatGPT message attributes so Canvas/split views (<aside>)
-   * or modal previews ([role="dialog"]) are never accidentally discarded.
-   */
   private isHardExcluded(el: HTMLElement): boolean {
     if (el.closest('nav, [data-chatgpt-chrome]')) return true;
     if (this.isInsidePromptComposer(el)) return true;
     return false;
   }
 
-  /**
-   * Stricter exclusion for generic/content-anchored fallback strategies so navigation chrome,
-   * sidebars, headers, footers, and prompt inputs are never mistaken for messages.
-   */
   private isHeuristicExcluded(el: HTMLElement): boolean {
     if (
       el.closest(
@@ -515,18 +765,12 @@ export class ChatGptDomAdapter {
     return false;
   }
 
-  /**
-   * Prefers innermost matched nodes (e.g. keeps [data-message-author-role] inside a turn wrapper).
-   */
   private deduplicateKeepInnermost(elements: HTMLElement[]): HTMLElement[] {
     return elements.filter(
       (el) => !elements.some((other) => other !== el && el.contains(other))
     );
   }
 
-  /**
-   * Prefers outermost matched containers (e.g. keeps turn container rather than nested sub-cards).
-   */
   private deduplicateKeepOutermost(elements: HTMLElement[]): HTMLElement[] {
     return elements.filter(
       (el) => !elements.some((other) => other !== el && other.contains(el))
@@ -541,39 +785,47 @@ export class ChatGptDomAdapter {
     return 0;
   }
 
-  private hasMeaningfulContent(el: HTMLElement): boolean {
-    if (el.querySelector('img, svg[data-diagram], figure svg, canvas, table, pre, .katex, math')) {
-      return true;
-    }
+  private extractNonChromeTextLength(el: HTMLElement): number {
     const clone = el.cloneNode(true) as HTMLElement;
     clone
       .querySelectorAll('button, .sr-only, [data-chatgpt-chrome], [role="toolbar"], style, script')
       .forEach((n) => n.remove());
-    clone.querySelectorAll('h5, h6').forEach((h) => {
+    clone.querySelectorAll('h4, h5, h6').forEach((h) => {
       const txt = (h.textContent ?? '').trim().toLowerCase();
       if (txt === 'you said:' || txt === 'chatgpt said:' || txt === 'assistant said:') {
         h.remove();
       }
     });
-    return (clone.textContent ?? '').trim().length > 0;
+    return (clone.textContent ?? '').trim().length;
+  }
+
+  private hasMeaningfulContent(el: HTMLElement): boolean {
+    if (
+      el.querySelector(
+        'img, picture, svg[data-diagram], figure svg, canvas, table, pre, .katex, math, [data-chart]'
+      )
+    ) {
+      return true;
+    }
+    return this.extractNonChromeTextLength(el) > 0;
   }
 
   private looksLikeMessageTurn(el: HTMLElement): boolean {
     if (
       el.querySelector(
-        '.markdown, .prose, [data-message-content], .whitespace-pre-wrap, .user-message-bubble-color'
+        '.markdown, .prose, .agent-turn, [data-message-content], .whitespace-pre-wrap, .user-message-bubble-color'
       )
     ) {
       return true;
     }
     if (
       el.querySelector(
-        '[data-testid*="copy-turn"], [data-testid*="good-response"], [data-testid*="turn-action"]'
+        '[data-testid*="copy-turn"], [data-testid*="good-response"], [data-testid*="bad-response"], [data-testid*="turn-action"], button[aria-label="Good response" i], button[aria-label="Bad response" i]'
       )
     ) {
       return true;
     }
-    const srHeadings = el.querySelectorAll('h5, h6, .sr-only');
+    const srHeadings = el.querySelectorAll('h4, h5, h6, .sr-only');
     for (const h of srHeadings) {
       const srText = (h.textContent ?? '').trim().toLowerCase();
       if (
@@ -585,6 +837,13 @@ export class ChatGptDomAdapter {
       }
     }
     return false;
+  }
+
+  private normalizeRoleToken(raw: string | null | undefined): MessageRole {
+    const normalized = (raw ?? '').trim().toLowerCase();
+    if (normalized === 'user') return 'user';
+    if (ASSISTANT_ROLE_VALUES.has(normalized)) return 'assistant';
+    return 'unknown';
   }
 
   public getTurnNumber(el: HTMLElement): number | null {
@@ -601,77 +860,89 @@ export class ChatGptDomAdapter {
 
   public inferRole(el: HTMLElement): MessageRole {
     // 1. Element's own explicit attributes first (highest precision)
-    const selfAuthorRole = (el.getAttribute('data-message-author-role') ?? '').trim().toLowerCase();
-    if (selfAuthorRole === 'user') return 'user';
-    if (selfAuthorRole === 'assistant') return 'assistant';
+    const selfAuthorRole = this.normalizeRoleToken(el.getAttribute('data-message-author-role'));
+    if (selfAuthorRole !== 'unknown') return selfAuthorRole;
 
-    const selfTurnRole = (el.getAttribute('data-turn') ?? '').trim().toLowerCase();
-    if (selfTurnRole === 'user') return 'user';
-    if (selfTurnRole === 'assistant') return 'assistant';
+    const selfTurnRole = this.normalizeRoleToken(el.getAttribute('data-turn'));
+    if (selfTurnRole !== 'unknown') return selfTurnRole;
 
-    // 2. Explicit data-message-author-role or data-turn on direct descendant or ancestor
-    //    (only trusted when unambiguous inside this node)
+    // 2. Explicit descendant or ancestor [data-message-author-role] / [data-turn]
+    //    (trusted only when unambiguous inside this node / ancestor)
     const descendantAuthorRoles = new Set(
       Array.from(el.querySelectorAll<HTMLElement>('[data-message-author-role]'))
-        .map((n) => (n.getAttribute('data-message-author-role') ?? '').trim().toLowerCase())
-        .filter((r) => r === 'user' || r === 'assistant')
+        .map((n) => this.normalizeRoleToken(n.getAttribute('data-message-author-role')))
+        .filter((r): r is 'user' | 'assistant' => r !== 'unknown')
     );
     if (descendantAuthorRoles.size === 1) {
       return descendantAuthorRoles.has('assistant') ? 'assistant' : 'user';
     }
 
-    const ancestorAuthorRole = (
-      el.closest<HTMLElement>('[data-message-author-role]')?.getAttribute('data-message-author-role') ??
-      ''
-    )
-      .trim()
-      .toLowerCase();
-    if (ancestorAuthorRole === 'user') return 'user';
-    if (ancestorAuthorRole === 'assistant') return 'assistant';
+    const ancestorAuthorEl = el.closest<HTMLElement>('[data-message-author-role]');
+    if (ancestorAuthorEl) {
+      const ancestorRole = this.normalizeRoleToken(
+        ancestorAuthorEl.getAttribute('data-message-author-role')
+      );
+      if (ancestorRole !== 'unknown') return ancestorRole;
+    }
 
     const descendantTurnRoles = new Set(
       Array.from(el.querySelectorAll<HTMLElement>('[data-turn]'))
-        .map((n) => (n.getAttribute('data-turn') ?? '').trim().toLowerCase())
-        .filter((r) => r === 'user' || r === 'assistant')
+        .map((n) => this.normalizeRoleToken(n.getAttribute('data-turn')))
+        .filter((r): r is 'user' | 'assistant' => r !== 'unknown')
     );
     if (descendantTurnRoles.size === 1) {
       return descendantTurnRoles.has('assistant') ? 'assistant' : 'user';
     }
 
-    const ancestorTurnRole = (
-      el.closest<HTMLElement>('[data-turn]')?.getAttribute('data-turn') ?? ''
-    )
-      .trim()
-      .toLowerCase();
-    if (ancestorTurnRole === 'user') return 'user';
-    if (ancestorTurnRole === 'assistant') return 'assistant';
+    const ancestorTurnEl = el.closest<HTMLElement>('[data-turn]');
+    if (ancestorTurnEl) {
+      const ancestorTurnRole = this.normalizeRoleToken(ancestorTurnEl.getAttribute('data-turn'));
+      if (ancestorTurnRole !== 'unknown') return ancestorTurnRole;
+    }
 
-    // 3. Explicit data-testid markers (check assistant & user distinctly, never fuzzy Tailwind class substrings!)
-    const hasAssistantTestId =
+    // 3. Explicit data-testid & exclusive action-button aria-labels
+    //    (never fuzzy Tailwind class substrings like [class*="user-message"]!)
+    const hasAssistantMarker =
       el.matches('[data-testid="assistant-message" i], [data-testid*="assistant-message" i]') ||
       Boolean(
         el.querySelector(
-          '[data-testid="assistant-message" i], [data-testid*="assistant-message" i], [data-testid*="good-response" i], [data-testid*="bad-response" i], [data-testid*="regenerate" i], [data-testid*="model-switcher" i]'
+          [
+            '[data-testid="assistant-message" i]',
+            '[data-testid*="assistant-message" i]',
+            '[data-testid*="good-response" i]',
+            '[data-testid*="bad-response" i]',
+            '[data-testid*="regenerate" i]',
+            '[data-testid*="model-switcher" i]',
+            '[data-testid*="voice-play" i]',
+            'button[aria-label="Good response" i]',
+            'button[aria-label="Bad response" i]',
+            'button[aria-label="Read aloud" i]',
+            'button[aria-label="Switch model" i]',
+          ].join(', ')
         )
       );
-    const hasUserTestId =
+    const hasUserMarker =
       el.matches('[data-testid="user-message" i], [data-testid*="user-message" i]') ||
-      Boolean(el.querySelector('[data-testid="user-message" i], [data-testid*="user-message" i]'));
+      Boolean(
+        el.querySelector(
+          '[data-testid="user-message" i], [data-testid*="user-message" i], button[aria-label="Edit message" i]'
+        )
+      );
 
-    if (hasAssistantTestId && !hasUserTestId) return 'assistant';
-    if (hasUserTestId && !hasAssistantTestId) return 'user';
+    if (hasAssistantMarker && !hasUserMarker) return 'assistant';
+    if (hasUserMarker && !hasAssistantMarker) return 'user';
 
     // 4. Screen-reader turn headings used by ChatGPT ("You said:" / "ChatGPT said:")
-    const srHeadings = Array.from(el.querySelectorAll('h5, h6, .sr-only'));
+    const srHeadings = Array.from(el.querySelectorAll('h4, h5, h6, .sr-only'));
     for (const h of srHeadings) {
       const text = (h.textContent ?? '').trim().toLowerCase();
       if (text.startsWith('chatgpt said') || text.startsWith('assistant said')) return 'assistant';
       if (text.startsWith('you said')) return 'user';
     }
 
-    // 5. Exclusive structural signals:
-    //    ChatGPT renders assistant responses inside exact .markdown / .prose / .agent-turn containers.
-    //    NOTE: Never use [class*="user-message"] because ChatGPT Tailwind utilities like
+    // 5. Exclusive structural content signals:
+    //    Assistant responses render inside .markdown / .prose / .agent-turn containers.
+    //    NOTE: Never match [class*="user-message"] because ChatGPT Tailwind utilities like
     //    `max-w-(--user-message-width)` / `[--user-message-width:70%]` appear on assistant turns too!
     if (
       el.matches('.markdown, .prose, .agent-turn') ||
@@ -679,12 +950,19 @@ export class ChatGptDomAdapter {
     ) {
       return 'assistant';
     }
+
     if (
-      el.matches('.user-message-bubble-color, .whitespace-pre-wrap, [data-multiline]') ||
-      Boolean(
-        el.querySelector('.user-message-bubble-color, .whitespace-pre-wrap, [data-multiline]')
-      )
+      el.matches('.user-message-bubble-color, [data-multiline]') ||
+      Boolean(el.querySelector('.user-message-bubble-color, [data-multiline]'))
     ) {
+      return 'user';
+    }
+
+    // Only treat .whitespace-pre-wrap as a user-prompt signal when NOT inside a code block
+    const preWrapNodes = el.matches('.whitespace-pre-wrap')
+      ? [el]
+      : Array.from(el.querySelectorAll<HTMLElement>('.whitespace-pre-wrap'));
+    if (preWrapNodes.some((n) => !n.closest('pre, code, .markdown, .prose'))) {
       return 'user';
     }
 
@@ -695,15 +973,15 @@ export class ChatGptDomAdapter {
     const testIdSelf = el.getAttribute('data-testid');
     const candidates = [
       el.getAttribute('data-message-id'),
+      el.getAttribute('data-turn-id'),
       el.querySelector<HTMLElement>('[data-message-id]')?.getAttribute('data-message-id'),
       el.closest<HTMLElement>('[data-message-id]')?.getAttribute('data-message-id'),
-      el.getAttribute('data-turn-id'),
       el.closest<HTMLElement>('[data-turn-id]')?.getAttribute('data-turn-id'),
       testIdSelf && /conversation-turn/i.test(testIdSelf) ? testIdSelf : null,
       el
         .closest<HTMLElement>('[data-testid*="conversation-turn" i]')
         ?.getAttribute('data-testid'),
-      el.id || null, // IMPORTANT: empty string "" must be treated as absent
+      el.id || null,
     ];
 
     for (const candidate of candidates) {
@@ -715,28 +993,41 @@ export class ChatGptDomAdapter {
   }
 
   public resolveContentRoot(messageEl: HTMLElement, role: MessageRole): HTMLElement {
-    // Assistant responses typically live inside .markdown or .prose.
-    // Only narrow when there is a single markdown container and no sibling media outside it.
     if (role === 'assistant') {
       if (messageEl.matches('.markdown, [data-message-content], .prose')) {
         return messageEl;
       }
-      const markdownRoots = Array.from(
-        messageEl.querySelectorAll<HTMLElement>('.markdown, [data-message-content], .prose')
+      const markdownRoots = this.deduplicateKeepOutermost(
+        Array.from(
+          messageEl.querySelectorAll<HTMLElement>('.markdown, [data-message-content], .prose')
+        )
       );
       if (markdownRoots.length === 1) {
         const single = markdownRoots[0];
-        const allMediaCount = messageEl.querySelectorAll('img, canvas, svg[data-diagram]').length;
-        const innerMediaCount = single.querySelectorAll('img, canvas, svg[data-diagram]').length;
-        if (allMediaCount === innerMediaCount) {
+        const allMediaCount = messageEl.querySelectorAll(
+          'img, picture, canvas, svg[data-diagram], figure svg'
+        ).length;
+        const innerMediaCount = single.querySelectorAll(
+          'img, picture, canvas, svg[data-diagram], figure svg'
+        ).length;
+        const totalTextLen = this.extractNonChromeTextLength(messageEl);
+        const innerTextLen = this.extractNonChromeTextLength(single);
+
+        if (
+          allMediaCount === innerMediaCount &&
+          (totalTextLen === 0 || innerTextLen >= totalTextLen * 0.7)
+        ) {
           return single;
         }
       }
     }
 
-    // User messages may contain both uploaded attachments and text body
-    const explicitBody = messageEl.querySelector<HTMLElement>('[data-message-content]');
-    if (explicitBody) return explicitBody;
+    const explicitBodies = this.deduplicateKeepOutermost(
+      Array.from(messageEl.querySelectorAll<HTMLElement>('[data-message-content]'))
+    );
+    if (explicitBodies.length === 1) {
+      return explicitBodies[0];
+    }
 
     return messageEl;
   }
@@ -769,7 +1060,7 @@ export class ChatGptDomAdapter {
       return true;
     }
     // Strip ChatGPT's hidden/accessible turn speaker labels ("You said:" / "ChatGPT said:")
-    if (tag === 'h5' || tag === 'h6') {
+    if (tag === 'h4' || tag === 'h5' || tag === 'h6') {
       const label = (el.textContent ?? '').trim().toLowerCase();
       if (label === 'you said:' || label === 'chatgpt said:' || label === 'assistant said:') {
         return true;
