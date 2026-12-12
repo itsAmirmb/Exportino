@@ -166,7 +166,11 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
     }
     .flow-track { display: flex; align-items: stretch; }
     .flow-vertical { flex-direction: column; gap: 0; }
+    .flow-vertical.flow-gap-cards { gap: 0.75rem; }
     .flow-horizontal { flex-direction: row; flex-wrap: wrap; align-items: stretch; gap: 0.35rem; }
+    .flow-horizontal.flow-gap-cards { gap: 0.85rem; }
+    .flow-spacer-v { height: 0.75rem; flex-shrink: 0; }
+    .flow-spacer-h { width: 0.75rem; flex-shrink: 0; }
     .flow-stage {
       flex: 1 1 180px;
       background: #f8fafc;
@@ -327,12 +331,18 @@ ${bodyParts.join('\n')}
       }
       case 'flowDiagram': {
         const isHorizontal = block.direction === 'horizontal' && block.stages.length <= 4;
+        const hasAnyConnector = block.stages.some(
+          (s, i) => i < block.stages.length - 1 && (s.connectorAfter === 'arrow' || s.connectorAfter === 'line')
+        );
         const titleHtml = block.title
           ? `<figcaption class="flow-diagram-title">${escapeHtml(block.title)}</figcaption>`
           : '';
         const arrowSvg = isHorizontal
           ? `<svg width="28" height="16" viewBox="0 0 28 16" fill="none" aria-hidden="true"><line x1="2" y1="8" x2="21" y2="8" stroke="#475569" stroke-width="1.75" /><path d="M18 3.5L25 8L18 12.5" stroke="#475569" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" /></svg>`
           : `<svg width="16" height="28" viewBox="0 0 16 28" fill="none" aria-hidden="true"><line x1="8" y1="2" x2="8" y2="21" stroke="#475569" stroke-width="1.75" /><path d="M3.5 18L8 25L12.5 18" stroke="#475569" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" /></svg>`;
+        const lineSvg = isHorizontal
+          ? `<svg width="24" height="16" viewBox="0 0 24 16" fill="none" aria-hidden="true"><line x1="2" y1="8" x2="22" y2="8" stroke="#94a3b8" stroke-width="1.5" /></svg>`
+          : `<svg width="16" height="24" viewBox="0 0 16 24" fill="none" aria-hidden="true"><line x1="8" y1="2" x2="8" y2="22" stroke="#94a3b8" stroke-width="1.5" /></svg>`;
 
         const itemsHtml = block.stages
           .map((stage, idx) => {
@@ -348,16 +358,29 @@ ${bodyParts.join('\n')}
                 : '';
             const stageHtml = `<div class="flow-stage">${badge}<div class="flow-stage-title">${escapeHtml(stage.title)}</div>${subtitle}${body}</div>`;
             if (idx < block.stages.length - 1) {
-              const labelHtml = stage.connectorLabel
-                ? `<span class="flow-connector-label">${escapeHtml(stage.connectorLabel)}</span>`
-                : '';
-              return `${stageHtml}<div class="flow-connector">${labelHtml}${arrowSvg}</div>`;
+              if (stage.connectorAfter === 'arrow' || stage.connectorAfter === 'line') {
+                const labelHtml = stage.connectorLabel
+                  ? `<span class="flow-connector-label">${escapeHtml(stage.connectorLabel)}</span>`
+                  : '';
+                const graphic = stage.connectorAfter === 'arrow' ? arrowSvg : lineSvg;
+                return `${stageHtml}<div class="flow-connector">${labelHtml}${graphic}</div>`;
+              }
+              if (hasAnyConnector) {
+                return `${stageHtml}<div class="${isHorizontal ? 'flow-spacer-h' : 'flow-spacer-v'}" aria-hidden="true"></div>`;
+              }
             }
             return stageHtml;
           })
           .join('\n');
 
-        return `<figure class="flow-diagram">${titleHtml}<div class="flow-track ${isHorizontal ? 'flow-horizontal' : 'flow-vertical'}">${itemsHtml}</div></figure>`;
+        const trackClasses = [
+          'flow-track',
+          isHorizontal ? 'flow-horizontal' : 'flow-vertical',
+          !hasAnyConnector ? 'flow-gap-cards' : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        return `<figure class="flow-diagram">${titleHtml}<div class="${trackClasses}">${itemsHtml}</div></figure>`;
       }
       case 'chart': {
         const parts: string[] = [];

@@ -561,6 +561,23 @@ def scaled_dot_product_attention(q, k, v):
               <p><strong>Latency Budget Guideline</strong></p>
               <p>Keep retrieval and reranking under 250 ms combined so total time-to-first-token stays responsive.</p>
             </aside>
+            <div class="p-4 border rounded-xl" data-diagram-title="Retrieval Strategy Comparison" style="border: 1px solid #cbd5e1; border-radius: 12px; padding: 16px;">
+              <div class="flex flex-row gap-3">
+                <div class="border rounded-lg p-3" style="border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px;">
+                  <div><strong>Dense Retrieval</strong></div>
+                  <p>Semantic vector similarity for paraphrased queries.</p>
+                </div>
+                <div class="border rounded-lg p-3" style="border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px;">
+                  <div><strong>Sparse BM25</strong></div>
+                  <p>Exact lexical matching for IDs, codes, and rare terms.</p>
+                </div>
+                <div class="border rounded-lg p-3" style="border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px;">
+                  <div><strong>Hybrid Fusion</strong></div>
+                  <p>Reciprocal rank fusion combining both signals.</p>
+                </div>
+              </div>
+            </div>
+            <p>Inline notation such as Query → Embedding → Index remains plain prose without fabricated diagrams.</p>
           </div>
         </article>
       </div>

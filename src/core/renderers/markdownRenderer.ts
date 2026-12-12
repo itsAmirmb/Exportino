@@ -179,7 +179,10 @@ export class MarkdownRenderer implements DocumentRenderer {
       }
       case 'flowDiagram': {
         const parts: string[] = [];
-        const label = block.title || 'Structured flow diagram';
+        const hasRealConnectors = block.stages.some(
+          (s, i) => i < block.stages.length - 1 && (s.connectorAfter === 'arrow' || s.connectorAfter === 'line')
+        );
+        const label = block.title || (hasRealConnectors ? 'Structured flow diagram' : 'Visual card group');
         if (block.relativePath) {
           parts.push(`${indent}![${label.replace(/[\[\]]/g, '\\$&')}](${assetBase}${block.relativePath})`);
         }
@@ -199,8 +202,9 @@ export class MarkdownRenderer implements DocumentRenderer {
               .filter(Boolean)
               .join(' ');
             const line = `${indent}${idx + 1}. **${heading}**${body ? `: ${body}` : ''}`;
-            if (idx < block.stages.length - 1) {
-              const edge = s.connectorLabel ? ` ${arrow} *(${s.connectorLabel})*` : ` ${arrow}`;
+            if (idx < block.stages.length - 1 && (s.connectorAfter === 'arrow' || s.connectorAfter === 'line')) {
+              const glyph = s.connectorAfter === 'arrow' ? arrow : '│';
+              const edge = s.connectorLabel ? ` ${glyph} *(${s.connectorLabel})*` : ` ${glyph}`;
               return `${line}\n${indent}   ${edge}`;
             }
             return line;

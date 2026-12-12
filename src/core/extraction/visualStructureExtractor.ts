@@ -9,17 +9,26 @@ import type {
 } from '../model/documentModel';
 import type { AssetManager } from '../packaging/assetManager';
 
+export type ConnectorKind = 'arrow' | 'line' | 'none';
+
 export interface ConnectorInfo {
   isConnector: boolean;
+  kind?: 'arrow' | 'line';
   direction?: 'horizontal' | 'vertical';
   label?: string;
+}
+
+interface StageElementRef {
+  element: Element;
+  connectorAfter?: ConnectorKind;
+  connectorLabel?: string;
 }
 
 export interface FlowSequenceMatch {
   endIndex: number;
   title?: string;
   direction: 'horizontal' | 'vertical';
-  stages: Array<{ element: Element; connectorLabel?: string }>;
+  stages: StageElementRef[];
 }
 
 const MESSAGE_SHELL_SELECTOR = [
@@ -49,10 +58,21 @@ export class VisualStructureExtractor {
    */
   public inspectConnector(el: Element): ConnectorInfo {
     const tag = el.tagName.toLowerCase();
-    if (tag === 'button' || tag === 'pre' || tag === 'table' || tag === 'ul' || tag === 'ol') {
+    if (
+      tag === 'a' ||
+      tag === 'button' ||
+      tag === 'pre' ||
+      tag === 'table' ||
+      tag === 'ul' ||
+      tag === 'ol' ||
+      tag === 'img' ||
+      tag === 'input' ||
+      tag === 'select' ||
+      tag === 'textarea'
+    ) {
       return { isConnector: false };
     }
-    if (el.closest('button, nav, [data-chatgpt-chrome]')) {
+    if (el.closest('a, button, nav, [data-chatgpt-chrome]')) {
       return { isConnector: false };
     }
 
@@ -66,23 +86,33 @@ export class VisualStructureExtractor {
 
     const rawText = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
 
-    // 1. Pure or lightly-labeled Unicode arrow connector
+    // 1. Pure or edge-anchored Unicode arrow connector (never mid-sentence prose like "Client → Server")
     if (rawText.length > 0 && rawText.length <= 36) {
       if (HORIZONTAL_ARROW_RE.test(rawText)) {
-        return { isConnector: true, direction: 'horizontal' };
+        return { isConnector: true, kind: 'arrow', direction: 'horizontal' };
       }
       if (VERTICAL_ARROW_RE.test(rawText)) {
-        return { isConnector: true, direction: 'vertical' };
+        return { isConnector: true, kind: 'arrow', direction: 'vertical' };
       }
       if (ANY_ARROW_RE.test(rawText)) {
-        const stripped = rawText.replace(/[→➔➜➝➞⟶⇒⇨▶►↦⟹↓⬇⇩▼▾▽⇓⟱]/g, '').trim();
-        // Only treat as labeled connector if text is concise and element has no multi-block prose
-        if (stripped.length <= 28 && !el.querySelector('p, ul, ol, h1, h2, h3, h4, table, pre')) {
+        // Require arrow glyph(s) at the start or end — reject inline prose with text on both sides of an arrow
+        const edgeStripped = rawText
+          .replace(/^[→➔➜➝➞⟶⇒⇨▶►↦⟹↓⬇⇩▼▾▽⇓⟱\s]+|[→➔➜➝➞⟶⇒⇨▶►↦⟹↓⬇⇩▼▾▽⇓⟱\s]+$/g, '')
+          .trim();
+        const hadEdgeArrow = edgeStripped !== rawText;
+        const hasInteriorArrow = ANY_ARROW_RE.test(edgeStripped);
+        if (
+          hadEdgeArrow &&
+          !hasInteriorArrow &&
+          edgeStripped.length <= 24 &&
+          !el.querySelector('p, ul, ol, h1, h2, h3, h4, h5, h6, table, pre, a, button')
+        ) {
           const direction = /[↓⬇⇩▼▾▽⇓⟱]/.test(rawText) ? 'vertical' : 'horizontal';
           return {
             isConnector: true,
+            kind: 'arrow',
             direction,
-            label: stripped || undefined,
+            label: edgeStripped || undefined,
           };
         }
       }
@@ -90,8 +120,8 @@ export class VisualStructureExtractor {
 
     // 2. Inline SVG arrow connector (optionally accompanied by a short edge label)
     const svg = tag === 'svg' ? el : el.querySelector('svg');
-    if (svg && !el.querySelector('table, pre, img, canvas, ul, ol, h1, h2, h3, h4')) {
-      const hasComplexContent = rawText.length > 32;
+    if (svg && !el.querySelector('table, pre, img, canvas, ul, ol, h1, h2, h3, h4, h5, h6, a, button')) {
+      const hasComplexContent = rawText.length > 24;
       if (!hasComplexContent) {
         const isSmallOrArrowSvg = this.isArrowLikeSvg(svg) || explicitConnector;
         if (isSmallOrArrowSvg) {
@@ -99,19 +129,22 @@ export class VisualStructureExtractor {
           const label = rawText.replace(/[→➔➜➝➞⟶⇒⇨▶►↦⟹↓⬇⇩▼▾▽⇓⟱]/g, '').trim();
           return {
             isConnector: true,
+            kind: 'arrow',
             direction,
-            label: label && label.length <= 28 ? label : undefined,
+            label: label && label.length <= 24 ? label : undefined,
           };
         }
       }
     }
 
     // 3. Explicit connector attribute or pure CSS line divider
-    if (explicitConnector && rawText.length <= 32) {
+    if (explicitConnector && rawText.length <= 28) {
       const cls = el.className?.toString?.() ?? '';
       const direction = /horizontal|right|row/i.test(cls) ? 'horizontal' : 'vertical';
+      const isLineOnly = /\b(line|divider|stem)\b/i.test(cls) && !/\b(arrow|chevron)\b/i.test(cls);
       return {
         isConnector: true,
+        kind: isLineOnly ? 'line' : 'arrow',
         direction,
         label: rawText || undefined,
       };
@@ -120,7 +153,7 @@ export class VisualStructureExtractor {
     if (rawText.length === 0 && !el.querySelector('img, svg, canvas, input')) {
       const cssLineDir = this.detectCssConnectorLine(el);
       if (cssLineDir) {
-        return { isConnector: true, direction: cssLineDir };
+        return { isConnector: true, kind: 'line', direction: cssLineDir };
       }
     }
 
@@ -198,7 +231,7 @@ export class VisualStructureExtractor {
     if (this.inspectConnector(firstEl).isConnector) return null;
     if (!this.isCandidateStageElement(firstEl)) return null;
 
-    const stages: Array<{ element: Element; connectorLabel?: string }> = [{ element: firstEl }];
+    const stages: StageElementRef[] = [{ element: firstEl, connectorAfter: 'none' }];
     let lastStageIdx = startIndex;
     let connectorCount = 0;
     let detectedDir: 'horizontal' | 'vertical' | undefined;
@@ -250,13 +283,14 @@ export class VisualStructureExtractor {
         break;
       }
 
-      // Attach connector label to the previous stage
+      // Attach connector kind & optional label strictly to the preceding stage
+      stages[stages.length - 1].connectorAfter = conn.kind ?? 'arrow';
       stages[stages.length - 1].connectorLabel = conn.label;
       if (!detectedDir && conn.direction) {
         detectedDir = conn.direction;
       }
       connectorCount += 1;
-      stages.push({ element: nextStageEl });
+      stages.push({ element: nextStageEl, connectorAfter: 'none' });
       lastStageIdx = nextIdx;
       cursor = nextIdx + 1;
     }
@@ -445,15 +479,21 @@ export class VisualStructureExtractor {
   private async buildFlowDiagramNode(
     title: string | undefined,
     direction: 'horizontal' | 'vertical',
-    stageRefs: Array<{ element: Element; connectorLabel?: string }>,
+    stageRefs: StageElementRef[],
     assetManager: AssetManager,
     extractBlocksFn: (container: Element) => Promise<BlockNode[]>
   ): Promise<FlowDiagramBlockNode> {
     const stages: FlowStageNode[] = [];
 
     for (let i = 0; i < stageRefs.length; i++) {
-      const { element, connectorLabel } = stageRefs[i];
-      const stage = await this.extractStageNode(element, i, connectorLabel, extractBlocksFn);
+      const { element, connectorAfter, connectorLabel } = stageRefs[i];
+      const stage = await this.extractStageNode(
+        element,
+        i,
+        i < stageRefs.length - 1 ? connectorAfter ?? 'none' : 'none',
+        i < stageRefs.length - 1 ? connectorLabel : undefined,
+        extractBlocksFn
+      );
       stages.push(stage);
     }
 
@@ -466,7 +506,12 @@ export class VisualStructureExtractor {
       status: 'preserved',
     };
 
-    const mermaidSource = renderFlowDiagramToMermaid(flowBase);
+    const hasRealConnectors = stages.some(
+      (s, i) => i < stages.length - 1 && (s.connectorAfter === 'arrow' || s.connectorAfter === 'line')
+    );
+
+    // Only synthesize Mermaid flowchart edges when genuine connectors exist between stages
+    const mermaidSource = hasRealConnectors ? renderFlowDiagramToMermaid(flowBase) : undefined;
     const svgString = renderFlowDiagramToSvg(flowBase);
     const svgBytes = new TextEncoder().encode(svgString);
 
@@ -474,9 +519,13 @@ export class VisualStructureExtractor {
       category: 'diagrams',
       bytes: svgBytes,
       declaredMime: 'image/svg+xml',
-      preferredPrefix: 'flow',
+      preferredPrefix: hasRealConnectors ? 'flow' : 'cards',
       forceExt: 'svg',
-      description: title || `Structured ${direction} flow diagram (${stages.length} stages)`,
+      description:
+        title ||
+        (hasRealConnectors
+          ? `Structured ${direction} flow diagram (${stages.length} stages)`
+          : `Structured ${direction} card group (${stages.length} cards)`),
     });
 
     return {
@@ -491,6 +540,7 @@ export class VisualStructureExtractor {
   private async extractStageNode(
     stageEl: Element,
     index: number,
+    connectorAfter: ConnectorKind,
     connectorLabel: string | undefined,
     extractBlocksFn: (container: Element) => Promise<BlockNode[]>
   ): Promise<FlowStageNode> {
@@ -588,6 +638,7 @@ export class VisualStructureExtractor {
       title,
       subtitle,
       blocks: bodyBlocks,
+      connectorAfter,
       connectorLabel,
     };
   }
@@ -598,7 +649,7 @@ export class VisualStructureExtractor {
   ): {
     title?: string;
     direction: 'horizontal' | 'vertical';
-    stages: Array<{ element: Element; connectorLabel?: string }>;
+    stages: StageElementRef[];
     connectorCount: number;
   } {
     let title =
@@ -643,30 +694,54 @@ export class VisualStructureExtractor {
       workingChildren = Array.from(layoutRoot.children).filter((c) => !adapter.isUiChrome(c));
     }
 
-    const stages: Array<{ element: Element; connectorLabel?: string }> = [];
+    const stages: StageElementRef[] = [];
     let connectorCount = 0;
     let connectorDir: 'horizontal' | 'vertical' | undefined;
+    let overlayConnectorKind: 'arrow' | 'line' | null = null;
+    let pendingConnector: { kind: 'arrow' | 'line'; label?: string } | null = null;
 
     for (const child of workingChildren) {
       if (child.tagName.toLowerCase() === 'svg' && this.isOverlayConnectorSvg(child)) {
-        connectorCount += 1;
+        const hasArrowhead = Boolean(
+          child.querySelector('marker, [marker-end], [marker-start], polygon')
+        );
+        overlayConnectorKind = hasArrowhead ? 'arrow' : 'line';
         continue;
       }
       const conn = this.inspectConnector(child);
       if (conn.isConnector) {
-        connectorCount += 1;
-        if (!connectorDir && conn.direction) {
-          connectorDir = conn.direction;
-        }
-        if (stages.length > 0 && conn.label && !stages[stages.length - 1].connectorLabel) {
-          stages[stages.length - 1].connectorLabel = conn.label;
+        // Only record a connector when it sits after an already-seen stage;
+        // ignore leading icons before Stage 1 and wait for a following stage before committing.
+        if (stages.length > 0) {
+          const prevLabel: string | undefined = pendingConnector ? pendingConnector.label : undefined;
+          pendingConnector = {
+            kind: conn.kind ?? 'arrow',
+            label: conn.label ?? prevLabel,
+          };
+          if (!connectorDir && conn.direction) {
+            connectorDir = conn.direction;
+          }
         }
         continue;
       }
 
       if (this.isCandidateStageElement(child)) {
-        stages.push({ element: child });
+        if (pendingConnector && stages.length > 0) {
+          stages[stages.length - 1].connectorAfter = pendingConnector.kind;
+          stages[stages.length - 1].connectorLabel = pendingConnector.label;
+          connectorCount += 1;
+          pendingConnector = null;
+        }
+        stages.push({ element: child, connectorAfter: 'none' });
       }
+    }
+
+    // If an absolute-positioned SVG connector overlay spanned the cards, propagate its connector type
+    if (connectorCount === 0 && overlayConnectorKind && stages.length >= 2) {
+      for (let i = 0; i < stages.length - 1; i++) {
+        stages[i].connectorAfter = overlayConnectorKind;
+      }
+      connectorCount = stages.length - 1;
     }
 
     const direction =
@@ -695,10 +770,24 @@ export class VisualStructureExtractor {
   }
 
   private isArrowLikeSvg(svg: Element): boolean {
-    const cls = `${svg.className?.toString?.() ?? ''} ${svg.getAttribute('aria-label') ?? ''}`;
-    if (/\b(arrow|chevron|connector|flow|next|down|right)\b/i.test(cls)) {
+    const cls = `${svg.className?.toString?.() ?? ''} ${svg.getAttribute('aria-label') ?? ''} ${svg.getAttribute('data-icon') ?? ''}`;
+    if (/\b(arrow|chevron|connector|flow-arrow|stage-arrow|step-arrow)\b/i.test(cls)) {
       return true;
     }
+    // Reject explicitly decorative / non-connector icon classes
+    if (/\b(check|star|info|warn|alert|sparkle|logo|avatar|favicon|badge|globe|search|copy|link|external)\b/i.test(cls)) {
+      return false;
+    }
+    // Reject icons containing circles, ellipses, rectangles, text, or embedded images
+    // (badges, info circles, checkmarks-in-circles, thumbnails, numbered markers)
+    if (svg.querySelector('circle, ellipse, rect, text, image')) {
+      return false;
+    }
+    // Explicit SVG arrowhead markers are unambiguous connectors
+    if (svg.querySelector('marker, [marker-end], [marker-start]')) {
+      return true;
+    }
+
     const rect = typeof svg.getBoundingClientRect === 'function' ? svg.getBoundingClientRect() : null;
     const widthAttr = parseFloat(svg.getAttribute('width') ?? '0');
     const heightAttr = parseFloat(svg.getAttribute('height') ?? '0');
@@ -714,12 +803,40 @@ export class VisualStructureExtractor {
     }
     const w = Math.max(rect?.width ?? 0, widthAttr, vbW);
     const h = Math.max(rect?.height ?? 0, heightAttr, vbH);
+    if (w > 64 || h > 64) {
+      return false;
+    }
 
-    // Small-to-medium vector arrow/connector icons (up to 76px) with vector primitives
-    const primitives = svg.querySelectorAll('path, line, polyline, polygon, marker').length;
-    if (primitives >= 1 && primitives <= 8 && (w === 0 || (w <= 76 && h <= 76))) {
+    const lines = svg.querySelectorAll('line').length;
+    const paths = Array.from(svg.querySelectorAll('path'));
+    const polys = svg.querySelectorAll('polyline, polygon').length;
+    const totalPrimitives = lines + paths.length + polys;
+
+    if (totalPrimitives === 0 || totalPrimitives > 4) {
+      return false;
+    }
+
+    // Classic shaft (<line>) + arrowhead (<path> / <polygon> / <polyline>)
+    if (lines >= 1 && (paths.length >= 1 || polys >= 1)) {
       return true;
     }
+
+    // Simple straight-segment arrow/chevron SVG (no curved arcs or complex multi-curve glyphs)
+    if (totalPrimitives <= 3) {
+      const allStraightOrSimple = paths.every((p) => {
+        const d = (p.getAttribute('d') ?? '').trim();
+        if (!d || d.length > 140) return false;
+        // Reject elliptical arcs or heavy Bezier illustrations (stars, clouds, gears, sparkles)
+        if (/[aA]/.test(d)) return false;
+        const curveCommands = d.match(/[cCsSqQtT]/g)?.length ?? 0;
+        if (curveCommands > 1) return false;
+        return /[lLhHvV]/.test(d);
+      });
+      if (allStraightOrSimple && (paths.length >= 1 || polys >= 1)) {
+        return true;
+      }
+    }
+
     return false;
   }
 
@@ -762,10 +879,12 @@ export class VisualStructureExtractor {
   private detectCssConnectorLine(el: Element): 'horizontal' | 'vertical' | null {
     const style = getSafeComputedStyle(el);
     const cls = el.className?.toString?.() ?? '';
+    // Reject full-width horizontal rules / section dividers
+    if (/\b(w-full|w-screen)\b/.test(cls)) return null;
     if (/\b(w-px|w-0\.5|w-1)\b/.test(cls) && /\b(h-\d|min-h-)\b/.test(cls)) {
       return 'vertical';
     }
-    if (/\b(h-px|h-0\.5|h-1)\b/.test(cls) && /\b(w-\d|min-w-)\b/.test(cls)) {
+    if (/\b(h-px|h-0\.5|h-1)\b/.test(cls) && /\b(w-[2-9]|w-1[0-6]|min-w-)\b/.test(cls)) {
       return 'horizontal';
     }
     if (!style) return null;
@@ -776,8 +895,8 @@ export class VisualStructureExtractor {
       parseFloat(style.borderLeftWidth) > 0 ||
       parseFloat(style.borderTopWidth) > 0;
     if (!hasInk) return null;
-    if (rect.width <= 4 && rect.height >= 12 && rect.height <= 80) return 'vertical';
-    if (rect.height <= 4 && rect.width >= 12 && rect.width <= 80) return 'horizontal';
+    if (rect.width <= 4 && rect.height >= 12 && rect.height <= 64) return 'vertical';
+    if (rect.height <= 4 && rect.width >= 12 && rect.width <= 64) return 'horizontal';
     return null;
   }
 
@@ -972,14 +1091,19 @@ export function renderFlowDiagramToMermaid(flow: FlowDiagramBlockNode): string {
   });
 
   for (let i = 0; i < flow.stages.length - 1; i++) {
+    const conn = flow.stages[i].connectorAfter;
+    if (conn !== 'arrow' && conn !== 'line') {
+      continue;
+    }
     const from = `S${i + 1}`;
     const to = `S${i + 2}`;
+    const edgeOp = conn === 'line' ? '---' : '-->';
     const label = flow.stages[i].connectorLabel?.trim();
     if (label) {
       const safeLabel = label.replace(/"/g, "'").replace(/\|/g, '/');
-      lines.push(`  ${from} -->|"${safeLabel}"| ${to}`);
+      lines.push(`  ${from} ${edgeOp}|"${safeLabel}"| ${to}`);
     } else {
-      lines.push(`  ${from} --> ${to}`);
+      lines.push(`  ${from} ${edgeOp} ${to}`);
     }
   }
 
@@ -989,7 +1113,7 @@ export function renderFlowDiagramToMermaid(flow: FlowDiagramBlockNode): string {
 /**
  * Synthesizes a clean, self-contained light-theme SVG diagram with bordered stage cards,
  * explicit typographic hierarchy (badge -> bold heading -> subtitle -> body lines),
- * balanced padding, and crisp directional arrowheads.
+ * balanced padding, and directional arrowheads ONLY where connectors actually existed.
  */
 export function renderFlowDiagramToSvg(flow: FlowDiagramBlockNode): string {
   const stageCount = flow.stages.length;
@@ -1008,12 +1132,15 @@ export function renderFlowDiagramToSvg(flow: FlowDiagramBlockNode): string {
   return renderVerticalFlowSvg(flow);
 }
 
+function gapForConnector(connectorAfter?: ConnectorKind): number {
+  return connectorAfter === 'arrow' || connectorAfter === 'line' ? 44 : 16;
+}
+
 function renderVerticalFlowSvg(flow: FlowDiagramBlockNode): string {
   const outerPad = 24;
   const cardWidth = 580;
   const cardPadX = 20;
   const cardPadY = 16;
-  const arrowGap = 44;
   const titleHeaderH = flow.title ? 40 : 0;
   const totalWidth = cardWidth + outerPad * 2;
 
@@ -1026,13 +1153,15 @@ function renderVerticalFlowSvg(flow: FlowDiagramBlockNode): string {
     titleLines: string[];
     subtitleLines: string[];
     bodyLines: string[];
+    connectorAfter?: ConnectorKind;
     connectorLabel?: string;
   }
 
   const cards: LayoutCard[] = [];
   let cursorY = outerPad + titleHeaderH;
+  let lastGap = 0;
 
-  for (const stage of flow.stages) {
+  flow.stages.forEach((stage, idx) => {
     const titleLines = wrapText(stage.title, 54);
     const subtitleLines = stage.subtitle ? wrapText(stage.subtitle, 64) : [];
     const rawBody = blocksToPlainLines(stage.blocks);
@@ -1049,6 +1178,7 @@ function renderVerticalFlowSvg(flow: FlowDiagramBlockNode): string {
     if (bodyLines.length > 0) contentH += 8 + bodyLines.length * 18;
 
     const cardH = Math.max(58, cardPadY * 2 + contentH);
+    const connAfter: ConnectorKind = idx < flow.stages.length - 1 ? stage.connectorAfter ?? 'none' : 'none';
 
     cards.push({
       x: outerPad,
@@ -1059,23 +1189,32 @@ function renderVerticalFlowSvg(flow: FlowDiagramBlockNode): string {
       titleLines,
       subtitleLines,
       bodyLines,
-      connectorLabel: stage.connectorLabel,
+      connectorAfter: connAfter,
+      connectorLabel: connAfter !== 'none' ? stage.connectorLabel : undefined,
     });
 
-    cursorY += cardH + arrowGap;
+    lastGap = idx < flow.stages.length - 1 ? gapForConnector(connAfter) : 0;
+    cursorY += cardH + lastGap;
+  });
+
+  const totalHeight = Math.max(120, cursorY + outerPad);
+  const hasArrowMarker = cards.some((c) => c.connectorAfter === 'arrow');
+  const parts: string[] = [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${totalWidth} ${totalHeight}" width="${totalWidth}" height="${totalHeight}" role="img" aria-label="${escapeXml(flow.title || (hasArrowMarker ? 'Flow diagram' : 'Visual card group'))}">`,
+  ];
+
+  if (hasArrowMarker) {
+    parts.push(
+      `  <defs>`,
+      `    <marker id="exportino-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">`,
+      `      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569" />`,
+      `    </marker>`,
+      `  </defs>`
+    );
   }
 
-  const totalHeight = Math.max(120, cursorY - arrowGap + outerPad);
-  const parts: string[] = [];
-
   parts.push(
-    `<?xml version="1.0" encoding="UTF-8"?>`,
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${totalWidth} ${totalHeight}" width="${totalWidth}" height="${totalHeight}" role="img" aria-label="${escapeXml(flow.title || 'Flow diagram')}">`,
-    `  <defs>`,
-    `    <marker id="exportino-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">`,
-    `      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569" />`,
-    `    </marker>`,
-    `  </defs>`,
     `  <rect x="0.75" y="0.75" width="${totalWidth - 1.5}" height="${totalHeight - 1.5}" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />`
   );
 
@@ -1137,15 +1276,21 @@ function renderVerticalFlowSvg(flow: FlowDiagramBlockNode): string {
 
     parts.push(`  </g>`);
 
-    // Connecting downward arrow to next card
-    if (idx < cards.length - 1) {
+    // Render downward connector ONLY when an arrow or line actually existed between this card and the next
+    if (idx < cards.length - 1 && (card.connectorAfter === 'arrow' || card.connectorAfter === 'line')) {
       const nextCard = cards[idx + 1];
       const cx = card.x + card.w / 2;
       const y1 = card.y + card.h + 3;
-      const y2 = nextCard.y - 5;
-      parts.push(
-        `  <line x1="${cx}" y1="${y1}" x2="${cx}" y2="${y2}" stroke="#475569" stroke-width="1.75" marker-end="url(#exportino-arrow)" />`
-      );
+      const y2 = nextCard.y - (card.connectorAfter === 'arrow' ? 5 : 3);
+      if (card.connectorAfter === 'arrow') {
+        parts.push(
+          `  <line x1="${cx}" y1="${y1}" x2="${cx}" y2="${y2}" stroke="#475569" stroke-width="1.75" marker-end="url(#exportino-arrow)" />`
+        );
+      } else {
+        parts.push(
+          `  <line x1="${cx}" y1="${y1}" x2="${cx}" y2="${y2}" stroke="#94a3b8" stroke-width="1.5" />`
+        );
+      }
       if (card.connectorLabel) {
         const midY = (y1 + y2) / 2;
         const pillW = Math.min(240, Math.max(64, card.connectorLabel.length * 7 + 18));
@@ -1167,7 +1312,6 @@ function renderHorizontalFlowSvg(flow: FlowDiagramBlockNode): string {
   const cardWidth = stageCount <= 2 ? 270 : stageCount === 3 ? 220 : 190;
   const cardPadX = 15;
   const cardPadY = 14;
-  const arrowGap = 44;
   const titleHeaderH = flow.title ? 40 : 0;
 
   const charsPerTitleLine = Math.max(18, Math.floor((cardWidth - cardPadX * 2) / 8.2));
@@ -1182,10 +1326,11 @@ function renderHorizontalFlowSvg(flow: FlowDiagramBlockNode): string {
     titleLines: string[];
     subtitleLines: string[];
     bodyLines: string[];
+    connectorAfter?: ConnectorKind;
     connectorLabel?: string;
   }
 
-  const measured = flow.stages.map((stage) => {
+  const measured = flow.stages.map((stage, idx) => {
     const titleLines = wrapText(stage.title, charsPerTitleLine);
     const subtitleLines = stage.subtitle ? wrapText(stage.subtitle, charsPerBodyLine) : [];
     const bodyLines: string[] = [];
@@ -1199,42 +1344,62 @@ function renderHorizontalFlowSvg(flow: FlowDiagramBlockNode): string {
     if (subtitleLines.length > 0) contentH += 4 + subtitleLines.length * 15;
     if (bodyLines.length > 0) contentH += 8 + bodyLines.length * 17;
 
+    const connAfter: ConnectorKind = idx < stageCount - 1 ? stage.connectorAfter ?? 'none' : 'none';
+
     return {
       badge: stage.badge,
       titleLines,
       subtitleLines,
       bodyLines,
-      connectorLabel: stage.connectorLabel,
+      connectorAfter: connAfter,
+      connectorLabel: connAfter !== 'none' ? stage.connectorLabel : undefined,
       neededH: Math.max(76, cardPadY * 2 + contentH),
     };
   });
 
   const uniformH = Math.max(...measured.map((m) => m.neededH));
-  const cards: HCard[] = measured.map((m, idx) => ({
-    x: outerPad + idx * (cardWidth + arrowGap),
-    y: outerPad + titleHeaderH,
-    w: cardWidth,
-    h: uniformH,
-    badge: m.badge,
-    titleLines: m.titleLines,
-    subtitleLines: m.subtitleLines,
-    bodyLines: m.bodyLines,
-    connectorLabel: m.connectorLabel,
-  }));
+  const cards: HCard[] = [];
+  let cursorX = outerPad;
 
-  const totalWidth = outerPad * 2 + stageCount * cardWidth + (stageCount - 1) * arrowGap;
+  measured.forEach((m, idx) => {
+    cards.push({
+      x: cursorX,
+      y: outerPad + titleHeaderH,
+      w: cardWidth,
+      h: uniformH,
+      badge: m.badge,
+      titleLines: m.titleLines,
+      subtitleLines: m.subtitleLines,
+      bodyLines: m.bodyLines,
+      connectorAfter: m.connectorAfter,
+      connectorLabel: m.connectorLabel,
+    });
+    const gap = idx < stageCount - 1 ? gapForConnector(m.connectorAfter) : 0;
+    cursorX += cardWidth + gap;
+  });
+
+  const totalWidth = cursorX + outerPad;
   const totalHeight = outerPad * 2 + titleHeaderH + uniformH;
+  const hasArrowMarker = cards.some((c) => c.connectorAfter === 'arrow');
 
   const parts: string[] = [
     `<?xml version="1.0" encoding="UTF-8"?>`,
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${totalWidth} ${totalHeight}" width="${totalWidth}" height="${totalHeight}" role="img" aria-label="${escapeXml(flow.title || 'Flow diagram')}">`,
-    `  <defs>`,
-    `    <marker id="exportino-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">`,
-    `      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569" />`,
-    `    </marker>`,
-    `  </defs>`,
-    `  <rect x="0.75" y="0.75" width="${totalWidth - 1.5}" height="${totalHeight - 1.5}" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${totalWidth} ${totalHeight}" width="${totalWidth}" height="${totalHeight}" role="img" aria-label="${escapeXml(flow.title || (hasArrowMarker ? 'Flow diagram' : 'Visual card group'))}">`,
   ];
+
+  if (hasArrowMarker) {
+    parts.push(
+      `  <defs>`,
+      `    <marker id="exportino-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">`,
+      `      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569" />`,
+      `    </marker>`,
+      `  </defs>`
+    );
+  }
+
+  parts.push(
+    `  <rect x="0.75" y="0.75" width="${totalWidth - 1.5}" height="${totalHeight - 1.5}" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />`
+  );
 
   if (flow.title) {
     parts.push(
@@ -1293,14 +1458,21 @@ function renderHorizontalFlowSvg(flow: FlowDiagramBlockNode): string {
 
     parts.push(`  </g>`);
 
-    if (idx < cards.length - 1) {
+    // Render horizontal connector ONLY when an arrow or line actually existed between this card and the next
+    if (idx < cards.length - 1 && (card.connectorAfter === 'arrow' || card.connectorAfter === 'line')) {
       const nextCard = cards[idx + 1];
       const cy = card.y + card.h / 2;
       const x1 = card.x + card.w + 3;
-      const x2 = nextCard.x - 5;
-      parts.push(
-        `  <line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="#475569" stroke-width="1.75" marker-end="url(#exportino-arrow)" />`
-      );
+      const x2 = nextCard.x - (card.connectorAfter === 'arrow' ? 5 : 3);
+      if (card.connectorAfter === 'arrow') {
+        parts.push(
+          `  <line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="#475569" stroke-width="1.75" marker-end="url(#exportino-arrow)" />`
+        );
+      } else {
+        parts.push(
+          `  <line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="#94a3b8" stroke-width="1.5" />`
+        );
+      }
       if (card.connectorLabel) {
         const midX = (x1 + x2) / 2;
         parts.push(

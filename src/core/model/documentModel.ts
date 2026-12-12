@@ -188,6 +188,7 @@ export interface FlowStageNode {
   title: string;
   subtitle?: string;
   blocks: BlockNode[];
+  connectorAfter?: 'arrow' | 'line' | 'none';
   connectorLabel?: string;
 }
 

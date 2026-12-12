@@ -289,32 +289,70 @@ export async function runFixtureTest(fixture: ConversationFixture): Promise<Fixt
         const flowSvgAsset = doc.assets.find(
           (a) => a.relativePath.startsWith('assets/diagrams/flow-') && a.relativePath.endsWith('.svg')
         );
+        const cardsSvgAsset = doc.assets.find(
+          (a) => a.relativePath.startsWith('assets/diagrams/cards-') && a.relativePath.endsWith('.svg')
+        );
+        const flowSvgText = flowSvgAsset
+          ? ((await reopenedZip.file(flowSvgAsset.relativePath)?.async('string')) ?? '')
+          : '';
+        const cardsSvgText = cardsSvgAsset
+          ? ((await reopenedZip.file(cardsSvgAsset.relativePath)?.async('string')) ?? '')
+          : '';
+
         const hasMermaidArrows =
           md.includes('```mermaid') &&
           md.includes('-->|"normalized chunks"|') &&
           md.includes('-->|"top-k candidates"|');
         const hasSvgRef = Boolean(flowSvgAsset && md.includes(`](${flowSvgAsset.relativePath})`));
+        const hasCardsSvgRef = Boolean(cardsSvgAsset && md.includes(`](${cardsSvgAsset.relativePath})`));
         const hasCallout = md.includes('> **Latency Budget Guideline**');
+        const inlineProsePreserved = md.includes('Query → Embedding → Index');
 
-        // Also verify standalone HTML output preserves bordered cards, SVG arrows, and callout styling
+        // Arrowless card group SVG must NOT contain any arrow marker or arrow lines
+        const cardsSvgHasNoArrows =
+          Boolean(cardsSvgAsset) &&
+          !cardsSvgText.includes('exportino-arrow') &&
+          !cardsSvgText.includes('marker-end');
+        const flowSvgHasRealArrows =
+          Boolean(flowSvgAsset) &&
+          flowSvgText.includes('exportino-arrow') &&
+          flowSvgText.includes('marker-end="url(#exportino-arrow)"');
+
+        // Also verify standalone HTML output preserves bordered cards, SVG arrows only on connected stages, and callout styling
         const htmlResult = await exportManager.runPipeline(host, {
           selectedMessageIds: selectedIds,
           format: 'html',
         });
         const html = htmlResult.rendered.content;
+        const connectorMatches = html.match(/class="flow-connector"/g) ?? [];
         const hasHtmlStructure =
           html.includes('class="flow-diagram"') &&
           html.includes('class="flow-stage"') &&
-          html.includes('class="flow-connector"') &&
+          connectorMatches.length === 2 &&
+          html.includes('flow-gap-cards') &&
           html.includes('class="callout callout-note"');
 
         assertions.push({
           name: 'Connected flow diagram, arrows & callout fidelity',
-          passed: Boolean(flowSvgAsset) && hasMermaidArrows && hasSvgRef && hasCallout && hasHtmlStructure,
+          passed:
+            flowSvgHasRealArrows &&
+            hasMermaidArrows &&
+            hasSvgRef &&
+            hasCallout &&
+            hasHtmlStructure,
           detail:
-            flowSvgAsset && hasMermaidArrows && hasHtmlStructure
-              ? `Preserved 3-stage connected flow diagram (${flowSvgAsset.relativePath}), labeled arrows, Mermaid graph, HTML stage cards, and bordered callout.`
-              : 'Flow diagram SVG, connecting arrows, or callout visual structure was lost.',
+            flowSvgHasRealArrows && hasMermaidArrows && hasHtmlStructure
+              ? `Preserved 3-stage connected flow diagram (${flowSvgAsset?.relativePath}), 2 real labeled arrows, Mermaid graph, HTML stage cards, and bordered callout.`
+              : `Flow diagram verification failed (connectors found: ${connectorMatches.length}).`,
+        });
+
+        assertions.push({
+          name: 'Zero false-positive arrows on arrowless cards & inline prose',
+          passed: cardsSvgHasNoArrows && hasCardsSvgRef && inlineProsePreserved,
+          detail:
+            cardsSvgHasNoArrows && hasCardsSvgRef && inlineProsePreserved
+              ? `Preserved 3-card comparison group (${cardsSvgAsset?.relativePath}) with zero invented arrows and kept inline arrow prose intact.`
+              : 'Unexpected arrow detected on arrowless card group or inline arrow prose was misclassified.',
         });
         break;
       }
