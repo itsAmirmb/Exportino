@@ -128,6 +128,39 @@ export class ChatGptDomAdapter {
   }
 
   public getConversationId(root: ParentNode, fallbackUrl?: string): string {
+    const urlToParse =
+      fallbackUrl ?? (typeof window !== 'undefined' ? window.location.href : '');
+
+    // 1. On live ChatGPT URLs, the URL path (/c/<id>, /g/.../c/<id>, /share/<id>, /project/.../c/<id>)
+    // is the authoritative conversation identifier and must take precedence over any lingering DOM attributes.
+    const chatPathMatch = urlToParse.match(
+      /\/(?:c|g\/[^/]+\/c|share|project\/[^/]+\/c)\/([a-zA-Z0-9_-]+)/
+    );
+    if (chatPathMatch?.[1]) {
+      return `conv-${chatPathMatch[1]}`;
+    }
+
+    const isChatGptHost = /^https?:\/\/(chatgpt\.com|chat\.openai\.com)(?:\/|$)/i.test(urlToParse);
+    if (isChatGptHost) {
+      // On a New Chat / root ChatGPT URL (no /c/<id> in pathname), only trust a visible main-area
+      // explicit conversation attribute if actual messages are mounted; otherwise return a dedicated
+      // new-chat ID so stale titles or hidden sidebar nodes never hijack the identity.
+      let routeKey = 'new-chat';
+      try {
+        const parsed = new URL(urlToParse);
+        const pathSlug = parsed.pathname
+          .replace(/^\/+|\/+$/g, '')
+          .replace(/[^a-zA-Z0-9_-]+/g, '-')
+          .slice(0, 48);
+        const tempFlag = parsed.searchParams.get('temporary-chat') === 'true' ? '-temp' : '';
+        routeKey = pathSlug ? `${pathSlug}${tempFlag}` : `new-chat${tempFlag}`;
+      } catch {
+        // fallback to default new-chat
+      }
+      return `conv-${routeKey}`;
+    }
+
+    // 2. Non-ChatGPT hosts (e.g., local test fixtures / embedded demos)
     const explicit = this.queryFirstDeep(
       root,
       '[data-conversation-id], [data-chatgpt-selection-conversation-id], [data-response-annotation-conversation]'
@@ -138,15 +171,6 @@ export class ChatGptDomAdapter {
       explicit?.getAttribute('data-response-annotation-conversation')?.trim();
     if (explicitId) {
       return explicitId;
-    }
-
-    const urlToParse =
-      fallbackUrl ?? (typeof window !== 'undefined' ? window.location.href : '');
-    const chatPathMatch = urlToParse.match(
-      /\/(?:c|g\/[^/]+\/c|share|project\/[^/]+\/c)\/([a-zA-Z0-9_-]+)/
-    );
-    if (chatPathMatch?.[1]) {
-      return `conv-${chatPathMatch[1]}`;
     }
 
     const title = this.getConversationTitle(root);

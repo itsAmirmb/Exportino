@@ -19,6 +19,11 @@ export interface HydrationSweepOptions {
   force?: boolean;
 }
 
+export interface HarvestOptions {
+  excludeElements?: WeakSet<HTMLElement>;
+  excludeIds?: Set<string>;
+}
+
 /**
  * Manages conversation-scoped DOM snapshots and non-destructive scroll-hydration sweeps
  * to handle ChatGPT's virtualized / progressively loaded long conversations without
@@ -30,6 +35,7 @@ export class ConversationHydrator {
   private seenCounter = 0;
   private hydratedConversationKeys = new Set<string>();
   private inFlightSweep: Promise<DetectedMessageSummary[]> | null = null;
+  private sweepGeneration = 0;
 
   constructor(
     private adapter: ChatGptDomAdapter = new ChatGptDomAdapter(),
@@ -41,6 +47,8 @@ export class ConversationHydrator {
       this.activeConversationKey = conversationKey;
       this.cache.clear();
       this.seenCounter = 0;
+      this.sweepGeneration += 1;
+      this.inFlightSweep = null;
       return true;
     }
     return false;
@@ -50,6 +58,8 @@ export class ConversationHydrator {
     this.cache.clear();
     this.seenCounter = 0;
     this.hydratedConversationKeys.clear();
+    this.sweepGeneration += 1;
+    this.inFlightSweep = null;
   }
 
   /**
@@ -57,12 +67,56 @@ export class ConversationHydrator {
    * (preserving off-screen turns previously captured), and returns all known messages
    * in canonical chronological order.
    */
-  public harvestCurrentDom(root: ParentNode, conversationKey: string): DetectedMessageSummary[] {
+  public harvestCurrentDom(
+    root: ParentNode,
+    conversationKey: string,
+    options: HarvestOptions = {}
+  ): DetectedMessageSummary[] {
     this.resetIfConversationChanged(conversationKey);
 
-    const adapted = this.adapter.getMessageNodes(root);
+    const rawAdapted = this.adapter.getMessageNodes(root);
+    const adapted =
+      options.excludeElements || options.excludeIds
+        ? rawAdapted.filter((node) => {
+            if (options.excludeElements?.has(node.element)) return false;
+            if (options.excludeIds?.has(node.id)) return false;
+            return true;
+          })
+        : rawAdapted;
+
+    // If the live DOM has 0 messages and no unmounted virtualized turn shells, the page is
+    // genuinely empty (e.g., user opened a New Chat on the same '/' route) — clear any stale cache!
+    if (adapted.length === 0) {
+      const hasTurnPlaceholders = Boolean(
+        root.querySelector(
+          '[data-virtualized-turn], [data-turn-key], [data-testid*="conversation-turn" i]'
+        )
+      );
+      if (!hasTurnPlaceholders && this.cache.size > 0) {
+        this.cache.clear();
+        this.seenCounter = 0;
+        this.hydratedConversationKeys.delete(conversationKey);
+      }
+      return this.getOrderedSummaries();
+    }
+
     const summaries = this.detector.summarizeAdaptedNodes(adapted);
     const scrollContainer = this.findScrollContainer(root, adapted[0]?.element ?? null);
+    const isLikelyVirtualized = this.isLikelyVirtualizedThread(root, scrollContainer, adapted.length);
+
+    // When the conversation is short / non-virtualized (e.g. a brand-new chat or small thread),
+    // any previously cached record whose live DOM element is now detached cannot be a recycled
+    // off-screen turn — it belongs to a replaced/cleared conversation and must be pruned.
+    if (!isLikelyVirtualized && this.cache.size > 0) {
+      const mountedIds = new Set(adapted.map((n) => n.id));
+      const mountedElements = new Set(adapted.map((n) => n.element));
+      for (const [cachedId, cachedRec] of this.cache.entries()) {
+        if (!cachedRec.liveElement.isConnected && !mountedIds.has(cachedId) && !mountedElements.has(cachedRec.liveElement)) {
+          this.cache.delete(cachedId);
+        }
+      }
+    }
+
     const containerRectTop =
       scrollContainer &&
       scrollContainer !== document.documentElement &&
@@ -135,6 +189,23 @@ export class ConversationHydrator {
     }
 
     return this.getOrderedSummaries();
+  }
+
+  private isLikelyVirtualizedThread(
+    root: ParentNode,
+    scrollContainer: HTMLElement | null,
+    mountedCount: number
+  ): boolean {
+    if (scrollContainer && scrollContainer.scrollHeight > scrollContainer.clientHeight + 120) {
+      return true;
+    }
+    const totalShells = root.querySelectorAll(
+      '[data-virtualized-turn], [data-turn-key], [data-testid*="conversation-turn" i]'
+    ).length;
+    if (totalShells > mountedCount) {
+      return true;
+    }
+    return false;
   }
 
   public getOrderedSummaries(): DetectedMessageSummary[] {
@@ -228,6 +299,19 @@ export class ConversationHydrator {
     return false;
   }
 
+  public getCachedIdentitySnapshot(): { elements: WeakSet<HTMLElement>; ids: Set<string> } {
+    const elements = new WeakSet<HTMLElement>();
+    const ids = new Set<string>();
+    for (const rec of this.cache.values()) {
+      elements.add(rec.liveElement);
+      // Only exclude specific non-generic IDs (UUIDs / search-unit keys), not generic positional msg-001
+      if (!/^msg-\d+$/.test(rec.id)) {
+        ids.add(rec.id);
+      }
+    }
+    return { elements, ids };
+  }
+
   /**
    * Performs a bounded, non-destructive top-to-bottom hydration sweep across the conversation's
    * scroll container so ChatGPT's React virtualizer mounts all historical turns and triggers
@@ -240,6 +324,11 @@ export class ConversationHydrator {
   ): Promise<DetectedMessageSummary[]> {
     this.resetIfConversationChanged(conversationKey);
 
+    if (options.force) {
+      this.clearCache();
+      this.activeConversationKey = conversationKey;
+    }
+
     if (this.inFlightSweep) {
       return this.inFlightSweep;
     }
@@ -248,16 +337,22 @@ export class ConversationHydrator {
       return this.harvestCurrentDom(root, conversationKey);
     }
 
+    const myGeneration = this.sweepGeneration;
+    const isStale = () => myGeneration !== this.sweepGeneration;
+
     const stepDelayMs = options.stepDelayMs ?? 140;
     const maxSteps = options.maxSteps ?? 60;
 
     const runSweep = async (): Promise<DetectedMessageSummary[]> => {
+      if (isStale()) return [];
       const initial = this.harvestCurrentDom(root, conversationKey);
       const firstAdapted = this.adapter.getMessageNodes(root)[0] ?? null;
       const scrollContainer = this.findScrollContainer(root, firstAdapted?.element ?? null);
 
       if (!scrollContainer || scrollContainer.scrollHeight <= scrollContainer.clientHeight + 40) {
-        this.hydratedConversationKeys.add(conversationKey);
+        if (!isStale()) {
+          this.hydratedConversationKeys.add(conversationKey);
+        }
         return initial;
       }
 
@@ -271,15 +366,18 @@ export class ConversationHydrator {
         // dynamically expands scrollHeight when reaching scrollTop === 0.
         scrollContainer.scrollTop = 0;
         await this.waitForPaint(stepDelayMs);
+        if (isStale()) return [];
         this.promoteLazyImages(root);
         this.harvestCurrentDom(root, conversationKey);
 
         let topRetries = 0;
         let prevHeight = scrollContainer.scrollHeight;
         while (topRetries < 4) {
+          if (isStale()) return [];
           if (scrollContainer.scrollTop > 0) {
             scrollContainer.scrollTop = 0;
             await this.waitForPaint(stepDelayMs);
+            if (isStale()) return [];
           }
           const nextHeight = scrollContainer.scrollHeight;
           this.promoteLazyImages(root);
@@ -296,10 +394,12 @@ export class ConversationHydrator {
         let steps = 0;
 
         while (steps < maxSteps) {
+          if (isStale()) return [];
           const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
           cursor = Math.min(cursor + stepPx, maxScrollTop);
           scrollContainer.scrollTop = cursor;
           await this.waitForPaint(stepDelayMs);
+          if (isStale()) return [];
           this.promoteLazyImages(root);
           this.harvestCurrentDom(root, conversationKey);
 
@@ -307,20 +407,28 @@ export class ConversationHydrator {
           steps += 1;
         }
 
-        this.hydratedConversationKeys.add(conversationKey);
+        if (!isStale()) {
+          this.hydratedConversationKeys.add(conversationKey);
+        }
       } finally {
-        scrollContainer.scrollTop = originalScrollTop;
+        if (!isStale() && scrollContainer.isConnected) {
+          scrollContainer.scrollTop = originalScrollTop;
+        }
         scrollContainer.style.scrollBehavior = originalScrollBehavior;
       }
 
+      if (isStale()) return [];
       return this.harvestCurrentDom(root, conversationKey);
     };
 
-    this.inFlightSweep = runSweep().finally(() => {
-      this.inFlightSweep = null;
+    const sweepPromise = runSweep().finally(() => {
+      if (this.inFlightSweep === sweepPromise) {
+        this.inFlightSweep = null;
+      }
     });
+    this.inFlightSweep = sweepPromise;
 
-    return this.inFlightSweep;
+    return sweepPromise;
   }
 
   public findScrollContainer(

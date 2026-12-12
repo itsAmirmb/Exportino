@@ -91,26 +91,130 @@ function initExportinoContentScript(): void {
     };
   };
 
+  const extractChatPathId = (url: string): string | null => {
+    const match = url.match(/\/(?:c|g\/[^/]+\/c|share|project\/[^/]+\/c)\/([a-zA-Z0-9_-]+)/);
+    return match?.[1] ?? null;
+  };
+
+  const getRouteKey = () => `${window.location.pathname}${window.location.search}`;
+
   const getConversationMeta = () => {
     const conversationUrl = window.location.href;
     const conversationId = adapter.getConversationId(document, conversationUrl);
     const conversationTitle = adapter.getConversationTitle(document);
-    const conversationKey = `${conversationId}::${window.location.pathname}`;
+    const conversationKey = `${conversationId}::${window.location.pathname}${window.location.search}`;
     return { conversationId, conversationTitle, conversationUrl, conversationKey };
-  };
-
-  const scanCurrentDocument = () => {
-    const meta = getConversationMeta();
-    const messages = hydrator.harvestCurrentDom(document, meta.conversationKey);
-    const diag = adapter.getLastDiagnostics();
-    return { ...meta, messages, diag };
   };
 
   let lastSnapshotSignature = '';
   let lastObservedUrl = window.location.href;
+  let lastObservedRoute = getRouteKey();
+  let lastObservedChatId = extractChatPathId(window.location.href);
   let debounceTimer: number | null = null;
   let maxWaitTimer: number | null = null;
+  let routePollTimer: number | null = null;
+  let transitionTimers: number[] = [];
   let observer: MutationObserver | null = null;
+
+  /**
+   * During a ChatGPT SPA route transition (e.g. /c/old-id -> / New Chat, or /c/old-id -> /c/new-id),
+   * window.location updates immediately before React unmounts the previous thread's DOM.
+   * Recording the previous route's message elements/IDs for a short TTL prevents scanning the dying
+   * DOM and poisoning the new conversation's cache.
+   */
+  let staleGuard: {
+    expiresAt: number;
+    elements: WeakSet<HTMLElement>;
+    ids: Set<string>;
+  } | null = null;
+
+  const clearTransitionTimers = () => {
+    for (const t of transitionTimers) {
+      window.clearTimeout(t);
+    }
+    transitionTimers = [];
+  };
+
+  const captureStaleGuardFromCurrentDom = () => {
+    const snapshot = hydrator.getCachedIdentitySnapshot();
+    const currentlyMounted = adapter.getMessageNodes(document);
+    for (const node of currentlyMounted) {
+      snapshot.elements.add(node.element);
+      if (!/^msg-\d+$/.test(node.id)) {
+        snapshot.ids.add(node.id);
+      }
+    }
+    staleGuard = {
+      expiresAt: Date.now() + 3000,
+      elements: snapshot.elements,
+      ids: snapshot.ids,
+    };
+  };
+
+  const handleRouteChangeIfNeeded = (): boolean => {
+    const currentRoute = getRouteKey();
+    if (currentRoute === lastObservedRoute) {
+      return false;
+    }
+
+    const nextChatId = extractChatPathId(window.location.href);
+    const prevChatId = lastObservedChatId;
+
+    // Distinguish between:
+    // (A) First-message URL assignment: '/' -> '/c/<new-uuid>' (same chat keeps its newly mounted DOM)
+    // (B) Actual navigation away from a chat: '/c/<old-uuid>' -> '/' (New Chat), '/c/<old>' -> '/c/<new>', or root-route switch
+    const isInitialIdAssignment = prevChatId === null && nextChatId !== null;
+
+    if (isInitialIdAssignment) {
+      staleGuard = null;
+    } else {
+      captureStaleGuardFromCurrentDom();
+    }
+
+    hydrator.clearCache();
+    lastSnapshotSignature = '';
+    lastObservedUrl = window.location.href;
+    lastObservedRoute = currentRoute;
+    lastObservedChatId = nextChatId;
+
+    clearTransitionTimers();
+    transitionTimers = [140, 420, 950].map((delay) =>
+      window.setTimeout(() => {
+        emitConversationUpdateIfChanged();
+      }, delay)
+    );
+
+    return true;
+  };
+
+  const scanCurrentDocument = () => {
+    handleRouteChangeIfNeeded();
+
+    if (staleGuard && Date.now() > staleGuard.expiresAt) {
+      staleGuard = null;
+    }
+
+    const meta = getConversationMeta();
+    const messages = hydrator.harvestCurrentDom(
+      document,
+      meta.conversationKey,
+      staleGuard
+        ? {
+            excludeElements: staleGuard.elements,
+            excludeIds: staleGuard.ids,
+          }
+        : undefined
+    );
+
+    // Once brand-new DOM elements for the destination route have mounted, clear the stale guard
+    if (staleGuard && messages.length > 0) {
+      staleGuard = null;
+    }
+
+    const isTransitioning = Boolean(staleGuard && messages.length === 0);
+    const diag = adapter.getLastDiagnostics();
+    return { ...meta, messages, diag, isTransitioning };
+  };
 
   const isExtensionContextValid = (): boolean => {
     try {
@@ -120,6 +224,8 @@ function initExportinoContentScript(): void {
     }
   };
 
+  const navApi = (window as unknown as { navigation?: EventTarget }).navigation;
+
   const cleanup = () => {
     if (debounceTimer !== null) {
       window.clearTimeout(debounceTimer);
@@ -128,6 +234,14 @@ function initExportinoContentScript(): void {
     if (maxWaitTimer !== null) {
       window.clearTimeout(maxWaitTimer);
       maxWaitTimer = null;
+    }
+    if (routePollTimer !== null) {
+      window.clearInterval(routePollTimer);
+      routePollTimer = null;
+    }
+    clearTransitionTimers();
+    if (navApi && typeof navApi.removeEventListener === 'function') {
+      navApi.removeEventListener('navigatesuccess', scheduleUpdate);
     }
     observer?.disconnect();
     observer = null;
@@ -158,11 +272,14 @@ function initExportinoContentScript(): void {
   };
 
   const triggerBackgroundHydrationIfNeeded = (conversationKey: string) => {
+    if (staleGuard) return;
     if (!hydrator.needsHydrationSweep(document, conversationKey)) return;
+    const expectedRoute = getRouteKey();
     void hydrator
       .hydrateFullConversation(document, conversationKey)
       .then(() => {
         if (!isExtensionContextValid()) return;
+        if (getRouteKey() !== expectedRoute) return;
         const hydratedScan = scanCurrentDocument();
         pushSnapshotNotification(hydratedScan);
       })
@@ -191,7 +308,11 @@ function initExportinoContentScript(): void {
       lastObservedUrl = scan.conversationUrl;
       pushSnapshotNotification(scan);
 
-      if (scan.messages.length > 0 && hydrator.needsHydrationSweep(document, scan.conversationKey)) {
+      if (
+        !scan.isTransitioning &&
+        scan.messages.length > 0 &&
+        hydrator.needsHydrationSweep(document, scan.conversationKey)
+      ) {
         triggerBackgroundHydrationIfNeeded(scan.conversationKey);
       }
     } catch {
@@ -205,6 +326,12 @@ function initExportinoContentScript(): void {
       return;
     }
 
+    if (handleRouteChangeIfNeeded()) {
+      // Route changed: immediately emit empty/new snapshot so Side Panel clears stale turns right away
+      emitConversationUpdateIfChanged();
+      return;
+    }
+
     if (window.location.href !== lastObservedUrl) {
       lastObservedUrl = window.location.href;
     }
@@ -214,12 +341,12 @@ function initExportinoContentScript(): void {
     }
     debounceTimer = window.setTimeout(() => {
       emitConversationUpdateIfChanged();
-    }, 250);
+    }, 220);
 
     if (maxWaitTimer === null) {
       maxWaitTimer = window.setTimeout(() => {
         emitConversationUpdateIfChanged();
-      }, 1000);
+      }, 900);
     }
   };
 
@@ -231,6 +358,22 @@ function initExportinoContentScript(): void {
       childList: true,
       subtree: true,
     });
+  }
+
+  // Lightweight SPA URL watcher catches main-world history.pushState / replaceState navigations
+  // (including clicking "New chat" or switching sidebar threads) even before mutations settle.
+  routePollTimer = window.setInterval(() => {
+    if (!isExtensionContextValid()) {
+      cleanup();
+      return;
+    }
+    if (getRouteKey() !== lastObservedRoute) {
+      scheduleUpdate();
+    }
+  }, 350);
+
+  if (navApi && typeof navApi.addEventListener === 'function') {
+    navApi.addEventListener('navigatesuccess', scheduleUpdate);
   }
 
   document.addEventListener('scroll', scheduleUpdate, { capture: true, passive: true });
@@ -254,6 +397,9 @@ function initExportinoContentScript(): void {
         if (request.forceHydrate) {
           (async () => {
             try {
+              handleRouteChangeIfNeeded();
+              staleGuard = null;
+              hydrator.clearCache();
               const meta = getConversationMeta();
               await hydrator.hydrateFullConversation(document, meta.conversationKey, { force: true });
               const scan = scanCurrentDocument();
@@ -270,6 +416,7 @@ function initExportinoContentScript(): void {
                 conversationTitle: scan.conversationTitle,
                 conversationUrl: scan.conversationUrl,
                 messages: scan.messages,
+                isTransitioning: scan.isTransitioning,
               });
             } catch (err) {
               sendResponse({
@@ -289,6 +436,7 @@ function initExportinoContentScript(): void {
             scope: scan.diag.scope,
             count: scan.messages.length,
             mainCount: scan.diag.mainCount,
+            isTransitioning: scan.isTransitioning,
           });
           sendResponse({
             ok: true,
@@ -296,9 +444,10 @@ function initExportinoContentScript(): void {
             conversationTitle: scan.conversationTitle,
             conversationUrl: scan.conversationUrl,
             messages: scan.messages,
+            isTransitioning: scan.isTransitioning,
           });
 
-          if (scan.messages.length > 0) {
+          if (!scan.isTransitioning && scan.messages.length > 0) {
             triggerBackgroundHydrationIfNeeded(scan.conversationKey);
           }
         } catch (err) {

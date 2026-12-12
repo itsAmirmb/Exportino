@@ -30,7 +30,23 @@ import {
 } from './protocol';
 
 const CHATGPT_URL_PATTERN = /^https:\/\/(chatgpt\.com|chat\.openai\.com)\//i;
-const HYDRATION_RETRY_DELAYS_MS = [400, 1000, 2200, 4000];
+const HYDRATION_RETRY_DELAYS_MS = [180, 500, 1100, 2200, 4000];
+
+function extractChatPathId(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const match = url.match(/\/(?:c|g\/[^/]+\/c|share|project\/[^/]+\/c)\/([a-zA-Z0-9_-]+)/);
+  return match?.[1] ?? null;
+}
+
+function getNormalizedRoute(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}${parsed.search}`;
+  } catch {
+    return url;
+  }
+}
 
 type PreviewScope = 'current' | 'collection';
 
@@ -186,6 +202,7 @@ function ChromeSidePanelApp() {
 
   const activeTabIdRef = useRef<number | null>(null);
   const lastConversationIdRef = useRef<string | null>(null);
+  const lastRouteRef = useRef<string | null>(null);
   const retryTimersRef = useRef<number[]>([]);
   const scanGenerationRef = useRef<number>(0);
   const previewGenerationRef = useRef<number>(0);
@@ -218,6 +235,14 @@ function ChromeSidePanelApp() {
     retryTimersRef.current = [];
   }, []);
 
+  const clearCurrentConversationView = useCallback(() => {
+    setConversationTitle(null);
+    setMessages([]);
+    setSelectedIds([]);
+    setCurrentPreviewResult(null);
+    replaceCurrentPreviewUrls({});
+  }, [replaceCurrentPreviewUrls]);
+
   const loadCollection = useCallback(async () => {
     const items = await store.loadAll();
     setCollectionItems(items);
@@ -227,16 +252,24 @@ function ChromeSidePanelApp() {
     (scan: {
       conversationId: string;
       conversationTitle: string | null;
+      conversationUrl?: string;
       messages: DetectedMessageSummary[];
     }) => {
-      const conversationChanged = lastConversationIdRef.current !== scan.conversationId;
+      const nextRoute = getNormalizedRoute(scan.conversationUrl);
+      const conversationChanged =
+        lastConversationIdRef.current !== scan.conversationId ||
+        (nextRoute !== null && lastRouteRef.current !== null && nextRoute !== lastRouteRef.current);
+
       lastConversationIdRef.current = scan.conversationId;
+      if (nextRoute !== null) {
+        lastRouteRef.current = nextRoute;
+      }
 
       setConversationId(scan.conversationId);
       setConversationTitle(scan.conversationTitle);
       setMessages(scan.messages);
 
-      if (conversationChanged) {
+      if (conversationChanged || scan.messages.length === 0) {
         setSelectedIds([]);
         setCurrentPreviewResult(null);
         replaceCurrentPreviewUrls({});
@@ -256,21 +289,21 @@ function ChromeSidePanelApp() {
 
         if (!tab?.id) {
           activeTabIdRef.current = null;
-          setMessages([]);
-          setSelectedIds([]);
+          lastRouteRef.current = null;
+          clearCurrentConversationView();
           setError('No active browser tab found.');
           return null;
         }
         activeTabIdRef.current = tab.id;
 
         if (tab.url && !CHATGPT_URL_PATTERN.test(tab.url)) {
-          setMessages([]);
-          setSelectedIds([]);
-          setConversationTitle(null);
+          lastRouteRef.current = getNormalizedRoute(tab.url);
+          clearCurrentConversationView();
           setError('Open a ChatGPT conversation on chatgpt.com to select messages.');
           return null;
         }
 
+        const expectedTabRoute = getNormalizedRoute(tab.url);
         const res = await sendMessageWithAutoInject(tab, {
           type: 'SCAN_CONVERSATION',
           forceHydrate,
@@ -278,8 +311,7 @@ function ChromeSidePanelApp() {
         if (generation !== scanGenerationRef.current) return null;
 
         if (!res || !res.ok) {
-          setMessages([]);
-          setSelectedIds([]);
+          clearCurrentConversationView();
           setError(
             res && !res.ok
               ? res.error
@@ -289,22 +321,27 @@ function ChromeSidePanelApp() {
         }
 
         const scan = res as ScanConversationResponse;
+        const scanRoute = getNormalizedRoute(scan.conversationUrl);
+        if (expectedTabRoute && scanRoute && scanRoute !== expectedTabRoute) {
+          // Content script responded for an older route mid-navigation; let retries pick up the new route
+          return 0;
+        }
+
         setError(null);
         applyScanSnapshot(scan);
 
-        if (scan.messages.length > 0) {
+        if (scan.messages.length > 0 && !scan.isTransitioning) {
           clearPendingRetries();
         }
-        return scan.messages.length;
+        return scan.isTransitioning ? 0 : scan.messages.length;
       } catch {
         if (generation !== scanGenerationRef.current) return null;
-        setMessages([]);
-        setSelectedIds([]);
+        clearCurrentConversationView();
         setError('Navigate to a ChatGPT conversation tab and refresh to scan messages.');
         return null;
       }
     },
-    [applyScanSnapshot, clearPendingRetries]
+    [applyScanSnapshot, clearCurrentConversationView, clearPendingRetries]
   );
 
   const scanActiveTab = useCallback(
@@ -339,6 +376,7 @@ function ChromeSidePanelApp() {
 
     const handleTabActivated = (activeInfo: { tabId: number }) => {
       activeTabIdRef.current = activeInfo.tabId;
+      lastRouteRef.current = null;
       void scanActiveTab(true);
     };
 
@@ -349,7 +387,25 @@ function ChromeSidePanelApp() {
       if (activeTabIdRef.current !== null && tabId !== activeTabIdRef.current) {
         return;
       }
-      if (changeInfo.status === 'complete' || changeInfo.url || changeInfo.title) {
+      if (changeInfo.url) {
+        const nextRoute = getNormalizedRoute(changeInfo.url);
+        const prevRoute = lastRouteRef.current;
+        if (nextRoute && prevRoute && nextRoute !== prevRoute) {
+          const prevChatId = extractChatPathId(prevRoute);
+          const nextChatId = extractChatPathId(nextRoute);
+          const isInitialIdAssignment = prevChatId === null && nextChatId !== null;
+          lastRouteRef.current = nextRoute;
+          // Immediately clear stale messages when navigating to a New Chat or another chat
+          if (!isInitialIdAssignment) {
+            clearCurrentConversationView();
+          }
+        } else if (nextRoute) {
+          lastRouteRef.current = nextRoute;
+        }
+        void scanActiveTab(true);
+        return;
+      }
+      if (changeInfo.status === 'complete' || changeInfo.title) {
         void scanActiveTab(true);
       }
     };
@@ -374,6 +430,17 @@ function ChromeSidePanelApp() {
         return;
       }
       if (Array.isArray(maybeNotif.messages) && typeof maybeNotif.conversationId === 'string') {
+        const notifRoute = getNormalizedRoute(maybeNotif.conversationUrl);
+        if (
+          lastRouteRef.current &&
+          notifRoute &&
+          notifRoute !== lastRouteRef.current &&
+          sender.tab?.url &&
+          getNormalizedRoute(sender.tab.url) !== notifRoute
+        ) {
+          // Drop stale out-of-order notification from a previous SPA route
+          return;
+        }
         if (maybeNotif.messages.length > 0) {
           clearPendingRetries();
         }
@@ -381,6 +448,7 @@ function ChromeSidePanelApp() {
         applyScanSnapshot({
           conversationId: maybeNotif.conversationId,
           conversationTitle: maybeNotif.conversationTitle ?? null,
+          conversationUrl: maybeNotif.conversationUrl,
           messages: maybeNotif.messages,
         });
       }
@@ -400,7 +468,14 @@ function ChromeSidePanelApp() {
       chrome.windows?.onFocusChanged?.removeListener(handleWindowFocusChanged);
       chrome.runtime.onMessage.removeListener(handleRuntimeMessage);
     };
-  }, [applyScanSnapshot, clearPendingRetries, loadCollection, scanActiveTab, store]);
+  }, [
+    applyScanSnapshot,
+    clearCurrentConversationView,
+    clearPendingRetries,
+    loadCollection,
+    scanActiveTab,
+    store,
+  ]);
 
   // Refresh Merged Collection preview whenever collection or format changes while Preview is active
   useEffect(() => {

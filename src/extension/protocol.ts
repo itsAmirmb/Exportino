@@ -57,6 +57,7 @@ export interface ScanConversationResponse {
   conversationTitle: string | null;
   conversationUrl?: string;
   messages: DetectedMessageSummary[];
+  isTransitioning?: boolean;
 }
 
 export interface ExtractAndOrganizeResponse {
