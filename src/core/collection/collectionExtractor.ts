@@ -122,9 +122,14 @@ export function collectReferencedAssetIds(blocks: BlockNode[]): string[] {
       } else if (block.type === 'diagram') {
         if (block.assetId) ids.add(block.assetId);
         if (block.fallbackAssetId) ids.add(block.fallbackAssetId);
+      } else if (block.type === 'flowDiagram') {
+        if (block.assetId) ids.add(block.assetId);
+        for (const stage of block.stages) {
+          walk(stage.blocks);
+        }
       } else if (block.type === 'chart' && block.assetId) {
         ids.add(block.assetId);
-      } else if (block.type === 'blockquote') {
+      } else if (block.type === 'blockquote' || block.type === 'callout') {
         walk(block.children);
       } else if (block.type === 'list') {
         for (const item of block.items) {

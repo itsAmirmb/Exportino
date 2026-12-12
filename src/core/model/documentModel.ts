@@ -182,6 +182,36 @@ export interface ChartBlockNode {
   warningMessage?: string;
 }
 
+export interface FlowStageNode {
+  id: string;
+  badge?: string;
+  title: string;
+  subtitle?: string;
+  blocks: BlockNode[];
+  connectorLabel?: string;
+}
+
+export interface FlowDiagramBlockNode {
+  type: 'flowDiagram';
+  title?: string;
+  direction: 'horizontal' | 'vertical';
+  stages: FlowStageNode[];
+  mermaidSource?: string;
+  assetId: string | null;
+  relativePath?: string;
+  status: 'preserved' | 'fallback_only' | 'unavailable';
+  warningMessage?: string;
+}
+
+export type CalloutVariant = 'note' | 'info' | 'tip' | 'warning' | 'card';
+
+export interface CalloutBlockNode {
+  type: 'callout';
+  title?: string;
+  variant: CalloutVariant;
+  children: BlockNode[];
+}
+
 export interface PlaceholderBlockNode {
   type: 'placeholder';
   originalType: string;
@@ -200,6 +230,8 @@ export type BlockNode =
   | TableBlockNode
   | ImageBlockNode
   | DiagramBlockNode
+  | FlowDiagramBlockNode
+  | CalloutBlockNode
   | ChartBlockNode
   | PlaceholderBlockNode;
 

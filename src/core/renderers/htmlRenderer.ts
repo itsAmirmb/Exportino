@@ -44,15 +44,191 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>${escapeHtml(doc.title ?? 'Exported Document')}</title>
   <style>
-    body { font-family: Georgia, serif; max-width: 740px; margin: 2.5rem auto; padding: 0 1.25rem; line-height: 1.7; color: #0f172a; }
-    h1, h2, h3, h4 { font-family: system-ui, sans-serif; line-height: 1.25; }
-    pre { background: #0f172a; color: #f8fafc; padding: 1rem; border-radius: 6px; overflow-x: auto; }
-    code { font-family: ui-monospace, monospace; font-size: 0.9em; }
-    table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
-    th, td { border: 1px solid #cbd5e1; padding: 0.5rem 0.75rem; }
-    th { background: #f8fafc; }
-    img { max-width: 100%; height: auto; border-radius: 6px; }
-    blockquote { margin: 1rem 0; padding: 0.75rem 1rem; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; }
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: Georgia, "Times New Roman", serif;
+      max-width: 820px;
+      margin: 2.75rem auto;
+      padding: 0 1.5rem 3rem;
+      line-height: 1.72;
+      color: #1e293b;
+      background: #ffffff;
+    }
+    h1, h2, h3, h4, h5, h6 {
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      color: #0f172a;
+      line-height: 1.28;
+      letter-spacing: -0.015em;
+    }
+    h1 {
+      font-size: 2rem;
+      font-weight: 750;
+      margin: 0 0 1.75rem;
+      padding-bottom: 0.85rem;
+      border-bottom: 1.5px solid #e2e8f0;
+    }
+    h2 {
+      font-size: 1.35rem;
+      font-weight: 700;
+      margin: 2.25rem 0 0.85rem;
+      padding-bottom: 0.35rem;
+      border-bottom: 1px solid #f1f5f9;
+    }
+    h3 { font-size: 1.12rem; font-weight: 650; margin: 1.6rem 0 0.6rem; color: #1e293b; }
+    h4 { font-size: 0.98rem; font-weight: 650; margin: 1.25rem 0 0.45rem; color: #334155; }
+    p { margin: 0 0 1rem; }
+    ul, ol { margin: 0 0 1.1rem; padding-left: 1.5rem; }
+    li { margin-bottom: 0.4rem; }
+    li > p:last-child { margin-bottom: 0; }
+    hr { border: 0; border-top: 1px solid #e2e8f0; margin: 2rem 0; }
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 1rem 1.15rem;
+      border-radius: 8px;
+      overflow-x: auto;
+      margin: 1.15rem 0;
+      line-height: 1.55;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.88em;
+    }
+    p code, li code, td code {
+      background: #f1f5f9;
+      border: 1px solid #e2e8f0;
+      border-radius: 4px;
+      padding: 0.1em 0.35em;
+      color: #0f172a;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      margin: 1.25rem 0;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 0.92rem;
+    }
+    th, td { border: 1px solid #cbd5e1; padding: 0.55rem 0.8rem; vertical-align: top; }
+    th { background: #f8fafc; font-weight: 600; color: #0f172a; }
+    figure { margin: 1.5rem 0; }
+    figcaption {
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 0.82rem;
+      color: #64748b;
+      margin-top: 0.5rem;
+    }
+    img { max-width: 100%; height: auto; border-radius: 8px; border: 1px solid #e2e8f0; }
+    blockquote {
+      margin: 1.2rem 0;
+      padding: 0.85rem 1.1rem;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-left: 3.5px solid #94a3b8;
+      border-radius: 6px;
+      color: #334155;
+    }
+    blockquote > *:last-child { margin-bottom: 0; }
+    .callout {
+      margin: 1.35rem 0;
+      padding: 1rem 1.2rem;
+      border: 1px solid #cbd5e1;
+      border-left: 4px solid #0f766e;
+      border-radius: 10px;
+      background: #f8fafc;
+    }
+    .callout-warning { border-left-color: #d97706; background: #fffbeb; border-color: #fde68a; }
+    .callout-tip { border-left-color: #059669; background: #ecfdf5; border-color: #a7f3d0; }
+    .callout-info { border-left-color: #0284c7; background: #f0f9ff; border-color: #bae6fd; }
+    .callout-title {
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 0.95rem;
+      font-weight: 700;
+      color: #0f172a;
+      margin: 0 0 0.5rem;
+    }
+    .callout-body > *:last-child { margin-bottom: 0; }
+    .flow-diagram {
+      margin: 1.65rem 0;
+      padding: 1.25rem;
+      border: 1.5px solid #e2e8f0;
+      border-radius: 12px;
+      background: #ffffff;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    .flow-diagram-title {
+      font-size: 1rem;
+      font-weight: 700;
+      color: #0f172a;
+      margin: 0 0 1rem;
+      padding-bottom: 0.6rem;
+      border-bottom: 1px solid #e2e8f0;
+    }
+    .flow-track { display: flex; align-items: stretch; }
+    .flow-vertical { flex-direction: column; gap: 0; }
+    .flow-horizontal { flex-direction: row; flex-wrap: wrap; align-items: stretch; gap: 0.35rem; }
+    .flow-stage {
+      flex: 1 1 180px;
+      background: #f8fafc;
+      border: 1.25px solid #cbd5e1;
+      border-left: 4px solid #0f766e;
+      border-radius: 10px;
+      padding: 0.9rem 1.05rem;
+    }
+    .flow-horizontal .flow-stage {
+      border-left: 1.25px solid #cbd5e1;
+      border-top: 3.5px solid #0f766e;
+    }
+    .flow-stage-badge {
+      font-size: 0.7rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #0f766e;
+      margin-bottom: 0.2rem;
+    }
+    .flow-stage-title {
+      font-size: 0.96rem;
+      font-weight: 700;
+      color: #0f172a;
+      line-height: 1.3;
+      margin: 0 0 0.25rem;
+    }
+    .flow-stage-subtitle {
+      font-size: 0.82rem;
+      font-style: italic;
+      color: #475569;
+      margin: 0 0 0.45rem;
+    }
+    .flow-stage-body {
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 0.9rem;
+      line-height: 1.55;
+      color: #334155;
+    }
+    .flow-stage-body > *:first-child { margin-top: 0.25rem; }
+    .flow-stage-body > *:last-child { margin-bottom: 0; }
+    .flow-connector {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.45rem;
+      color: #475569;
+      flex-shrink: 0;
+    }
+    .flow-vertical .flow-connector { padding: 0.35rem 0; }
+    .flow-horizontal .flow-connector { flex-direction: column; padding: 0 0.15rem; }
+    .flow-connector-label {
+      font-size: 0.72rem;
+      font-weight: 600;
+      color: #334155;
+      background: #f1f5f9;
+      border: 1px solid #cbd5e1;
+      border-radius: 999px;
+      padding: 0.12rem 0.55rem;
+      white-space: nowrap;
+    }
+    .references { margin-top: 2.5rem; padding-top: 1.25rem; border-top: 1.5px solid #e2e8f0; }
   </style>
 </head>
 <body>
@@ -103,6 +279,15 @@ ${bodyParts.join('\n')}
         return '<hr />';
       case 'blockquote':
         return `<blockquote>${block.children.map((c) => this.renderBlock(c, assetBase, previewUrls)).join('\n')}</blockquote>`;
+      case 'callout': {
+        const titleHtml = block.title
+          ? `<div class="callout-title">${escapeHtml(block.title)}</div>`
+          : '';
+        const bodyHtml = block.children
+          .map((c) => this.renderBlock(c, assetBase, previewUrls))
+          .join('\n');
+        return `<aside class="callout callout-${escapeHtml(block.variant)}">${titleHtml}<div class="callout-body">${bodyHtml}</div></aside>`;
+      }
       case 'list': {
         const tag = block.ordered ? 'ol' : 'ul';
         const startAttr = block.ordered && block.start ? ` start="${block.start}"` : '';
@@ -132,12 +317,47 @@ ${bodyParts.join('\n')}
             ? previewUrls[block.relativePath] ?? `${assetBase}${block.relativePath}`
             : null;
         if (resolved) {
-          return `<figure><img src="${escapeHtml(resolved)}" alt="${escapeHtml(block.caption || 'Diagram')}" /></figure>`;
+          const cap = block.caption ? `<figcaption>${escapeHtml(block.caption)}</figcaption>` : '';
+          return `<figure><img src="${escapeHtml(resolved)}" alt="${escapeHtml(block.caption || 'Diagram')}" />${cap}</figure>`;
         }
         if (block.source) {
           return `<pre><code class="language-mermaid">${escapeHtml(block.source)}</code></pre>`;
         }
         return `<blockquote>Diagram unavailable: ${escapeHtml(block.caption || block.diagramType)}</blockquote>`;
+      }
+      case 'flowDiagram': {
+        const isHorizontal = block.direction === 'horizontal' && block.stages.length <= 4;
+        const titleHtml = block.title
+          ? `<figcaption class="flow-diagram-title">${escapeHtml(block.title)}</figcaption>`
+          : '';
+        const arrowSvg = isHorizontal
+          ? `<svg width="28" height="16" viewBox="0 0 28 16" fill="none" aria-hidden="true"><line x1="2" y1="8" x2="21" y2="8" stroke="#475569" stroke-width="1.75" /><path d="M18 3.5L25 8L18 12.5" stroke="#475569" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" /></svg>`
+          : `<svg width="16" height="28" viewBox="0 0 16 28" fill="none" aria-hidden="true"><line x1="8" y1="2" x2="8" y2="21" stroke="#475569" stroke-width="1.75" /><path d="M3.5 18L8 25L12.5 18" stroke="#475569" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" /></svg>`;
+
+        const itemsHtml = block.stages
+          .map((stage, idx) => {
+            const badge = stage.badge
+              ? `<div class="flow-stage-badge">${escapeHtml(stage.badge)}</div>`
+              : '';
+            const subtitle = stage.subtitle
+              ? `<div class="flow-stage-subtitle">${escapeHtml(stage.subtitle)}</div>`
+              : '';
+            const body =
+              stage.blocks.length > 0
+                ? `<div class="flow-stage-body">${stage.blocks.map((b) => this.renderBlock(b, assetBase, previewUrls)).join('\n')}</div>`
+                : '';
+            const stageHtml = `<div class="flow-stage">${badge}<div class="flow-stage-title">${escapeHtml(stage.title)}</div>${subtitle}${body}</div>`;
+            if (idx < block.stages.length - 1) {
+              const labelHtml = stage.connectorLabel
+                ? `<span class="flow-connector-label">${escapeHtml(stage.connectorLabel)}</span>`
+                : '';
+              return `${stageHtml}<div class="flow-connector">${labelHtml}${arrowSvg}</div>`;
+            }
+            return stageHtml;
+          })
+          .join('\n');
+
+        return `<figure class="flow-diagram">${titleHtml}<div class="flow-track ${isHorizontal ? 'flow-horizontal' : 'flow-vertical'}">${itemsHtml}</div></figure>`;
       }
       case 'chart': {
         const parts: string[] = [];

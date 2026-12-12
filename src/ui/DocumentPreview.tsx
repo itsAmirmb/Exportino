@@ -250,6 +250,130 @@ function BlockView({
         </figure>
       );
     }
+    case 'callout': {
+      const variantStyles: Record<string, string> = {
+        warning: 'bg-amber-50/80 border-amber-200 border-l-amber-600',
+        tip: 'bg-emerald-50/80 border-emerald-200 border-l-emerald-600',
+        info: 'bg-sky-50/80 border-sky-200 border-l-sky-600',
+        note: 'bg-slate-50 border-slate-200 border-l-teal-700',
+        card: 'bg-slate-50 border-slate-200 border-l-teal-700',
+      };
+      return (
+        <aside
+          className={`px-4 py-3.5 rounded-lg border border-l-4 space-y-2 ${variantStyles[block.variant] ?? variantStyles.card}`}
+        >
+          {block.title && (
+            <div className="font-sans text-sm font-bold text-slate-950 leading-snug">
+              {block.title}
+            </div>
+          )}
+          <div className="space-y-2">
+            {block.children.map((child, idx) => (
+              <BlockView key={idx} block={child} assetUrls={assetUrls} />
+            ))}
+          </div>
+        </aside>
+      );
+    }
+    case 'flowDiagram': {
+      const isHorizontal = block.direction === 'horizontal' && block.stages.length <= 4;
+      return (
+        <figure className="rounded-xl border border-slate-200 bg-white p-4 space-y-3.5 font-sans">
+          {block.title && (
+            <figcaption className="text-sm font-bold text-slate-950 pb-2.5 border-b border-slate-100">
+              {block.title}
+            </figcaption>
+          )}
+          <div
+            className={
+              isHorizontal
+                ? 'flex flex-row flex-wrap items-stretch gap-1.5'
+                : 'flex flex-col items-stretch'
+            }
+          >
+            {block.stages.map((stage, idx) => (
+              <div
+                key={stage.id}
+                className={
+                  isHorizontal
+                    ? 'flex flex-row items-center flex-1 min-w-[160px] gap-1.5'
+                    : 'flex flex-col items-stretch'
+                }
+              >
+                <div
+                  className={`flex-1 rounded-lg border border-slate-300 bg-slate-50/90 px-3.5 py-3 ${
+                    isHorizontal
+                      ? 'border-t-[3px] border-t-teal-700'
+                      : 'border-l-[4px] border-l-teal-700'
+                  }`}
+                >
+                  {stage.badge && (
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-teal-700 mb-0.5">
+                      {stage.badge}
+                    </div>
+                  )}
+                  <div className="text-[14px] font-bold text-slate-950 leading-snug">
+                    {stage.title}
+                  </div>
+                  {stage.subtitle && (
+                    <div className="text-xs italic text-slate-500 mt-0.5">{stage.subtitle}</div>
+                  )}
+                  {stage.blocks.length > 0 && (
+                    <div className="mt-2 space-y-1.5 font-serif text-slate-700">
+                      {stage.blocks.map((child, cIdx) => (
+                        <BlockView key={cIdx} block={child} assetUrls={assetUrls} />
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {idx < block.stages.length - 1 && (
+                  <div
+                    className={`flex items-center justify-center shrink-0 text-slate-500 ${
+                      isHorizontal ? 'flex-col gap-1 px-0.5' : 'flex-row gap-2 py-1.5'
+                    }`}
+                  >
+                    {stage.connectorLabel && (
+                      <span className="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-[10px] font-semibold text-slate-700">
+                        {stage.connectorLabel}
+                      </span>
+                    )}
+                    {isHorizontal ? (
+                      <svg width="24" height="14" viewBox="0 0 24 14" fill="none" aria-hidden="true">
+                        <line x1="2" y1="7" x2="18" y2="7" stroke="currentColor" strokeWidth="1.75" />
+                        <path
+                          d="M15 3L21 7L15 11"
+                          stroke="currentColor"
+                          strokeWidth="1.75"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    ) : (
+                      <svg width="14" height="24" viewBox="0 0 14 24" fill="none" aria-hidden="true">
+                        <line x1="7" y1="2" x2="7" y2="18" stroke="currentColor" strokeWidth="1.75" />
+                        <path
+                          d="M3 15L7 21L11 15"
+                          stroke="currentColor"
+                          strokeWidth="1.75"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+          {block.relativePath && (
+            <div className="pt-1 text-[11px] font-mono text-slate-400">
+              Vector diagram packaged at {block.relativePath}
+            </div>
+          )}
+        </figure>
+      );
+    }
     case 'chart': {
       const src = block.relativePath ? assetUrls[block.relativePath] : undefined;
       return (

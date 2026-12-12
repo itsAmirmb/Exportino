@@ -57,7 +57,8 @@ export class MessageDetector {
 
     const svgDiagrams = container.querySelectorAll('svg[data-diagram], figure svg, .diagram-container svg').length;
     const mermaidContainers = container.querySelectorAll('[data-mermaid-container]').length;
-    const diagrams = mermaidCount + svgDiagrams + mermaidContainers;
+    const flowDiagrams = container.querySelectorAll('[data-flow-diagram], [data-diagram-flow], [data-pipeline]').length;
+    const diagrams = mermaidCount + svgDiagrams + mermaidContainers + flowDiagrams;
 
     const images = container.querySelectorAll('img').length;
     const charts = container.querySelectorAll('canvas, [data-chart]').length;

@@ -172,6 +172,18 @@ function remapBlocks(
             compositeKey
           ),
         };
+      case 'callout':
+        return {
+          ...block,
+          children: remapBlocks(
+            block.children,
+            assetKeyMap,
+            unifiedAssets,
+            refRemap,
+            diagnostics,
+            compositeKey
+          ),
+        };
       case 'list':
         return {
           ...block,
@@ -246,6 +258,35 @@ function remapBlocks(
           } else {
             next.fallbackAssetId = null;
             next.fallbackRelativePath = undefined;
+          }
+        }
+        return next;
+      }
+      case 'flowDiagram': {
+        const next = {
+          ...block,
+          stages: block.stages.map((stage) => ({
+            ...stage,
+            blocks: remapBlocks(
+              stage.blocks,
+              assetKeyMap,
+              unifiedAssets,
+              refRemap,
+              diagnostics,
+              compositeKey
+            ),
+          })),
+        };
+        if (block.assetId) {
+          const key = assetKeyMap[block.assetId];
+          const unified = key ? unifiedAssets.get(key) : undefined;
+          if (unified) {
+            next.assetId = unified.assetId;
+            next.relativePath = unified.relativePath;
+          } else {
+            next.assetId = null;
+            next.relativePath = undefined;
+            next.status = next.mermaidSource ? 'fallback_only' : 'unavailable';
           }
         }
         return next;

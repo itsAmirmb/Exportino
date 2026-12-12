@@ -15,6 +15,7 @@ import { ImageExtractor } from './imageExtractor';
 import { LinkExtractor } from './linkExtractor';
 import { MathExtractor } from './mathExtractor';
 import { TableExtractor } from './tableExtractor';
+import { VisualStructureExtractor } from './visualStructureExtractor';
 
 export interface ExtractionContext {
   messageId: string;
@@ -33,6 +34,7 @@ export class TextExtractor {
   private imageExtractor = new ImageExtractor();
   private diagramExtractor = new DiagramExtractor();
   private chartExtractor = new ChartExtractor();
+  private visualExtractor = new VisualStructureExtractor();
 
   public async extractBlocks(container: Element, ctx: ExtractionContext): Promise<BlockNode[]> {
     const blocks: BlockNode[] = [];
@@ -47,7 +49,8 @@ export class TextExtractor {
     };
 
     const childNodes = Array.from(container.childNodes);
-    for (const child of childNodes) {
+    for (let i = 0; i < childNodes.length; i++) {
+      const child = childNodes[i];
       if (child.nodeType === Node.TEXT_NODE) {
         const text = child.textContent ?? '';
         if (text.trim().length > 0 || pendingInline.length > 0) {
@@ -59,6 +62,25 @@ export class TextExtractor {
       if (child.nodeType !== Node.ELEMENT_NODE) continue;
       const el = child as Element;
       if (ctx.adapter.isUiChrome(el)) continue;
+
+      // Detect unwrapped contiguous connector-linked flow sequences (e.g. [Stage] -> [Arrow] -> [Stage])
+      const flowSequence = this.visualExtractor.matchContiguousFlowSequence(
+        childNodes,
+        i,
+        ctx.adapter
+      );
+      if (flowSequence) {
+        flushInline();
+        blocks.push(
+          await this.visualExtractor.extractFlowSequence(
+            flowSequence,
+            ctx.assetManager,
+            (innerEl) => this.extractBlocks(innerEl, ctx)
+          )
+        );
+        i = flowSequence.endIndex;
+        continue;
+      }
 
       const tag = el.tagName.toLowerCase();
 
@@ -73,6 +95,19 @@ export class TextExtractor {
         flushInline();
         blocks.push(
           await this.diagramExtractor.extractContainer(el, ctx.assetManager, ctx.diagnostics, ctx.messageId)
+        );
+        continue;
+      }
+
+      if (this.visualExtractor.isFlowDiagramContainer(el, ctx.adapter)) {
+        flushInline();
+        blocks.push(
+          await this.visualExtractor.extractFlowDiagramContainer(
+            el,
+            ctx.adapter,
+            ctx.assetManager,
+            (innerEl) => this.extractBlocks(innerEl, ctx)
+          )
         );
         continue;
       }
@@ -288,8 +323,16 @@ export class TextExtractor {
         continue;
       }
 
-      if (tag === 'div' || tag === 'section' || tag === 'article' || tag === 'main') {
+      if (tag === 'aside' || tag === 'div' || tag === 'section' || tag === 'article' || tag === 'main') {
         flushInline();
+        if (this.visualExtractor.isVisualCallout(el, ctx.adapter)) {
+          blocks.push(
+            await this.visualExtractor.extractVisualCallout(el, ctx.adapter, (innerEl) =>
+              this.extractBlocks(innerEl, ctx)
+            )
+          );
+          continue;
+        }
         const nested = await this.extractBlocks(el, ctx);
         blocks.push(...nested);
         continue;

@@ -177,6 +177,53 @@ export class MarkdownRenderer implements DocumentRenderer {
         }
         return parts.join('\n\n');
       }
+      case 'flowDiagram': {
+        const parts: string[] = [];
+        const label = block.title || 'Structured flow diagram';
+        if (block.relativePath) {
+          parts.push(`${indent}![${label.replace(/[\[\]]/g, '\\$&')}](${assetBase}${block.relativePath})`);
+        }
+        if (block.mermaidSource) {
+          const fence = this.chooseFence(block.mermaidSource);
+          const mermaidIndented = block.mermaidSource
+            .split('\n')
+            .map((l) => `${indent}${l}`)
+            .join('\n');
+          parts.push(`${indent}${fence}mermaid\n${mermaidIndented}\n${indent}${fence}`);
+        } else if (!block.relativePath && block.stages.length > 0) {
+          const arrow = block.direction === 'horizontal' ? '→' : '↓';
+          const fallbackLines = block.stages.map((s, idx) => {
+            const heading = s.badge ? `${s.badge} — ${s.title}` : s.title;
+            const body = s.blocks
+              .map((b) => this.renderBlock(b, assetBase, ''))
+              .filter(Boolean)
+              .join(' ');
+            const line = `${indent}${idx + 1}. **${heading}**${body ? `: ${body}` : ''}`;
+            if (idx < block.stages.length - 1) {
+              const edge = s.connectorLabel ? ` ${arrow} *(${s.connectorLabel})*` : ` ${arrow}`;
+              return `${line}\n${indent}   ${edge}`;
+            }
+            return line;
+          });
+          parts.push(fallbackLines.join('\n'));
+        }
+        return parts.join('\n\n');
+      }
+      case 'callout': {
+        const innerParts: string[] = [];
+        if (block.title) {
+          innerParts.push(`**${block.title}**`);
+        }
+        for (const child of block.children) {
+          const rendered = this.renderBlock(child, assetBase, '');
+          if (rendered.trim()) innerParts.push(rendered);
+        }
+        const combined = innerParts.join('\n\n');
+        return combined
+          .split('\n')
+          .map((line) => (line.trim() ? `${indent}> ${line}` : `${indent}>`))
+          .join('\n');
+      }
       case 'chart': {
         const parts: string[] = [];
         const label = block.title || 'Chart visualization';

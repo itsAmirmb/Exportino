@@ -285,6 +285,39 @@ export async function runFixtureTest(fixture: ConversationFixture): Promise<Fixt
         });
         break;
       }
+      case 'visual-structure-flow-diagrams': {
+        const flowSvgAsset = doc.assets.find(
+          (a) => a.relativePath.startsWith('assets/diagrams/flow-') && a.relativePath.endsWith('.svg')
+        );
+        const hasMermaidArrows =
+          md.includes('```mermaid') &&
+          md.includes('-->|"normalized chunks"|') &&
+          md.includes('-->|"top-k candidates"|');
+        const hasSvgRef = Boolean(flowSvgAsset && md.includes(`](${flowSvgAsset.relativePath})`));
+        const hasCallout = md.includes('> **Latency Budget Guideline**');
+
+        // Also verify standalone HTML output preserves bordered cards, SVG arrows, and callout styling
+        const htmlResult = await exportManager.runPipeline(host, {
+          selectedMessageIds: selectedIds,
+          format: 'html',
+        });
+        const html = htmlResult.rendered.content;
+        const hasHtmlStructure =
+          html.includes('class="flow-diagram"') &&
+          html.includes('class="flow-stage"') &&
+          html.includes('class="flow-connector"') &&
+          html.includes('class="callout callout-note"');
+
+        assertions.push({
+          name: 'Connected flow diagram, arrows & callout fidelity',
+          passed: Boolean(flowSvgAsset) && hasMermaidArrows && hasSvgRef && hasCallout && hasHtmlStructure,
+          detail:
+            flowSvgAsset && hasMermaidArrows && hasHtmlStructure
+              ? `Preserved 3-stage connected flow diagram (${flowSvgAsset.relativePath}), labeled arrows, Mermaid graph, HTML stage cards, and bordered callout.`
+              : 'Flow diagram SVG, connecting arrows, or callout visual structure was lost.',
+        });
+        break;
+      }
     }
 
     const passed = assertions.every((a) => a.passed);

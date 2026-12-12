@@ -582,6 +582,8 @@ export class DocumentOrganizer {
           b.type === 'codeBlock' ||
           b.type === 'table' ||
           b.type === 'diagram' ||
+          b.type === 'flowDiagram' ||
+          b.type === 'callout' ||
           b.type === 'chart' ||
           b.type === 'mathBlock'
       );

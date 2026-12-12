@@ -516,4 +516,54 @@ def scaled_dot_product_attention(q, k, v):
       </div>
     `,
   },
+  {
+    id: 'visual-structure-flow-diagrams',
+    name: '14. Visual Flow Diagrams, Arrows & Callout Cards',
+    category: 'Visual Structure',
+    description: 'Verifies preservation of connected multi-stage HTML+SVG diagrams, connecting arrows, bordered stage cards, visual hierarchy, and callout boxes across Markdown & HTML.',
+    conversationTitle: 'Retrieval-Augmented Generation Pipeline',
+    html: `
+      <div data-conversation-title="Retrieval-Augmented Generation Pipeline">
+        <article data-message-author-role="user" data-message-id="vis-1">
+          <div data-message-content><p>Show the stages of a production RAG pipeline with a visual diagram and key operational notes.</p></div>
+        </article>
+        <article data-message-author-role="assistant" data-message-id="vis-2">
+          <div class="markdown">
+            <p>A production RAG pipeline links four sequential stages with explicit boundaries and data transformations:</p>
+            <div class="p-4 border rounded-xl" data-diagram-title="Production RAG Dataflow" style="border: 1px solid #cbd5e1; border-radius: 12px; padding: 16px;">
+              <div class="flex flex-col">
+                <div class="border rounded-lg p-3" style="border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px;">
+                  <div>Step 1</div>
+                  <div><strong>Document Ingestion &amp; Chunking</strong></div>
+                  <p>Parse PDFs and HTML into overlapping semantic chunks with stable source metadata.</p>
+                </div>
+                <div class="flex items-center justify-center py-2" aria-label="arrow down">
+                  <svg width="20" height="24" viewBox="0 0 20 24"><line x1="10" y1="2" x2="10" y2="18" stroke="currentColor" stroke-width="2" /><path d="M5 14 L10 20 L15 14" stroke="currentColor" stroke-width="2" fill="none" /></svg>
+                  <span>normalized chunks</span>
+                </div>
+                <div class="border rounded-lg p-3" style="border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px;">
+                  <div>Step 2</div>
+                  <div><strong>Dense + Sparse Indexing</strong></div>
+                  <p>Generate vector embeddings alongside BM25 lexical indices for hybrid recall.</p>
+                </div>
+                <div class="flex items-center justify-center py-2" aria-label="arrow down">
+                  <svg width="20" height="24" viewBox="0 0 20 24"><line x1="10" y1="2" x2="10" y2="18" stroke="currentColor" stroke-width="2" /><path d="M5 14 L10 20 L15 14" stroke="currentColor" stroke-width="2" fill="none" /></svg>
+                  <span>top-k candidates</span>
+                </div>
+                <div class="border rounded-lg p-3" style="border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px;">
+                  <div>Step 3</div>
+                  <div><strong>Cross-Encoder Reranking &amp; Synthesis</strong></div>
+                  <p>Score retrieved passages jointly with the query and generate grounded citations.</p>
+                </div>
+              </div>
+            </div>
+            <aside class="callout note-box" data-callout="note" style="border: 1px solid #cbd5e1; padding: 12px; border-radius: 8px;">
+              <p><strong>Latency Budget Guideline</strong></p>
+              <p>Keep retrieval and reranking under 250 ms combined so total time-to-first-token stays responsive.</p>
+            </aside>
+          </div>
+        </article>
+      </div>
+    `,
+  },
 ];
