@@ -111,7 +111,11 @@ export class ContentExtractionEngine {
       }
 
       const clone = node.contentRoot.cloneNode(true) as HTMLElement;
-      clone.querySelectorAll('button, [data-chatgpt-chrome], .sr-only, annotation').forEach((n) => n.remove());
+      clone
+        .querySelectorAll(
+          'button, [data-chatgpt-chrome], [data-markdown-copy="exclude"], .turn-action-controls, [hidden], .sr-only, annotation, [role="toolbar"], [role="separator"], h4[data-conversation-role], h5[data-conversation-role], h6[data-conversation-role]'
+        )
+        .forEach((n) => n.remove());
       const rawText = (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
 
       extractedMessages.push({

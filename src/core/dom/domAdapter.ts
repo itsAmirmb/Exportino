@@ -10,6 +10,7 @@ export interface AdaptedMessageNode {
 
 export interface DetectionDiagnostics {
   strategy:
+    | 'search-unit'
     | 'author-role'
     | 'turn-role'
     | 'turn-or-message-id'
@@ -26,6 +27,21 @@ export interface DetectionDiagnostics {
   hasThreadId: boolean;
 }
 
+/**
+ * 2026 ChatGPT virtualized-turn DOM message units:
+ * User units carry `data-chatgpt-search-unit-key="...:user"` / `data-accepted-prompt-id` / `data-user-message-bubble="true"`.
+ * Assistant units carry `data-chatgpt-search-unit-key="...:assistant"` / `data-chatgpt-assistant-response` / `data-final-response` / `data-response-body`.
+ */
+const SEARCH_UNIT_SELECTOR = [
+  '[data-chatgpt-search-unit-key]',
+  '[data-content-search-unit-key]',
+  '[data-chatgpt-assistant-response]',
+  '[data-final-response]',
+  '[data-accepted-prompt-id]',
+  '[data-response-body]',
+  '[data-user-message-bubble="true"]',
+].join(', ');
+
 const AUTHOR_ROLE_SELECTOR = '[data-message-author-role]';
 
 const TURN_ROLE_SELECTOR = '[data-turn]';
@@ -33,15 +49,31 @@ const TURN_ROLE_SELECTOR = '[data-turn]';
 const TURN_CONTAINER_SELECTOR = [
   '[data-testid*="conversation-turn" i]',
   '[data-turn-id]',
+  '[data-turn-key]',
+  '[data-virtualized-turn]',
   '[data-testid="user-message" i]',
   '[data-testid="assistant-message" i]',
 ].join(', ');
 
-const ASSISTANT_CONTENT_ANCHOR_SELECTOR =
-  '.markdown, .prose, .agent-turn, [data-message-content]';
+const ASSISTANT_CONTENT_ANCHOR_SELECTOR = [
+  '[data-chatgpt-assistant-response]',
+  '[data-final-response]',
+  '[data-response-body]',
+  '[data-markdown-text-style="assistant-message"]',
+  '[data-dil-response]',
+  '.markdown',
+  '.prose',
+  '.agent-turn',
+  '[data-message-content]',
+].join(', ');
 
-const USER_CONTENT_ANCHOR_SELECTOR =
-  '.user-message-bubble-color, .whitespace-pre-wrap, [data-multiline]';
+const USER_CONTENT_ANCHOR_SELECTOR = [
+  '[data-accepted-prompt-id]',
+  '[data-user-message-bubble="true"]',
+  '.user-message-bubble-color',
+  '.whitespace-pre-wrap',
+  '[data-multiline]',
+].join(', ');
 
 const CHROME_TESTID_PATTERNS = [
   'action-button',
@@ -68,16 +100,17 @@ interface CandidateSet {
 /**
  * DOM Adapter isolates ChatGPT DOM structure specifics from the extraction engine.
  *
- * Uses a resilient, multi-scope, non-short-circuiting detection pipeline designed for
- * both modern (2025/2026 `data-turn` / `data-turn-id` / `conversation-turn-*`) and
- * legacy (`data-message-author-role`) chatgpt.com / chat.openai.com DOMs:
+ * Uses a resilient, multi-scope, non-short-circuiting detection pipeline covering all
+ * generations of chatgpt.com / chat.openai.com DOMs:
+ *  - 2026 virtualized-turn DOM (`data-chatgpt-search-unit-key`, `data-content-search-unit-key`,
+ *    `data-chatgpt-assistant-response`, `data-final-response`, `data-response-body`,
+ *    `data-accepted-prompt-id`, `data-user-message-bubble`, `data-conversation-role`, `data-dil-response`)
+ *  - 2025 turn-role DOM (`data-turn="user|assistant"`, `data-turn-id`, `conversation-turn-*`)
+ *  - Legacy message-role DOM (`data-message-author-role="user|assistant"`)
+ *  - Semantic `<article>`/`<section>`, content-anchored, and toolbar-sibling fallbacks
  *
- *  - Evaluates all structural strategies instead of short-circuiting on a single-role
- *    match (preventing user-only `data-message-author-role="user"` matches from dropping
- *    assistant turns that use `data-turn="assistant"` or `.markdown`).
- *  - Splits any composite container that wraps both a user prompt and an assistant response.
- *  - Rescues non-overlapping assistant/user turns in hybrid conversations (e.g., Canvas,
- *    Search, Deep Research, or Reasoning turns lacking legacy attributes).
+ * Never short-circuits on a single-role partial match, splits composite prompt+response
+ * turn containers cleanly, and rescues disjoint turns in hybrid conversations.
  */
 export class ChatGptDomAdapter {
   private lastDiagnostics: DetectionDiagnostics = {
@@ -95,9 +128,16 @@ export class ChatGptDomAdapter {
   }
 
   public getConversationId(root: ParentNode, fallbackUrl?: string): string {
-    const explicit = this.queryFirstDeep(root, '[data-conversation-id]');
-    if (explicit?.dataset.conversationId?.trim()) {
-      return explicit.dataset.conversationId.trim();
+    const explicit = this.queryFirstDeep(
+      root,
+      '[data-conversation-id], [data-chatgpt-selection-conversation-id], [data-response-annotation-conversation]'
+    );
+    const explicitId =
+      explicit?.getAttribute('data-conversation-id')?.trim() ||
+      explicit?.getAttribute('data-chatgpt-selection-conversation-id')?.trim() ||
+      explicit?.getAttribute('data-response-annotation-conversation')?.trim();
+    if (explicitId) {
+      return explicitId;
     }
 
     const urlToParse =
@@ -134,7 +174,6 @@ export class ChatGptDomAdapter {
       return explicit.textContent.trim();
     }
 
-    // Check active conversation item in ChatGPT's navigation sidebar if present
     const activeNavItem = this.queryFirstDeep(root, 'nav a[aria-current="page"]');
     const navText = activeNavItem?.textContent?.trim();
     if (navText && navText.length >= 2 && navText.toLowerCase() !== 'new chat') {
@@ -174,8 +213,6 @@ export class ChatGptDomAdapter {
       }
     }
 
-    // Fallback to full root if <main> scopes found nothing OR only found one role (e.g., split-view
-    // Canvas or modal assistant panel outside <main>).
     const mainHasBothRoles = Boolean(
       bestMatch.candidate &&
         bestMatch.candidate.userCount > 0 &&
@@ -252,7 +289,21 @@ export class ChatGptDomAdapter {
   private detectWithinScope(searchRoot: ParentNode): CandidateSet | null {
     const sets: CandidateSet[] = [];
 
-    // Tier 1: Modern ChatGPT [data-turn="user" | "assistant"]
+    // Tier 0: 2026 ChatGPT explicit search-unit & prompt/assistant-response containers
+    const rawSearchUnits = this.queryAllDeep(searchRoot, SEARCH_UNIT_SELECTOR).filter(
+      (el) =>
+        !this.isHardExcluded(el) &&
+        !this.containsPromptComposer(el) &&
+        this.hasMeaningfulContent(el)
+    );
+    const searchUnitElements = this.normalizeTurnElements(
+      this.deduplicateKeepOutermost(rawSearchUnits)
+    );
+    if (searchUnitElements.length > 0) {
+      sets.push(this.buildCandidateSet('search-unit', 7, true, searchUnitElements));
+    }
+
+    // Tier 1: ChatGPT [data-turn="user" | "assistant"]
     const rawTurnRoleNodes = this.queryAllDeep(searchRoot, TURN_ROLE_SELECTOR).filter((el) => {
       const val = (el.getAttribute('data-turn') ?? '').trim().toLowerCase();
       if (val !== 'user' && !ASSISTANT_ROLE_VALUES.has(val)) return false;
@@ -278,9 +329,12 @@ export class ChatGptDomAdapter {
       sets.push(this.buildCandidateSet('author-role', 6, true, authorRoleElements));
     }
 
-    // Tier 3: Turn containers ([data-testid*="conversation-turn"], [data-turn-id], user/assistant testids)
+    // Tier 3: Turn containers ([data-testid*="conversation-turn"], [data-turn-id], [data-turn-key], [data-virtualized-turn])
     const rawTurnContainers = this.queryAllDeep(searchRoot, TURN_CONTAINER_SELECTOR).filter(
-      (el) => !this.isHardExcluded(el) && !this.containsPromptComposer(el) && this.hasMeaningfulContent(el)
+      (el) =>
+        !this.isHardExcluded(el) &&
+        !this.containsPromptComposer(el) &&
+        this.hasMeaningfulContent(el)
     );
     const turnContainerElements = this.normalizeTurnElements(
       this.deduplicateKeepOutermost(rawTurnContainers)
@@ -302,8 +356,6 @@ export class ChatGptDomAdapter {
       sets.push(this.buildCandidateSet('semantic-section', 4, false, structuralElements));
     }
 
-    // Check if an explicit tier already gives a strong two-role conversation.
-    // Still compute content-anchored when no explicit tier has both roles (or to rescue missing responses).
     const bestSoFar = sets.reduce<CandidateSet | null>(
       (best, next) => (this.isBetterCandidateSet(next, best) ? next : best),
       null
@@ -339,10 +391,7 @@ export class ChatGptDomAdapter {
     }
     if (!winner) return null;
 
-    // Non-overlapping rescue pass:
-    // In hybrid threads (e.g., user prompts carry data-message-author-role="user" while some or all
-    // assistant responses use data-turn="assistant", conversation-turn, or .markdown), rescue any
-    // disjoint message nodes from the other candidate sets that don't overlap with winner.elements.
+    // Non-overlapping rescue pass for hybrid threads
     const rescued = [...winner.elements];
     let addedAny = false;
 
@@ -380,7 +429,12 @@ export class ChatGptDomAdapter {
     }
 
     const mergedElements = rescued.sort((a, b) => this.compareDomOrder(a, b));
-    return this.buildCandidateSet('hybrid-rescued', winner.tierPriority, winner.isExplicitTier, mergedElements);
+    return this.buildCandidateSet(
+      'hybrid-rescued',
+      winner.tierPriority,
+      winner.isExplicitTier,
+      mergedElements
+    );
   }
 
   private buildCandidateSet(
@@ -411,17 +465,6 @@ export class ChatGptDomAdapter {
     };
   }
 
-  /**
-   * Decides whether candidate set `next` is strictly better than `current`.
-   *
-   * Core invariant:
-   *  1. A set detecting BOTH user prompts AND assistant responses ALWAYS beats a single-role set
-   *     (preventing user-only matches from dropping assistant responses!).
-   *  2. Between explicit two-role sets (e.g., `turn-role` vs `author-role` vs `turn-or-message-id`),
-   *     prefer higher coverage of known-role turns, breaking ties by tierPriority.
-   *  3. A heuristic set (`semantic-section` / `content-anchored`) does NOT override a complete
-   *     explicit two-role set merely by fragmenting an assistant turn into multiple `.markdown` blocks.
-   */
   private isBetterCandidateSet(next: CandidateSet, current: CandidateSet | null): boolean {
     if (!current) return true;
 
@@ -432,8 +475,6 @@ export class ChatGptDomAdapter {
       return nextHasBoth;
     }
 
-    // If current is already an explicit two-role set and next is heuristic, keep current
-    // (any genuinely disjoint turns will be picked up by the hybrid rescue pass).
     if (currHasBoth && current.isExplicitTier && !next.isExplicitTier) {
       return false;
     }
@@ -454,10 +495,6 @@ export class ChatGptDomAdapter {
     return next.tierPriority > current.tierPriority;
   }
 
-  /**
-   * Splits any composite container that accidentally wraps BOTH a user prompt and an assistant
-   * response into its separate message nodes, then sorts in exact DOM order.
-   */
   private normalizeTurnElements(elements: HTMLElement[]): HTMLElement[] {
     const expanded: HTMLElement[] = [];
     for (const el of elements) {
@@ -474,6 +511,18 @@ export class ChatGptDomAdapter {
   }
 
   private splitCompositeTurnIfNeeded(el: HTMLElement): HTMLElement[] {
+    // 0. Check for distinct nested 2026 search-unit / prompt + assistant-response nodes
+    const nestedSearchUnits = Array.from(
+      el.querySelectorAll<HTMLElement>(SEARCH_UNIT_SELECTOR)
+    ).filter((n) => n !== el && !this.isHardExcluded(n) && this.hasMeaningfulContent(n));
+    if (nestedSearchUnits.length >= 2) {
+      const outerUnits = this.deduplicateKeepOutermost(nestedSearchUnits);
+      const roles = new Set(outerUnits.map((n) => this.inferRole(n)));
+      if (roles.has('user') && roles.has('assistant')) {
+        return outerUnits.sort((a, b) => this.compareDomOrder(a, b));
+      }
+    }
+
     // 1. Check for distinct nested [data-message-author-role] nodes of both roles
     const nestedAuthorNodes = Array.from(
       el.querySelectorAll<HTMLElement>(AUTHOR_ROLE_SELECTOR)
@@ -484,7 +533,9 @@ export class ChatGptDomAdapter {
     });
     if (nestedAuthorNodes.length >= 2) {
       const inner = this.deduplicateKeepInnermost(nestedAuthorNodes);
-      const roles = new Set(inner.map((n) => this.normalizeRoleToken(n.getAttribute('data-message-author-role'))));
+      const roles = new Set(
+        inner.map((n) => this.normalizeRoleToken(n.getAttribute('data-message-author-role')))
+      );
       if (roles.has('user') && roles.has('assistant')) {
         return inner.sort((a, b) => this.compareDomOrder(a, b));
       }
@@ -506,12 +557,23 @@ export class ChatGptDomAdapter {
       }
     }
 
-    // 3. Check if a single wrapper contains BOTH a user message block AND an assistant markdown block
-    //    (e.g., paired prompt+response turn wrapper without data-message-author-role on assistant)
+    // 3. Check if a single wrapper contains BOTH a user message block AND an assistant block
     const assistantBlocks = this.deduplicateKeepOutermost(
       Array.from(
         el.querySelectorAll<HTMLElement>(
-          '[data-testid*="assistant-message" i], [data-message-author-role="assistant" i], [data-turn="assistant" i], .markdown, .prose, .agent-turn'
+          [
+            '[data-chatgpt-assistant-response]',
+            '[data-final-response]',
+            '[data-response-body]',
+            '[data-markdown-text-style="assistant-message"]',
+            '[data-dil-response]',
+            '[data-testid*="assistant-message" i]',
+            '[data-message-author-role="assistant" i]',
+            '[data-turn="assistant" i]',
+            '.markdown',
+            '.prose',
+            '.agent-turn',
+          ].join(', ')
         )
       ).filter((n) => n !== el && !this.isHardExcluded(n) && this.hasMeaningfulContent(n))
     );
@@ -519,13 +581,22 @@ export class ChatGptDomAdapter {
     const userBlocks = this.deduplicateKeepOutermost(
       Array.from(
         el.querySelectorAll<HTMLElement>(
-          '[data-testid*="user-message" i], [data-message-author-role="user" i], [data-turn="user" i], .user-message-bubble-color'
+          [
+            '[data-accepted-prompt-id]',
+            '[data-user-message-bubble="true"]',
+            '[data-testid*="user-message" i]',
+            '[data-message-author-role="user" i]',
+            '[data-turn="user" i]',
+            '.user-message-bubble-color',
+          ].join(', ')
         )
       ).filter(
         (n) =>
           n !== el &&
           !this.isHardExcluded(n) &&
-          !n.closest('pre, code, .markdown, .prose, .agent-turn') &&
+          !n.closest(
+            'pre, code, .markdown, .prose, .agent-turn, [data-chatgpt-assistant-response], [data-response-body]'
+          ) &&
           !assistantBlocks.some((a) => a.contains(n) || n.contains(a)) &&
           this.hasMeaningfulContent(n)
       )
@@ -549,11 +620,6 @@ export class ChatGptDomAdapter {
     return [el];
   }
 
-  /**
-   * Finds message bodies via stable content classes (.markdown / .prose / .agent-turn for assistant,
-   * .whitespace-pre-wrap / .user-message-bubble-color for prompts), filtering out code blocks & prompt
-   * composers, then lifts each body to its own non-overlapping turn container.
-   */
   private detectByContentAnchors(searchRoot: ParentNode): HTMLElement[] {
     const assistantAnchors = this.queryAllDeep(
       searchRoot,
@@ -562,7 +628,9 @@ export class ChatGptDomAdapter {
       (el) =>
         !this.isHeuristicExcluded(el) &&
         !this.containsPromptComposer(el) &&
-        !el.closest('[data-message-author-role="user" i], [data-turn="user" i], .user-message-bubble-color') &&
+        !el.closest(
+          '[data-message-author-role="user" i], [data-turn="user" i], [data-user-message-bubble="true"], [data-accepted-prompt-id], .user-message-bubble-color'
+        ) &&
         this.hasMeaningfulContent(el)
     );
 
@@ -572,8 +640,13 @@ export class ChatGptDomAdapter {
       (el) => {
         if (this.isHeuristicExcluded(el)) return false;
         if (this.containsPromptComposer(el)) return false;
-        // Ignore code blocks or whitespace-pre-wrap spans inside assistant markdown bodies
-        if (el.closest('pre, code, .markdown, .prose, .agent-turn')) return false;
+        if (
+          el.closest(
+            'pre, code, .markdown, .prose, .agent-turn, [data-chatgpt-assistant-response], [data-response-body], [data-dil-response]'
+          )
+        ) {
+          return false;
+        }
         if (dedupedAssistant.some((a) => a.contains(el) || el.contains(a))) return false;
         return this.hasMeaningfulContent(el);
       }
@@ -583,7 +656,6 @@ export class ChatGptDomAdapter {
     const allAnchors = [...dedupedAssistant, ...dedupedUser];
     if (allAnchors.length === 0) return [];
 
-    // Lift each anchor up to its nearest exclusive turn wrapper (never merging two anchors)
     const lifted = allAnchors.map((anchor) => {
       let current: HTMLElement = anchor;
       let steps = 0;
@@ -603,11 +675,6 @@ export class ChatGptDomAdapter {
     return this.deduplicateKeepOutermost(lifted);
   }
 
-  /**
-   * Last-resort fallback: Even if OpenAI strips data attributes AND renames .markdown/.whitespace-pre-wrap,
-   * each assistant turn still renders an action toolbar (Copy / Good / Bad / Regenerate) and lives
-   * as a sibling inside the scrollable conversation list container.
-   */
   private detectByTurnToolbars(searchRoot: ParentNode): HTMLElement[] {
     const toolbarTriggers = this.queryAllDeep(
       searchRoot,
@@ -616,9 +683,12 @@ export class ChatGptDomAdapter {
         '[data-testid*="good-response"]',
         '[data-testid*="bad-response"]',
         '[data-testid*="turn-action"]',
+        '.turn-action-controls',
         'button[aria-label="Copy" i]',
         'button[aria-label="Good response" i]',
         'button[aria-label="Bad response" i]',
+        'button[aria-label="Feedback" i]',
+        'button[aria-label="Read aloud" i]',
       ].join(', ')
     ).filter((el) => !this.isHeuristicExcluded(el) && !el.closest('pre, code'));
 
@@ -658,9 +728,6 @@ export class ChatGptDomAdapter {
     });
   }
 
-  /**
-   * Deep query across light DOM, open Shadow DOM roots, and accessible same-origin iframes.
-   */
   private queryAllDeep(root: ParentNode, selector: string): HTMLElement[] {
     const results: HTMLElement[] = [];
     const seen = new Set<HTMLElement>();
@@ -748,7 +815,7 @@ export class ChatGptDomAdapter {
   }
 
   private isHardExcluded(el: HTMLElement): boolean {
-    if (el.closest('nav, [data-chatgpt-chrome]')) return true;
+    if (el.closest('nav, [data-chatgpt-chrome], [data-markdown-copy="exclude"]')) return true;
     if (this.isInsidePromptComposer(el)) return true;
     return false;
   }
@@ -756,7 +823,7 @@ export class ChatGptDomAdapter {
   private isHeuristicExcluded(el: HTMLElement): boolean {
     if (
       el.closest(
-        'nav, header, footer, [data-chatgpt-chrome], [data-testid*="sidebar" i], [data-testid*="history" i]'
+        'nav, header, footer, [data-chatgpt-chrome], [data-markdown-copy="exclude"], [data-testid*="sidebar" i], [data-testid*="history" i]'
       )
     ) {
       return true;
@@ -788,11 +855,21 @@ export class ChatGptDomAdapter {
   private extractNonChromeTextLength(el: HTMLElement): number {
     const clone = el.cloneNode(true) as HTMLElement;
     clone
-      .querySelectorAll('button, .sr-only, [data-chatgpt-chrome], [role="toolbar"], style, script')
+      .querySelectorAll(
+        'button, .sr-only, [data-chatgpt-chrome], [data-markdown-copy="exclude"], .turn-action-controls, [hidden], [role="toolbar"], [role="separator"], style, script'
+      )
       .forEach((n) => n.remove());
     clone.querySelectorAll('h4, h5, h6').forEach((h) => {
+      if (h.hasAttribute('data-conversation-role')) {
+        h.remove();
+        return;
+      }
       const txt = (h.textContent ?? '').trim().toLowerCase();
-      if (txt === 'you said:' || txt === 'chatgpt said:' || txt === 'assistant said:') {
+      if (
+        txt.startsWith('you said:') ||
+        txt.startsWith('chatgpt said:') ||
+        txt.startsWith('assistant said:')
+      ) {
         h.remove();
       }
     });
@@ -813,14 +890,29 @@ export class ChatGptDomAdapter {
   private looksLikeMessageTurn(el: HTMLElement): boolean {
     if (
       el.querySelector(
-        '.markdown, .prose, .agent-turn, [data-message-content], .whitespace-pre-wrap, .user-message-bubble-color'
+        [
+          '[data-chatgpt-assistant-response]',
+          '[data-final-response]',
+          '[data-response-body]',
+          '[data-markdown-text-style="assistant-message"]',
+          '[data-dil-response]',
+          '[data-accepted-prompt-id]',
+          '[data-user-message-bubble="true"]',
+          '[data-conversation-role]',
+          '.markdown',
+          '.prose',
+          '.agent-turn',
+          '[data-message-content]',
+          '.whitespace-pre-wrap',
+          '.user-message-bubble-color',
+        ].join(', ')
       )
     ) {
       return true;
     }
     if (
       el.querySelector(
-        '[data-testid*="copy-turn"], [data-testid*="good-response"], [data-testid*="bad-response"], [data-testid*="turn-action"], button[aria-label="Good response" i], button[aria-label="Bad response" i]'
+        '[data-testid*="copy-turn"], [data-testid*="good-response"], [data-testid*="bad-response"], [data-testid*="turn-action"], .turn-action-controls, button[aria-label="Good response" i], button[aria-label="Bad response" i], button[aria-label="Feedback" i], button[aria-label="Read aloud" i]'
       )
     ) {
       return true;
@@ -846,6 +938,14 @@ export class ChatGptDomAdapter {
     return 'unknown';
   }
 
+  private roleFromSearchUnitKey(raw: string | null | undefined): MessageRole {
+    if (!raw) return 'unknown';
+    const trimmed = raw.trim().toLowerCase();
+    if (trimmed.endsWith(':user')) return 'user';
+    if (trimmed.endsWith(':assistant') || trimmed.endsWith(':model')) return 'assistant';
+    return 'unknown';
+  }
+
   public getTurnNumber(el: HTMLElement): number | null {
     const testId =
       el.getAttribute('data-testid') ??
@@ -866,15 +966,84 @@ export class ChatGptDomAdapter {
     const selfTurnRole = this.normalizeRoleToken(el.getAttribute('data-turn'));
     if (selfTurnRole !== 'unknown') return selfTurnRole;
 
-    // 2. Explicit descendant or ancestor [data-message-author-role] / [data-turn]
-    //    (trusted only when unambiguous inside this node / ancestor)
-    const descendantAuthorRoles = new Set(
-      Array.from(el.querySelectorAll<HTMLElement>('[data-message-author-role]'))
-        .map((n) => this.normalizeRoleToken(n.getAttribute('data-message-author-role')))
-        .filter((r): r is 'user' | 'assistant' => r !== 'unknown')
+    const selfUnitRole =
+      this.roleFromSearchUnitKey(el.getAttribute('data-chatgpt-search-unit-key')) !== 'unknown'
+        ? this.roleFromSearchUnitKey(el.getAttribute('data-chatgpt-search-unit-key'))
+        : this.roleFromSearchUnitKey(el.getAttribute('data-content-search-unit-key'));
+    if (selfUnitRole !== 'unknown') return selfUnitRole;
+
+    const selfConvRole = this.normalizeRoleToken(el.getAttribute('data-conversation-role'));
+    if (selfConvRole !== 'unknown') return selfConvRole;
+
+    // 2. Explicit 2026 prompt / assistant attributes on element itself
+    if (
+      el.hasAttribute('data-chatgpt-assistant-response') ||
+      el.hasAttribute('data-final-response') ||
+      el.hasAttribute('data-response-body') ||
+      el.hasAttribute('data-dil-response') ||
+      el.getAttribute('data-markdown-text-style') === 'assistant-message'
+    ) {
+      return 'assistant';
+    }
+    if (
+      el.hasAttribute('data-accepted-prompt-id') ||
+      el.getAttribute('data-user-message-bubble') === 'true'
+    ) {
+      return 'user';
+    }
+
+    // 3. Unambiguous explicit descendant role markers
+    const descendantRoles = new Set<'user' | 'assistant'>();
+    const recordRole = (r: MessageRole) => {
+      if (r === 'user' || r === 'assistant') descendantRoles.add(r);
+    };
+
+    for (const n of el.querySelectorAll<HTMLElement>(
+      '[data-message-author-role], [data-turn], [data-conversation-role], [data-chatgpt-search-unit-key], [data-content-search-unit-key], [data-chatgpt-assistant-response], [data-final-response], [data-response-body], [data-dil-response], [data-markdown-text-style="assistant-message"], [data-accepted-prompt-id], [data-user-message-bubble="true"]'
+    )) {
+      recordRole(this.normalizeRoleToken(n.getAttribute('data-message-author-role')));
+      recordRole(this.normalizeRoleToken(n.getAttribute('data-turn')));
+      recordRole(this.normalizeRoleToken(n.getAttribute('data-conversation-role')));
+      recordRole(this.roleFromSearchUnitKey(n.getAttribute('data-chatgpt-search-unit-key')));
+      recordRole(this.roleFromSearchUnitKey(n.getAttribute('data-content-search-unit-key')));
+      if (
+        n.hasAttribute('data-chatgpt-assistant-response') ||
+        n.hasAttribute('data-final-response') ||
+        n.hasAttribute('data-response-body') ||
+        n.hasAttribute('data-dil-response') ||
+        n.getAttribute('data-markdown-text-style') === 'assistant-message'
+      ) {
+        descendantRoles.add('assistant');
+      }
+      if (
+        n.hasAttribute('data-accepted-prompt-id') ||
+        n.getAttribute('data-user-message-bubble') === 'true'
+      ) {
+        descendantRoles.add('user');
+      }
+    }
+    if (descendantRoles.size === 1) {
+      return descendantRoles.has('assistant') ? 'assistant' : 'user';
+    }
+
+    // 4. Ancestor explicit role attributes
+    const ancestorUnitEl = el.closest<HTMLElement>(
+      '[data-chatgpt-search-unit-key], [data-content-search-unit-key]'
     );
-    if (descendantAuthorRoles.size === 1) {
-      return descendantAuthorRoles.has('assistant') ? 'assistant' : 'user';
+    if (ancestorUnitEl) {
+      const r =
+        this.roleFromSearchUnitKey(ancestorUnitEl.getAttribute('data-chatgpt-search-unit-key')) !==
+        'unknown'
+          ? this.roleFromSearchUnitKey(ancestorUnitEl.getAttribute('data-chatgpt-search-unit-key'))
+          : this.roleFromSearchUnitKey(ancestorUnitEl.getAttribute('data-content-search-unit-key'));
+      if (r !== 'unknown') return r;
+    }
+
+    if (el.closest('[data-chatgpt-assistant-response], [data-final-response], [data-response-body], [data-dil-response]')) {
+      return 'assistant';
+    }
+    if (el.closest('[data-accepted-prompt-id], [data-user-message-bubble="true"]')) {
+      return 'user';
     }
 
     const ancestorAuthorEl = el.closest<HTMLElement>('[data-message-author-role]');
@@ -885,23 +1054,13 @@ export class ChatGptDomAdapter {
       if (ancestorRole !== 'unknown') return ancestorRole;
     }
 
-    const descendantTurnRoles = new Set(
-      Array.from(el.querySelectorAll<HTMLElement>('[data-turn]'))
-        .map((n) => this.normalizeRoleToken(n.getAttribute('data-turn')))
-        .filter((r): r is 'user' | 'assistant' => r !== 'unknown')
-    );
-    if (descendantTurnRoles.size === 1) {
-      return descendantTurnRoles.has('assistant') ? 'assistant' : 'user';
-    }
-
     const ancestorTurnEl = el.closest<HTMLElement>('[data-turn]');
     if (ancestorTurnEl) {
       const ancestorTurnRole = this.normalizeRoleToken(ancestorTurnEl.getAttribute('data-turn'));
       if (ancestorTurnRole !== 'unknown') return ancestorTurnRole;
     }
 
-    // 3. Explicit data-testid & exclusive action-button aria-labels
-    //    (never fuzzy Tailwind class substrings like [class*="user-message"]!)
+    // 5. Explicit data-testid & exclusive action-button aria-labels
     const hasAssistantMarker =
       el.matches('[data-testid="assistant-message" i], [data-testid*="assistant-message" i]') ||
       Boolean(
@@ -916,6 +1075,7 @@ export class ChatGptDomAdapter {
             '[data-testid*="voice-play" i]',
             'button[aria-label="Good response" i]',
             'button[aria-label="Bad response" i]',
+            'button[aria-label="Feedback" i]',
             'button[aria-label="Read aloud" i]',
             'button[aria-label="Switch model" i]',
           ].join(', ')
@@ -925,14 +1085,14 @@ export class ChatGptDomAdapter {
       el.matches('[data-testid="user-message" i], [data-testid*="user-message" i]') ||
       Boolean(
         el.querySelector(
-          '[data-testid="user-message" i], [data-testid*="user-message" i], button[aria-label="Edit message" i]'
+          '[data-testid="user-message" i], [data-testid*="user-message" i], button[aria-label="Edit message" i], button[aria-label="Share prompt" i]'
         )
       );
 
     if (hasAssistantMarker && !hasUserMarker) return 'assistant';
     if (hasUserMarker && !hasAssistantMarker) return 'user';
 
-    // 4. Screen-reader turn headings used by ChatGPT ("You said:" / "ChatGPT said:")
+    // 6. Screen-reader turn headings used by ChatGPT ("You said:" / "ChatGPT said:")
     const srHeadings = Array.from(el.querySelectorAll('h4, h5, h6, .sr-only'));
     for (const h of srHeadings) {
       const text = (h.textContent ?? '').trim().toLowerCase();
@@ -940,10 +1100,9 @@ export class ChatGptDomAdapter {
       if (text.startsWith('you said')) return 'user';
     }
 
-    // 5. Exclusive structural content signals:
-    //    Assistant responses render inside .markdown / .prose / .agent-turn containers.
+    // 7. Exclusive structural content signals:
     //    NOTE: Never match [class*="user-message"] because ChatGPT Tailwind utilities like
-    //    `max-w-(--user-message-width)` / `[--user-message-width:70%]` appear on assistant turns too!
+    //    `max-w-(--user-message-width)` appear on assistant turns too!
     if (
       el.matches('.markdown, .prose, .agent-turn') ||
       Boolean(el.querySelector('.markdown, .prose, .agent-turn'))
@@ -958,7 +1117,6 @@ export class ChatGptDomAdapter {
       return 'user';
     }
 
-    // Only treat .whitespace-pre-wrap as a user-prompt signal when NOT inside a code block
     const preWrapNodes = el.matches('.whitespace-pre-wrap')
       ? [el]
       : Array.from(el.querySelectorAll<HTMLElement>('.whitespace-pre-wrap'));
@@ -969,10 +1127,29 @@ export class ChatGptDomAdapter {
     return 'unknown';
   }
 
+  private firstToken(raw: string | null | undefined): string | null {
+    if (!raw) return null;
+    const token = raw.trim().split(/\s+/)[0];
+    return token || null;
+  }
+
   private resolveStableMessageId(el: HTMLElement, index: number): string {
     const testIdSelf = el.getAttribute('data-testid');
     const candidates = [
       el.getAttribute('data-message-id'),
+      el.getAttribute('data-accepted-prompt-id'),
+      el.getAttribute('data-response-body'),
+      el.getAttribute('data-chatgpt-selection-message-id'),
+      el.getAttribute('data-dil-message-id'),
+      el.getAttribute('data-dil-source-message-id'),
+      el.querySelector<HTMLElement>('[data-response-body]')?.getAttribute('data-response-body'),
+      el
+        .querySelector<HTMLElement>('[data-chatgpt-selection-message-id]')
+        ?.getAttribute('data-chatgpt-selection-message-id'),
+      el.querySelector<HTMLElement>('[data-dil-message-id]')?.getAttribute('data-dil-message-id'),
+      this.firstToken(el.getAttribute('data-chatgpt-search-message-ids')),
+      el.getAttribute('data-chatgpt-search-unit-key'),
+      el.getAttribute('data-content-search-unit-key'),
       el.getAttribute('data-turn-id'),
       el.querySelector<HTMLElement>('[data-message-id]')?.getAttribute('data-message-id'),
       el.closest<HTMLElement>('[data-message-id]')?.getAttribute('data-message-id'),
@@ -994,16 +1171,16 @@ export class ChatGptDomAdapter {
 
   public resolveContentRoot(messageEl: HTMLElement, role: MessageRole): HTMLElement {
     if (role === 'assistant') {
-      if (messageEl.matches('.markdown, [data-message-content], .prose')) {
+      const assistantBodySelector =
+        '[data-response-body], [data-markdown-text-style="assistant-message"], [data-dil-response], .markdown, [data-message-content], .prose';
+      if (messageEl.matches(assistantBodySelector)) {
         return messageEl;
       }
-      const markdownRoots = this.deduplicateKeepOutermost(
-        Array.from(
-          messageEl.querySelectorAll<HTMLElement>('.markdown, [data-message-content], .prose')
-        )
+      const bodyRoots = this.deduplicateKeepOutermost(
+        Array.from(messageEl.querySelectorAll<HTMLElement>(assistantBodySelector))
       );
-      if (markdownRoots.length === 1) {
-        const single = markdownRoots[0];
+      if (bodyRoots.length === 1) {
+        const single = bodyRoots[0];
         const allMediaCount = messageEl.querySelectorAll(
           'img, picture, canvas, svg[data-diagram], figure svg'
         ).length;
@@ -1022,6 +1199,17 @@ export class ChatGptDomAdapter {
       }
     }
 
+    if (role === 'user') {
+      const bubble = messageEl.querySelector<HTMLElement>('[data-user-message-bubble="true"]');
+      if (bubble) {
+        const allMediaCount = messageEl.querySelectorAll('img, picture, canvas').length;
+        const innerMediaCount = bubble.querySelectorAll('img, picture, canvas').length;
+        if (allMediaCount === innerMediaCount) {
+          return bubble;
+        }
+      }
+    }
+
     const explicitBodies = this.deduplicateKeepOutermost(
       Array.from(messageEl.querySelectorAll<HTMLElement>('[data-message-content]'))
     );
@@ -1036,7 +1224,11 @@ export class ChatGptDomAdapter {
    * Determines whether an element is ChatGPT UI chrome that must be ignored during extraction.
    */
   public isUiChrome(el: Element): boolean {
-    if (el.hasAttribute('data-chatgpt-chrome')) {
+    if (
+      el.hasAttribute('data-chatgpt-chrome') ||
+      el.hasAttribute('hidden') ||
+      el.getAttribute('data-markdown-copy') === 'exclude'
+    ) {
       return true;
     }
     const tag = el.tagName.toLowerCase();
@@ -1049,20 +1241,32 @@ export class ChatGptDomAdapter {
     ) {
       return true;
     }
-    if (el.getAttribute('role') === 'toolbar' || el.getAttribute('role') === 'status') {
+    if (
+      el.getAttribute('role') === 'toolbar' ||
+      el.getAttribute('role') === 'status' ||
+      el.getAttribute('role') === 'separator'
+    ) {
       return true;
     }
     if (
       el.classList.contains('sr-only') ||
       el.classList.contains('chatgpt-toolbar') ||
+      el.classList.contains('turn-action-controls') ||
       el.classList.contains('copy-code-btn')
     ) {
       return true;
     }
     // Strip ChatGPT's hidden/accessible turn speaker labels ("You said:" / "ChatGPT said:")
     if (tag === 'h4' || tag === 'h5' || tag === 'h6') {
+      if (el.hasAttribute('data-conversation-role')) {
+        return true;
+      }
       const label = (el.textContent ?? '').trim().toLowerCase();
-      if (label === 'you said:' || label === 'chatgpt said:' || label === 'assistant said:') {
+      if (
+        label.startsWith('you said:') ||
+        label.startsWith('chatgpt said:') ||
+        label.startsWith('assistant said:')
+      ) {
         return true;
       }
     }

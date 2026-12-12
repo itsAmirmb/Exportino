@@ -202,6 +202,21 @@ export class ConversationHydrator {
       return true;
     }
 
+    const virtualizedTurns = root.querySelectorAll<HTMLElement>(
+      '[data-virtualized-turn], [data-turn-key]'
+    );
+    if (virtualizedTurns.length > 0) {
+      const hasUnmountedTurn = Array.from(virtualizedTurns).some(
+        (shell) =>
+          !shell.querySelector(
+            '[data-chatgpt-search-unit-key], [data-content-search-unit-key], [data-chatgpt-assistant-response], [data-accepted-prompt-id], [data-user-message-bubble="true"]'
+          )
+      );
+      if (hasUnmountedTurn) {
+        return true;
+      }
+    }
+
     const scrollContainer = this.findScrollContainer(root, adapted[0]?.element ?? null);
     if (scrollContainer) {
       const scrollableDistance = scrollContainer.scrollHeight - scrollContainer.clientHeight;

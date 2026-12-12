@@ -79,12 +79,20 @@ export class MessageDetector {
     const clone = container.cloneNode(true) as HTMLElement;
     clone
       .querySelectorAll(
-        'button, [data-chatgpt-chrome], .sr-only, annotation, style, script, [role="toolbar"]'
+        'button, [data-chatgpt-chrome], [data-markdown-copy="exclude"], .turn-action-controls, [hidden], .sr-only, annotation, style, script, [role="toolbar"], [role="separator"]'
       )
       .forEach((n) => n.remove());
     clone.querySelectorAll('h4, h5, h6').forEach((h) => {
+      if (h.hasAttribute('data-conversation-role')) {
+        h.remove();
+        return;
+      }
       const txt = (h.textContent ?? '').trim().toLowerCase();
-      if (txt === 'you said:' || txt === 'chatgpt said:' || txt === 'assistant said:') {
+      if (
+        txt.startsWith('you said:') ||
+        txt.startsWith('chatgpt said:') ||
+        txt.startsWith('assistant said:')
+      ) {
         h.remove();
       }
     });
