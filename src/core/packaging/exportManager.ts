@@ -189,7 +189,10 @@ export class ExportManager {
         detail: 'Laying out PDF with Table of Contents',
       });
 
-      const pdfResult = await generatePdfDocument(semanticDoc, assetManager, renderOptions);
+      const pdfResult = await generatePdfDocument(semanticDoc, assetManager, {
+        ...renderOptions,
+        onProgress,
+      });
       const rendered: RenderedOutput = {
         format: 'pdf',
         primaryFilename: 'document.pdf',

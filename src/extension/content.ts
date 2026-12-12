@@ -621,8 +621,8 @@ function initExportinoContentScript(): void {
             const meta = getConversationMeta();
             hydrator.harvestCurrentDom(document, meta.conversationKey);
             if (
-              !hydrator.hasAllMessageIds(request.selectedMessageIds) ||
-              hydrator.needsHydrationSweep(document, meta.conversationKey)
+              request.selectedMessageIds.length > 0 &&
+              !hydrator.hasAllMessageIds(request.selectedMessageIds)
             ) {
               await hydrator.hydrateFullConversation(document, meta.conversationKey);
               pushSnapshotNotification(scanCurrentDocument());
@@ -671,8 +671,8 @@ function initExportinoContentScript(): void {
             const meta = getConversationMeta();
             hydrator.harvestCurrentDom(document, meta.conversationKey);
             if (
-              !hydrator.hasAllMessageIds(request.selectedMessageIds) ||
-              hydrator.needsHydrationSweep(document, meta.conversationKey)
+              request.selectedMessageIds.length > 0 &&
+              !hydrator.hasAllMessageIds(request.selectedMessageIds)
             ) {
               await hydrator.hydrateFullConversation(document, meta.conversationKey);
               pushSnapshotNotification(scanCurrentDocument());

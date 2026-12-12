@@ -134,6 +134,7 @@ async function buildPipelineResultFromContentResponse(
     filename?: string;
     includeSourceLinks?: boolean;
     includeTableOfContents?: boolean;
+    onProgress?: (event: ExtractionProgressEvent) => void;
   } = {}
 ): Promise<{
   result: PipelineRunResult;
@@ -165,9 +166,15 @@ async function buildPipelineResultFromContentResponse(
 
   if (format === 'pdf') {
     const pdfFilename = options.filename?.replace(/\.zip$/i, '.pdf') || 'exportino-export.pdf';
+    options.onProgress?.({
+      stage: 'rendering',
+      percent: 78,
+      detail: 'Laying out PDF with Table of Contents',
+    });
     const pdfResult = await generatePdfDocument(payload.document, assetManager, {
       includeSourceLinks: options.includeSourceLinks === true,
       includeTableOfContents: options.includeTableOfContents !== false,
+      onProgress: options.onProgress,
     });
 
     const entries: BuiltZipEntry[] = [
@@ -304,6 +311,26 @@ function ChromeSidePanelApp() {
   const previewGenerationRef = useRef<number>(0);
   const currentPreviewUrlsRef = useRef<Record<string, string>>({});
   const mergedPreviewUrlsRef = useRef<Record<string, string>>({});
+  const currentPreviewSignatureRef = useRef<string | null>(null);
+  const mergedPreviewSignatureRef = useRef<string | null>(null);
+
+  const currentExportSignature = useMemo(() => {
+    const msgMap = new Map(messages.map((m) => [m.id, m]));
+    const selSig = selectedIds
+      .map((id) => {
+        const m = msgMap.get(id);
+        return m ? `${id}:${m.wordCount}:${m.previewText.slice(0, 24)}` : id;
+      })
+      .join('|');
+    return `${conversationId}::${format}::${includeSourceLinks ? 1 : 0}::${includeTableOfContents ? 1 : 0}::${selSig}`;
+  }, [conversationId, messages, selectedIds, format, includeSourceLinks, includeTableOfContents]);
+
+  const mergedExportSignature = useMemo(() => {
+    const itemsSig = collectionItems
+      .map((item) => `${item.itemId}:${item.order}:${item.wordCount}`)
+      .join('|');
+    return `${format}::${includeSourceLinks ? 1 : 0}::${includeTableOfContents ? 1 : 0}::${itemsSig}`;
+  }, [collectionItems, format, includeSourceLinks, includeTableOfContents]);
 
   const replaceCurrentPreviewUrls = useCallback((nextUrls: Record<string, string>) => {
     Object.values(currentPreviewUrlsRef.current).forEach((u) => URL.revokeObjectURL(u));
@@ -336,6 +363,7 @@ function ChromeSidePanelApp() {
     setMessages([]);
     setSelectedIds([]);
     setCurrentPreviewResult(null);
+    currentPreviewSignatureRef.current = null;
     replaceCurrentPreviewUrls({});
   }, [replaceCurrentPreviewUrls]);
 
@@ -826,11 +854,17 @@ function ChromeSidePanelApp() {
 
     if (collectionItems.length === 0) {
       setMergedPreviewResult(null);
+      mergedPreviewSignatureRef.current = null;
       replaceMergedPreviewUrls({});
       return;
     }
 
+    if (mergedPreviewResult && mergedPreviewSignatureRef.current === mergedExportSignature) {
+      return;
+    }
+
     let cancelled = false;
+    const targetSig = mergedExportSignature;
     setIsLoadingPreview(true);
     (async () => {
       try {
@@ -841,6 +875,7 @@ function ChromeSidePanelApp() {
           zipFilename: format === 'pdf' ? 'exportino-merged.pdf' : 'exportino-merged.zip',
         });
         if (!cancelled) {
+          mergedPreviewSignatureRef.current = targetSig;
           setMergedPreviewResult(merged);
           setDiagnostics(merged.document.diagnostics);
           replaceMergedPreviewUrls(merged.assetManager.createObjectUrlMap());
@@ -866,6 +901,8 @@ function ChromeSidePanelApp() {
     format,
     includeSourceLinks,
     includeTableOfContents,
+    mergedExportSignature,
+    mergedPreviewResult,
     store,
     exportManager,
     replaceMergedPreviewUrls,
@@ -875,11 +912,17 @@ function ChromeSidePanelApp() {
   const refreshCurrentPreview = useCallback(async () => {
     if (selectedIds.length === 0) {
       setCurrentPreviewResult(null);
+      currentPreviewSignatureRef.current = null;
       replaceCurrentPreviewUrls({});
       return;
     }
 
+    if (currentPreviewResult && currentPreviewSignatureRef.current === currentExportSignature) {
+      return;
+    }
+
     const gen = ++previewGenerationRef.current;
+    const targetSig = currentExportSignature;
     setIsLoadingPreview(true);
     try {
       const tab = await getActiveBrowserTab();
@@ -909,6 +952,7 @@ function ChromeSidePanelApp() {
         return;
       }
 
+      currentPreviewSignatureRef.current = targetSig;
       setCurrentPreviewResult(result);
       setDiagnostics(result.document.diagnostics);
       replaceCurrentPreviewUrls(assetUrlMap);
@@ -921,7 +965,15 @@ function ChromeSidePanelApp() {
         setIsLoadingPreview(false);
       }
     }
-  }, [selectedIds, format, includeSourceLinks, includeTableOfContents, replaceCurrentPreviewUrls]);
+  }, [
+    selectedIds,
+    format,
+    includeSourceLinks,
+    includeTableOfContents,
+    currentExportSignature,
+    currentPreviewResult,
+    replaceCurrentPreviewUrls,
+  ]);
 
   useEffect(() => {
     if (activeTab !== 'preview' || previewScope !== 'current') return;
@@ -997,32 +1049,51 @@ function ChromeSidePanelApp() {
     if (selectedIds.length === 0) return;
     setError(null);
     setIsWorking(true);
-    setProgress({ stage: 'extracting', percent: 30, detail: 'Extracting current conversation' });
     try {
-      const tab = await getActiveBrowserTab();
-      if (!tab?.id) throw new Error('No active ChatGPT tab');
+      let result =
+        currentPreviewResult && currentPreviewSignatureRef.current === currentExportSignature
+          ? currentPreviewResult
+          : null;
 
-      const res = await sendMessageWithAutoInject(tab, {
-        type: 'EXTRACT_AND_ORGANIZE',
-        selectedMessageIds: selectedIds,
-        format,
-        includeSourceLinks,
-        includeTableOfContents,
-      });
-      if (!res || !res.ok) {
-        throw new Error(res && !res.ok ? res.error : 'Export failed');
+      if (!result) {
+        setProgress({
+          stage: 'extracting',
+          percent: 25,
+          detail: 'Extracting selected messages from conversation',
+        });
+        const tab = await getActiveBrowserTab();
+        if (!tab?.id) throw new Error('No active ChatGPT tab');
+
+        const res = await sendMessageWithAutoInject(tab, {
+          type: 'EXTRACT_AND_ORGANIZE',
+          selectedMessageIds: selectedIds,
+          format,
+          includeSourceLinks,
+          includeTableOfContents,
+        });
+        if (!res || !res.ok) {
+          throw new Error(res && !res.ok ? res.error : 'Export failed');
+        }
+
+        const payload = res as ExtractAndOrganizeResponse;
+        const built = await buildPipelineResultFromContentResponse(payload, format, {
+          filename: format === 'pdf' ? 'exportino-export.pdf' : 'exportino-export.zip',
+          includeSourceLinks,
+          includeTableOfContents,
+          onProgress: (ev) => setProgress(ev),
+        });
+        result = built.result;
+        currentPreviewSignatureRef.current = currentExportSignature;
+        setCurrentPreviewResult(result);
+        replaceCurrentPreviewUrls(built.assetUrlMap);
+        setDiagnostics(result.document.diagnostics);
       }
 
-      const payload = res as ExtractAndOrganizeResponse;
-      const { result, assetUrlMap } = await buildPipelineResultFromContentResponse(payload, format, {
-        filename: format === 'pdf' ? 'exportino-export.pdf' : 'exportino-export.zip',
-        includeSourceLinks,
-        includeTableOfContents,
+      setProgress({
+        stage: 'packaging',
+        percent: 98,
+        detail: format === 'pdf' ? 'Saving PDF document' : 'Saving export archive',
       });
-      setCurrentPreviewResult(result);
-      replaceCurrentPreviewUrls(assetUrlMap);
-      setDiagnostics(result.document.diagnostics);
-
       const url = URL.createObjectURL(result.packageResult.blob);
       await chrome.downloads.download({
         url,
@@ -1048,22 +1119,35 @@ function ChromeSidePanelApp() {
     setError(null);
     setIsWorking(true);
     try {
-      const merged = await exportManager.runCollectionPipeline(collectionItems, store, {
-        format,
-        includeSourceLinks,
-        includeTableOfContents,
-        zipFilename: format === 'pdf' ? 'exportino-merged.pdf' : 'exportino-merged.zip',
-        onProgress: (ev) => setProgress(ev),
-      });
-      setMergedPreviewResult(merged);
-      replaceMergedPreviewUrls(merged.assetManager.createObjectUrlMap());
-      setDiagnostics(merged.document.diagnostics);
+      let merged =
+        mergedPreviewResult && mergedPreviewSignatureRef.current === mergedExportSignature
+          ? mergedPreviewResult
+          : null;
+
+      if (!merged) {
+        merged = await exportManager.runCollectionPipeline(collectionItems, store, {
+          format,
+          includeSourceLinks,
+          includeTableOfContents,
+          zipFilename: format === 'pdf' ? 'exportino-merged.pdf' : 'exportino-merged.zip',
+          onProgress: (ev) => setProgress(ev),
+        });
+        mergedPreviewSignatureRef.current = mergedExportSignature;
+        setMergedPreviewResult(merged);
+        replaceMergedPreviewUrls(merged.assetManager.createObjectUrlMap());
+        setDiagnostics(merged.document.diagnostics);
+      }
 
       const url = URL.createObjectURL(merged.packageResult.blob);
       await chrome.downloads.download({
         url,
         filename: merged.packageResult.filename,
         saveAs: true,
+      });
+      setProgress({
+        stage: 'complete',
+        percent: 100,
+        detail: format === 'pdf' ? 'Merged PDF downloaded' : 'Merged export downloaded',
       });
       setTimeout(() => URL.revokeObjectURL(url), 10000);
     } catch (err) {
