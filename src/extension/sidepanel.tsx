@@ -290,10 +290,13 @@ function ChromeSidePanelApp() {
   const [mergedPreviewUrls, setMergedPreviewUrls] = useState<Record<string, string>>({});
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
 
+  const panelWindowIdRef = useRef<number | null>(null);
   const activeTabIdRef = useRef<number | null>(null);
   const lastConversationIdRef = useRef<string | null>(null);
   const lastRouteRef = useRef<string | null>(null);
   const lastAppliedSeqRef = useRef<number>(0);
+  const lastRuntimeInstanceIdRef = useRef<string | null>(null);
+  const abandonedRouteRef = useRef<{ route: string; expiresAt: number } | null>(null);
   const retryTimersRef = useRef<number[]>([]);
   const scanGenerationRef = useRef<number>(0);
   const collectionLoadGenRef = useRef<number>(0);
@@ -364,21 +367,42 @@ function ChromeSidePanelApp() {
       conversationUrl?: string;
       messages: DetectedMessageSummary[];
       snapshotSeq?: number;
+      runtimeInstanceId?: string;
     }) => {
       const nextRoute = getNormalizedRoute(scan.conversationUrl);
-      const conversationChanged =
-        lastConversationIdRef.current !== scan.conversationId ||
-        (nextRoute !== null && lastRouteRef.current !== null && nextRoute !== lastRouteRef.current);
+      const prevChatId = extractChatPathId(lastRouteRef.current);
+      const nextChatId = extractChatPathId(nextRoute);
+      const isInitialIdAssignment = prevChatId === null && nextChatId !== null;
 
-      // For the same conversation route, discard out-of-order older snapshots
+      const conversationChanged =
+        (lastConversationIdRef.current !== null &&
+          lastConversationIdRef.current !== scan.conversationId &&
+          !isInitialIdAssignment) ||
+        (nextRoute !== null &&
+          lastRouteRef.current !== null &&
+          nextRoute !== lastRouteRef.current &&
+          !isInitialIdAssignment);
+
+      const runtimeChanged =
+        Boolean(scan.runtimeInstanceId) &&
+        lastRuntimeInstanceIdRef.current !== null &&
+        scan.runtimeInstanceId !== lastRuntimeInstanceIdRef.current;
+
+      // For the exact same conversation + content-script instance, discard out-of-order older snapshots.
+      // If the content script reloaded/reinjected (runtimeChanged), reset sequence tracking cleanly.
       if (
         !conversationChanged &&
+        !runtimeChanged &&
         typeof scan.snapshotSeq === 'number' &&
         scan.snapshotSeq < lastAppliedSeqRef.current
       ) {
         return;
       }
-      if (conversationChanged) {
+
+      if (scan.runtimeInstanceId) {
+        lastRuntimeInstanceIdRef.current = scan.runtimeInstanceId;
+      }
+      if (conversationChanged || runtimeChanged) {
         lastAppliedSeqRef.current = scan.snapshotSeq ?? 0;
       } else if (typeof scan.snapshotSeq === 'number') {
         lastAppliedSeqRef.current = Math.max(lastAppliedSeqRef.current, scan.snapshotSeq);
@@ -398,6 +422,7 @@ function ChromeSidePanelApp() {
           prev.every(
             (p, idx) =>
               p.id === scan.messages[idx].id &&
+              p.index === scan.messages[idx].index &&
               p.role === scan.messages[idx].role &&
               p.wordCount === scan.messages[idx].wordCount &&
               p.previewText === scan.messages[idx].previewText
@@ -434,6 +459,9 @@ function ChromeSidePanelApp() {
           return null;
         }
         activeTabIdRef.current = tab.id;
+        if (typeof tab.windowId === 'number') {
+          panelWindowIdRef.current = tab.windowId;
+        }
 
         if (tab.url && !CHATGPT_URL_PATTERN.test(tab.url)) {
           lastRouteRef.current = getNormalizedRoute(tab.url);
@@ -461,8 +489,17 @@ function ChromeSidePanelApp() {
 
         const scan = res as ScanConversationResponse;
         const scanRoute = getNormalizedRoute(scan.conversationUrl);
-        if (expectedTabRoute && scanRoute && scanRoute !== expectedTabRoute) {
-          // Content script responded for an older route mid-navigation; let retries pick up the new route
+        // Only treat as stale if content script responded with the OLD route while the tab
+        // has already moved to a newer route (never reject when content script's SPA pushState
+        // is ahead of Chrome's cached tab.url!).
+        if (
+          expectedTabRoute &&
+          scanRoute &&
+          scanRoute !== expectedTabRoute &&
+          lastRouteRef.current &&
+          scanRoute === lastRouteRef.current &&
+          expectedTabRoute !== lastRouteRef.current
+        ) {
           return 0;
         }
 
@@ -607,26 +644,49 @@ function ChromeSidePanelApp() {
 
   useEffect(() => {
     void loadCollection();
-    void scanActiveTab(true);
+    chrome.windows
+      ?.getCurrent?.()
+      .then((win) => {
+        if (typeof win?.id === 'number') {
+          panelWindowIdRef.current = win.id;
+        }
+      })
+      .catch(() => {
+        // Ignore if windows API unavailable
+      })
+      .finally(() => {
+        void scanActiveTab(true);
+      });
 
     const unsubStore = store.subscribe(() => {
       void loadCollection();
     });
 
-    const handleTabActivated = (activeInfo: { tabId: number }) => {
+    const handleTabActivated = (activeInfo: { tabId: number; windowId: number }) => {
+      // Never let tab switches in OTHER browser windows hijack this Side Panel's active tab!
+      if (panelWindowIdRef.current !== null && activeInfo.windowId !== panelWindowIdRef.current) {
+        return;
+      }
       activeTabIdRef.current = activeInfo.tabId;
       lastRouteRef.current = null;
       lastAppliedSeqRef.current = 0;
+      lastRuntimeInstanceIdRef.current = null;
       void scanActiveTab(true);
     };
 
     const handleTabUpdated = (
       tabId: number,
-      changeInfo: { status?: string; url?: string; title?: string }
+      changeInfo: { status?: string; url?: string; title?: string },
+      tab: chrome.tabs.Tab
     ) => {
-      if (activeTabIdRef.current !== null && tabId !== activeTabIdRef.current) {
+      if (panelWindowIdRef.current !== null && tab.windowId !== panelWindowIdRef.current) {
         return;
       }
+      if (!tab.active) {
+        return;
+      }
+      activeTabIdRef.current = tabId;
+
       if (changeInfo.url) {
         const nextRoute = getNormalizedRoute(changeInfo.url);
         const prevRoute = lastRouteRef.current;
@@ -634,28 +694,36 @@ function ChromeSidePanelApp() {
           const prevChatId = extractChatPathId(prevRoute);
           const nextChatId = extractChatPathId(nextRoute);
           const isInitialIdAssignment = prevChatId === null && nextChatId !== null;
+          if (!isInitialIdAssignment) {
+            abandonedRouteRef.current = { route: prevRoute, expiresAt: Date.now() + 2000 };
+            clearCurrentConversationView();
+          } else {
+            abandonedRouteRef.current = null;
+          }
           lastRouteRef.current = nextRoute;
           lastAppliedSeqRef.current = 0;
-          // Immediately clear stale messages when navigating to a New Chat or another chat
-          if (!isInitialIdAssignment) {
-            clearCurrentConversationView();
-          }
         } else if (nextRoute) {
           lastRouteRef.current = nextRoute;
         }
         void scanActiveTab(true);
         return;
       }
-      if (changeInfo.status === 'complete') {
-        // Do not abort an active Refresh + auto-scroll hydration sweep due to status chatter
+      if (changeInfo.status === 'complete' || changeInfo.title) {
+        // Do not abort an active Refresh + auto-scroll hydration sweep due to status/title chatter
         if (isForceHydratingRef.current) return;
         void scanActiveTab(true);
       }
     };
 
     const handleWindowFocusChanged = (windowId: number) => {
-      if (windowId !== chrome.windows.WINDOW_ID_NONE) {
-        if (isForceHydratingRef.current) return;
+      if (windowId === chrome.windows.WINDOW_ID_NONE) return;
+      if (panelWindowIdRef.current !== null && windowId !== panelWindowIdRef.current) return;
+      if (isForceHydratingRef.current) return;
+      void scanActiveTab(true);
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible' && !isForceHydratingRef.current) {
         void scanActiveTab(true);
       }
     };
@@ -667,22 +735,36 @@ function ChromeSidePanelApp() {
       const maybeNotif = message as Partial<ConversationChangedNotification> | null;
       if (maybeNotif?.type !== 'CONVERSATION_CHANGED') return;
       if (
+        panelWindowIdRef.current !== null &&
+        sender.tab?.windowId !== undefined &&
+        sender.tab.windowId !== panelWindowIdRef.current
+      ) {
+        return;
+      }
+      if (
         activeTabIdRef.current !== null &&
         sender.tab?.id !== undefined &&
         sender.tab.id !== activeTabIdRef.current
       ) {
-        return;
+        // If sender tab is actually the active tab in our panel's window, adopt it instead of dropping!
+        if (sender.tab.active) {
+          activeTabIdRef.current = sender.tab.id;
+        } else {
+          return;
+        }
       }
       if (Array.isArray(maybeNotif.messages) && typeof maybeNotif.conversationId === 'string') {
         const notifRoute = getNormalizedRoute(maybeNotif.conversationUrl);
+        const abandoned = abandonedRouteRef.current;
         if (
-          lastRouteRef.current &&
+          abandoned &&
+          Date.now() < abandoned.expiresAt &&
           notifRoute &&
-          notifRoute !== lastRouteRef.current &&
-          sender.tab?.url &&
-          getNormalizedRoute(sender.tab.url) !== notifRoute
+          notifRoute === abandoned.route &&
+          lastRouteRef.current &&
+          lastRouteRef.current !== abandoned.route
         ) {
-          // Drop stale out-of-order notification from a previous SPA route
+          // Drop stale in-flight notification from the route we just navigated away from
           return;
         }
         if (maybeNotif.messages.length > 0) {
@@ -695,6 +777,7 @@ function ChromeSidePanelApp() {
           conversationUrl: maybeNotif.conversationUrl,
           messages: maybeNotif.messages,
           snapshotSeq: maybeNotif.snapshotSeq,
+          runtimeInstanceId: maybeNotif.runtimeInstanceId,
         });
       }
     };
@@ -703,6 +786,8 @@ function ChromeSidePanelApp() {
     chrome.tabs.onUpdated.addListener(handleTabUpdated);
     chrome.windows?.onFocusChanged?.addListener(handleWindowFocusChanged);
     chrome.runtime.onMessage.addListener(handleRuntimeMessage);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
 
     return () => {
       clearPendingRetries();
@@ -712,6 +797,8 @@ function ChromeSidePanelApp() {
       chrome.tabs.onUpdated.removeListener(handleTabUpdated);
       chrome.windows?.onFocusChanged?.removeListener(handleWindowFocusChanged);
       chrome.runtime.onMessage.removeListener(handleRuntimeMessage);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
     };
   }, [
     applyScanSnapshot,
@@ -721,6 +808,17 @@ function ChromeSidePanelApp() {
     scanActiveTab,
     store,
   ]);
+
+  // Lightweight self-healing reconciliation when Side Panel is open on a ChatGPT tab
+  // with 0 detected messages or a transient connection error (e.g., tab loaded before script injected).
+  useEffect(() => {
+    if (messages.length > 0 && !error) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible' || isForceHydratingRef.current) return;
+      void scanActiveTab(false);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [messages.length, error, scanActiveTab]);
 
   // Refresh Merged Collection preview whenever collection or format changes while Preview is active
   useEffect(() => {

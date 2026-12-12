@@ -116,11 +116,15 @@ function initExportinoContentScript(): void {
     return { conversationId, conversationTitle, conversationUrl, conversationKey };
   };
 
+  const runtimeInstanceId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
   let lastSnapshotSignature = '';
   let snapshotSeqCounter = 0;
   let lastObservedUrl = window.location.href;
   let lastObservedRoute = getRouteKey();
   let lastObservedChatId = extractChatPathId(window.location.href);
+  let lastObservedTitle = document.title;
+  let lastQuickDomProbe = '';
   let debounceTimer: number | null = null;
   let maxWaitTimer: number | null = null;
   let routePollTimer: number | null = null;
@@ -130,14 +134,19 @@ function initExportinoContentScript(): void {
   /**
    * During a ChatGPT SPA route transition (e.g. /c/old-id -> / New Chat, or /c/old-id -> /c/new-id),
    * window.location updates immediately before React unmounts the previous thread's DOM.
-   * Recording the previous route's message elements/IDs for a short TTL prevents scanning the dying
-   * DOM and poisoning the new conversation's cache.
+   * Recording the previous route's message elements (+ their text signatures) and genuine unique
+   * message UUIDs prevents poisoning the new conversation's cache, while immediately allowing
+   * React-reused containers whose text changed and never blocking reusable positional IDs.
    */
   let staleGuard: {
     expiresAt: number;
     elements: WeakSet<HTMLElement>;
+    elementTexts: WeakMap<HTMLElement, string>;
     ids: Set<string>;
   } | null = null;
+
+  const isReusablePositionalId = (id: string): boolean =>
+    /^msg-\d+$/.test(id) || /^conversation-turn-\d+/i.test(id) || /^msg-fp-/.test(id);
 
   const clearTransitionTimers = () => {
     for (const t of transitionTimers) {
@@ -151,13 +160,18 @@ function initExportinoContentScript(): void {
     const currentlyMounted = adapter.getMessageNodes(document);
     for (const node of currentlyMounted) {
       snapshot.elements.add(node.element);
-      if (!/^msg-\d+$/.test(node.id)) {
+      snapshot.elementTexts.set(
+        node.element,
+        (node.element.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 160)
+      );
+      if (!isReusablePositionalId(node.id)) {
         snapshot.ids.add(node.id);
       }
     }
     staleGuard = {
-      expiresAt: Date.now() + 3000,
+      expiresAt: Date.now() + 2200,
       elements: snapshot.elements,
+      elementTexts: snapshot.elementTexts,
       ids: snapshot.ids,
     };
   };
@@ -184,12 +198,15 @@ function initExportinoContentScript(): void {
 
     hydrator.clearCache();
     lastSnapshotSignature = '';
+    lastQuickDomProbe = '';
     lastObservedUrl = window.location.href;
     lastObservedRoute = currentRoute;
     lastObservedChatId = nextChatId;
+    lastObservedTitle = document.title;
 
     clearTransitionTimers();
-    transitionTimers = [140, 420, 950].map((delay) =>
+    // Includes a post-staleGuard-expiry check (2350ms > 2200ms) so slow-loading chats never stall
+    transitionTimers = [120, 350, 750, 1400, 2350].map((delay) =>
       window.setTimeout(() => {
         emitConversationUpdateIfChanged();
       }, delay)
@@ -212,6 +229,7 @@ function initExportinoContentScript(): void {
       staleGuard
         ? {
             excludeElements: staleGuard.elements,
+            excludeElementTexts: staleGuard.elementTexts,
             excludeIds: staleGuard.ids,
           }
         : undefined
@@ -252,6 +270,7 @@ function initExportinoContentScript(): void {
     }
     clearTransitionTimers();
     if (navApi && typeof navApi.removeEventListener === 'function') {
+      navApi.removeEventListener('navigate', scheduleUpdate);
       navApi.removeEventListener('navigatesuccess', scheduleUpdate);
     }
     observer?.disconnect();
@@ -267,7 +286,9 @@ function initExportinoContentScript(): void {
       scan.conversationId,
       scan.conversationTitle ?? '',
       String(scan.messages.length),
-      scan.messages.map((m) => `${m.id}:${m.role}:${m.wordCount}`).join(','),
+      scan.messages
+        .map((m) => `${m.index}:${m.id}:${m.role}:${m.wordCount}:${m.previewText.slice(0, 64)}`)
+        .join(','),
     ].join('|');
 
     if (signature === lastSnapshotSignature) return;
@@ -281,6 +302,7 @@ function initExportinoContentScript(): void {
       conversationUrl: scan.conversationUrl,
       messages: scan.messages,
       snapshotSeq: seq,
+      runtimeInstanceId,
     };
     chrome.runtime.sendMessage(notification).catch(() => {
       // Side Panel may be closed
@@ -413,27 +435,64 @@ function initExportinoContentScript(): void {
     observer.observe(document.documentElement, {
       childList: true,
       subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: [
+        'data-message-id',
+        'data-turn-id',
+        'data-turn',
+        'data-message-author-role',
+        'data-final-response',
+        'data-chatgpt-search-unit-key',
+        'data-content-search-unit-key',
+        'data-testid',
+      ],
     });
   }
 
-  // Lightweight SPA URL watcher catches main-world history.pushState / replaceState navigations
-  // (including clicking "New chat" or switching sidebar threads) even before mutations settle.
+  // Lightweight SPA URL + DOM reconciliation watcher:
+  // Catches main-world history.pushState/replaceState navigations, title updates, same-route
+  // New Chat resets, and quiet streaming completions without ever touching user scroll position.
+  const computeQuickDomProbe = (): string => {
+    const scope = document.querySelector('main, [role="main"], #thread') ?? document.body;
+    if (!scope) return '';
+    const turns = scope.querySelectorAll(
+      '[data-chatgpt-search-unit-key], [data-content-search-unit-key], [data-chatgpt-assistant-response], [data-message-author-role], [data-turn], [data-testid*="conversation-turn" i]'
+    );
+    const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+    const lastLen = lastTurn ? (lastTurn.textContent?.length ?? 0) : 0;
+    return `${turns.length}:${lastLen}`;
+  };
+
   routePollTimer = window.setInterval(() => {
     if (!isExtensionContextValid()) {
       cleanup();
       return;
     }
-    if (getRouteKey() !== lastObservedRoute) {
+    if (hydrator.isSweeping() || sourceNavigator.isNavigating()) {
+      return;
+    }
+    const routeChanged = getRouteKey() !== lastObservedRoute;
+    const titleChanged = document.title !== lastObservedTitle;
+    const probe = computeQuickDomProbe();
+    const domChanged = probe !== lastQuickDomProbe;
+
+    if (routeChanged || titleChanged || domChanged) {
+      lastObservedTitle = document.title;
+      lastQuickDomProbe = probe;
       scheduleUpdate();
     }
-  }, 350);
+  }, 450);
 
   if (navApi && typeof navApi.addEventListener === 'function') {
+    navApi.addEventListener('navigate', scheduleUpdate);
     navApi.addEventListener('navigatesuccess', scheduleUpdate);
   }
 
   document.addEventListener('scroll', scheduleUpdate, { capture: true, passive: true });
   window.addEventListener('popstate', scheduleUpdate);
+  window.addEventListener('pageshow', scheduleUpdate);
+  window.addEventListener('focus', scheduleUpdate);
   window.addEventListener('hashchange', () => {
     const hashTarget = parseMessageDeepLinkHash(window.location.hash);
     if (hashTarget) {
@@ -486,6 +545,15 @@ function initExportinoContentScript(): void {
               await hydrator.hydrateFullConversation(document, meta.conversationKey, {
                 force: true,
                 interruptOnUserScroll: true,
+                onProgressSnapshot: (progressMessages) => {
+                  const latestMeta = getConversationMeta();
+                  pushSnapshotNotification({
+                    ...latestMeta,
+                    messages: progressMessages,
+                    diag: adapter.getLastDiagnostics(),
+                    isTransitioning: false,
+                  });
+                },
               });
               const scan = scanCurrentDocument();
               const seq = ++snapshotSeqCounter;
@@ -505,6 +573,7 @@ function initExportinoContentScript(): void {
                 messages: scan.messages,
                 isTransitioning: scan.isTransitioning,
                 snapshotSeq: seq,
+                runtimeInstanceId,
               });
             } catch (err) {
               sendResponse({
@@ -535,6 +604,7 @@ function initExportinoContentScript(): void {
             messages: scan.messages,
             isTransitioning: scan.isTransitioning,
             snapshotSeq: seq,
+            runtimeInstanceId,
           });
         } catch (err) {
           sendResponse({
@@ -555,6 +625,7 @@ function initExportinoContentScript(): void {
               hydrator.needsHydrationSweep(document, meta.conversationKey)
             ) {
               await hydrator.hydrateFullConversation(document, meta.conversationKey);
+              pushSnapshotNotification(scanCurrentDocument());
             }
             const preResolvedNodes = hydrator.resolveAdaptedNodes(document, meta.conversationKey);
 
@@ -604,6 +675,7 @@ function initExportinoContentScript(): void {
               hydrator.needsHydrationSweep(document, meta.conversationKey)
             ) {
               await hydrator.hydrateFullConversation(document, meta.conversationKey);
+              pushSnapshotNotification(scanCurrentDocument());
             }
             const preResolvedNodes = hydrator.resolveAdaptedNodes(document, meta.conversationKey);
 

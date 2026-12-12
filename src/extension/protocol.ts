@@ -70,6 +70,7 @@ export interface ScanConversationResponse {
   messages: DetectedMessageSummary[];
   isTransitioning?: boolean;
   snapshotSeq?: number;
+  runtimeInstanceId?: string;
 }
 
 export interface ExtractAndOrganizeResponse {
@@ -111,6 +112,7 @@ export interface ConversationChangedNotification {
   conversationUrl: string;
   messages: DetectedMessageSummary[];
   snapshotSeq?: number;
+  runtimeInstanceId?: string;
 }
 
 export interface ExtensionErrorResponse {

@@ -48,8 +48,6 @@ export class SourceNavigator {
   ): Promise<{ found: boolean; matchedBy?: 'id' | 'snippet' | 'index'; role?: MessageRole }> {
     const token = ++this.activeNavigationToken;
     const maxWaitMs = options.maxWaitMs ?? 10000;
-    const maxSteps = options.maxSteps ?? 400;
-    const maxDurationMs = options.maxDurationMs ?? 20_000;
     const mountDeadline = Date.now() + maxWaitMs;
 
     this.navigating = true;
@@ -71,21 +69,33 @@ export class SourceNavigator {
       }
 
       // Step 3: Target may be off-screen in a very large or dynamically loaded virtualized thread.
-      // Run a guided top-to-bottom search that adapts to dynamic scrollHeight growth until settled.
-      const scrollContainer = this.hydrator.findScrollContainer(root, nodes[0]?.element ?? null);
+      // Run a guided top-to-bottom search that adapts to dynamic scrollHeight growth and waits
+      // cleanly when an assistant response or virtualized chunk has not mounted yet.
+      let scrollContainer = this.hydrator.findScrollContainer(root, nodes[0]?.element ?? null);
       if (scrollContainer && scrollContainer.scrollHeight > scrollContainer.clientHeight + 24) {
         const originalBehavior = scrollContainer.style.scrollBehavior;
-        const searchDeadline = Date.now() + maxDurationMs;
+        const searchMaxSteps = options.maxSteps ?? 900;
+        const searchDeadline = Date.now() + (options.maxDurationMs ?? 45_000);
         try {
           scrollContainer.style.scrollBehavior = 'auto';
           this.hydrator.scrollContainerTo(scrollContainer, 0);
-          await this.delay(180);
+          await this.delay(160);
 
-          let cursor = scrollContainer.scrollTop;
-          let bottomStableChecks = 0;
+          let stuckAtSameTopCount = 0;
 
-          for (let step = 0; step < maxSteps && Date.now() < searchDeadline; step++) {
+          for (let step = 0; step < searchMaxSteps && Date.now() < searchDeadline; step++) {
             if (token !== this.activeNavigationToken) return { found: false };
+
+            if (!scrollContainer.isConnected) {
+              const refreshedNodes = this.adapter.getMessageNodes(root);
+              const replacement = this.hydrator.findScrollContainer(
+                root,
+                refreshedNodes[0]?.element ?? null
+              );
+              if (!replacement) break;
+              scrollContainer = replacement;
+              scrollContainer.style.scrollBehavior = 'auto';
+            }
 
             const currentNodes = this.adapter.getMessageNodes(root);
             const match = this.matchMountedNode(root, currentNodes, target);
@@ -95,39 +105,83 @@ export class SourceNavigator {
               return { found: true, matchedBy: match.matchedBy, role: match.node.role };
             }
 
-            const viewportHeight = Math.max(320, scrollContainer.clientHeight);
-            const stepPx = Math.max(260, Math.floor(viewportHeight * 0.72));
+            const viewportHeight = Math.max(240, scrollContainer.clientHeight);
+            const stepPx = Math.max(240, Math.floor(viewportHeight * 0.72));
+            const currentTop = scrollContainer.scrollTop;
             const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
 
-            if (scrollContainer.scrollTop >= maxScrollTop - 8 || cursor >= maxScrollTop - 8) {
-              // Wait briefly to see if additional content dynamically appends at the end
-              this.hydrator.scrollContainerTo(scrollContainer, maxScrollTop);
-              await this.delay(220);
-              if (token !== this.activeNavigationToken) return { found: false };
+            const atCurrentBottom = currentTop >= maxScrollTop - 8 || stuckAtSameTopCount >= 2;
 
-              const settledMax = Math.max(
-                0,
-                scrollContainer.scrollHeight - Math.max(320, scrollContainer.clientHeight)
-              );
-              if (settledMax > maxScrollTop + 8) {
-                bottomStableChecks = 0;
-                cursor = scrollContainer.scrollTop;
+            if (atCurrentBottom) {
+              if (currentTop < maxScrollTop - 2) {
+                this.hydrator.scrollContainerTo(scrollContainer, maxScrollTop);
+              }
+
+              const remainingBudget = Math.max(400, searchDeadline - Date.now());
+              const waitResult = await this.hydrator.waitForDynamicContentGrowth({
+                root,
+                scrollContainer,
+                baseQuietMs: Math.min(1100, remainingBudget),
+                pendingQuietMs: Math.min(4000, remainingBudget),
+                maxWaitMs: Math.min(7000, remainingBudget),
+                shouldAbort: () => token !== this.activeNavigationToken,
+                getMessageSignature: () => {
+                  const latest = this.adapter.getMessageNodes(root);
+                  const lastEl = latest[latest.length - 1]?.contentRoot;
+                  return {
+                    count: latest.length,
+                    totalWords: latest.reduce(
+                      (acc, n) => acc + ((n.contentRoot.textContent ?? '').trim().length),
+                      0
+                    ),
+                    lastPreview: (lastEl?.textContent ?? '').slice(0, 80),
+                  };
+                },
+                hasPendingHint: () => {
+                  if (this.hydrator.hasPendingDynamicContent(root)) return true;
+                  const latest = this.adapter.getMessageNodes(root);
+                  return latest.length > 0 && latest[latest.length - 1].role === 'user';
+                },
+              });
+
+              if (waitResult.aborted || token !== this.activeNavigationToken) {
+                return { found: false };
+              }
+
+              // Re-check immediately after dynamic content mounts
+              const postWaitNodes = this.adapter.getMessageNodes(root);
+              const postWaitMatch = this.matchMountedNode(root, postWaitNodes, target);
+              if (postWaitMatch) {
+                scrollContainer.style.scrollBehavior = originalBehavior;
+                this.scrollAndHighlight(root, postWaitMatch.node.element, postWaitMatch.node.role);
+                return {
+                  found: true,
+                  matchedBy: postWaitMatch.matchedBy,
+                  role: postWaitMatch.node.role,
+                };
+              }
+
+              if (waitResult.grew) {
+                stuckAtSameTopCount = 0;
                 continue;
               }
-              bottomStableChecks += 1;
-              if (bottomStableChecks >= 2) {
-                break;
-              }
-              continue;
+              break;
             }
 
-            bottomStableChecks = 0;
-            cursor = Math.min(Math.max(cursor, scrollContainer.scrollTop) + stepPx, maxScrollTop);
-            this.hydrator.scrollContainerTo(scrollContainer, cursor);
-            await this.delay(140);
+            const nextTop = Math.min(currentTop + stepPx, maxScrollTop);
+            this.hydrator.scrollContainerTo(scrollContainer, nextTop);
+            await this.delay(130);
+
+            if (Math.abs(scrollContainer.scrollTop - currentTop) <= 2) {
+              stuckAtSameTopCount += 1;
+            } else {
+              stuckAtSameTopCount = 0;
+            }
           }
         } finally {
-          scrollContainer.style.scrollBehavior = originalBehavior;
+          if (scrollContainer.isConnected) {
+            scrollContainer.style.scrollBehavior = originalBehavior;
+          }
         }
       }
 

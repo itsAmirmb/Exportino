@@ -6,6 +6,8 @@ export interface CachedTurnRecord {
   id: string;
   role: MessageRole;
   turnNumber: number | null;
+  shellIndex: number | null;
+  scrollFraction: number | null;
   verticalOffset: number | null;
   firstSeenOrder: number;
   summary: DetectedMessageSummary;
@@ -19,21 +21,88 @@ export interface HydrationSweepOptions {
   maxDurationMs?: number;
   force?: boolean;
   interruptOnUserScroll?: boolean;
+  /** Base quiet window (ms) at bottom before concluding end-of-thread when no loading hints exist */
+  bottomQuietMs?: number;
+  /** Extended quiet window (ms) when pending response / loading hints exist at the boundary */
+  pendingQuietMs?: number;
+  /** Optional incremental callback fired when newly discovered messages accumulate mid-sweep */
+  onProgressSnapshot?: (messages: DetectedMessageSummary[]) => void;
 }
 
 export interface HarvestOptions {
   excludeElements?: WeakSet<HTMLElement>;
+  excludeElementTexts?: WeakMap<HTMLElement, string>;
   excludeIds?: Set<string>;
 }
 
+export interface DynamicGrowthWaitOptions {
+  root: ParentNode;
+  scrollContainer: HTMLElement;
+  baseQuietMs?: number;
+  pendingQuietMs?: number;
+  maxWaitMs?: number;
+  shouldAbort?: () => boolean;
+  onHarvest?: () => void;
+  getMessageSignature?: () => { count: number; totalWords: number; lastPreview: string };
+  hasPendingHint?: () => boolean;
+}
+
+export interface DynamicGrowthResult {
+  grew: boolean;
+  aborted: boolean;
+  reason: 'height' | 'scroll-room' | 'messages' | 'quiet' | 'aborted';
+}
+
+const TURN_SHELL_SELECTOR =
+  '[data-virtualized-turn], [data-turn-key], [data-testid*="conversation-turn" i], [data-turn-id]';
+
+const MOUNTED_TURN_CONTENT_SELECTOR =
+  '[data-chatgpt-search-unit-key], [data-content-search-unit-key], [data-chatgpt-assistant-response], [data-final-response], [data-response-body], [data-accepted-prompt-id], [data-user-message-bubble="true"], [data-message-author-role], .markdown, .prose';
+
+const PENDING_ACTIVITY_SELECTOR = [
+  '[data-testid="stop-button"]',
+  'button[aria-label*="Stop generating" i]',
+  'button[aria-label*="Stop streaming" i]',
+  '[aria-busy="true"]',
+  '[role="progressbar"]',
+  '.result-streaming',
+  '[data-is-streaming="true"]',
+  '[data-streaming="true"]',
+].join(', ');
+
+function roleSubOrder(role: MessageRole): number {
+  if (role === 'user') return 0;
+  if (role === 'assistant') return 1;
+  return 2;
+}
+
+function isReusableOrPositionalId(id: string): boolean {
+  return (
+    /^msg-\d+$/.test(id) ||
+    /^conversation-turn-\d+/i.test(id) ||
+    /^msg-fp-/.test(id)
+  );
+}
+
+function normalizedNodeSignatureText(el: HTMLElement): string {
+  return (el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 160);
+}
+
 /**
- * Manages conversation-scoped DOM snapshots and non-destructive scroll-hydration sweeps
- * to handle ChatGPT's virtualized / progressively loaded long conversations without
- * losing earlier or off-screen prompt/response exchanges.
+ * Manages conversation-scoped DOM snapshots, canonical chronological ordering,
+ * and event-driven scroll-hydration sweeps to handle ChatGPT's virtualized /
+ * dynamically loaded long conversations without losing turns, scrambling sequence,
+ * or stopping prematurely while an assistant response is still loading.
  */
 export class ConversationHydrator {
   private activeConversationKey: string | null = null;
   private cache = new Map<string, CachedTurnRecord>();
+  /**
+   * Canonical total ordering of discovered message IDs for the active conversation.
+   * Maintained via live DOM anchor-splicing + turn/shell invariants so scroll direction
+   * or virtualizer height recalculations can never invert conversation sequence.
+   */
+  private orderedIds: string[] = [];
   private seenCounter = 0;
   private hydratedConversationKeys = new Set<string>();
   private seenVirtualizedKeys = new Set<string>();
@@ -49,6 +118,7 @@ export class ConversationHydrator {
     if (this.activeConversationKey !== conversationKey) {
       this.activeConversationKey = conversationKey;
       this.cache.clear();
+      this.orderedIds = [];
       this.seenCounter = 0;
       this.sweepGeneration += 1;
       this.inFlightSweep = null;
@@ -59,6 +129,7 @@ export class ConversationHydrator {
 
   public clearCache(): void {
     this.cache.clear();
+    this.orderedIds = [];
     this.seenCounter = 0;
     this.hydratedConversationKeys.clear();
     this.seenVirtualizedKeys.clear();
@@ -72,8 +143,8 @@ export class ConversationHydrator {
 
   /**
    * Scans currently mounted DOM nodes, merges them into the per-conversation cache
-   * (preserving off-screen turns previously captured), and returns all known messages
-   * in canonical chronological order.
+   * (preserving off-screen turns previously captured), updates canonical sequence via
+   * anchor-spliced DOM ordering, and returns all known messages in exact chronological order.
    */
   public harvestCurrentDom(
     root: ParentNode,
@@ -86,7 +157,18 @@ export class ConversationHydrator {
     const adapted =
       options.excludeElements || options.excludeIds
         ? rawAdapted.filter((node) => {
-            if (options.excludeElements?.has(node.element)) return false;
+            if (options.excludeElements?.has(node.element)) {
+              // If React reused the same DOM container in-place for brand-new conversation content,
+              // its text changed — treat it as fresh rather than blocking it!
+              const prevText = options.excludeElementTexts?.get(node.element);
+              if (prevText !== undefined) {
+                const currText = normalizedNodeSignatureText(node.element);
+                if (currText && currText !== prevText) {
+                  return true;
+                }
+              }
+              return false;
+            }
             if (options.excludeIds?.has(node.id)) return false;
             return true;
           })
@@ -97,13 +179,10 @@ export class ConversationHydrator {
     // Never wipe cache during an active hydration sweep when virtualizer frames swap transiently.
     if (adapted.length === 0) {
       if (!this.isSweeping()) {
-        const hasTurnPlaceholders = Boolean(
-          root.querySelector(
-            '[data-virtualized-turn], [data-turn-key], [data-testid*="conversation-turn" i]'
-          )
-        );
+        const hasTurnPlaceholders = Boolean(root.querySelector(TURN_SHELL_SELECTOR));
         if (!hasTurnPlaceholders && this.cache.size > 0) {
           this.cache.clear();
+          this.orderedIds = [];
           this.seenCounter = 0;
           this.hydratedConversationKeys.delete(conversationKey);
           this.seenVirtualizedKeys.delete(conversationKey);
@@ -137,9 +216,13 @@ export class ConversationHydrator {
           !mountedElements.has(cachedRec.liveElement)
         ) {
           this.cache.delete(cachedId);
+          this.removeFromOrderedIds(cachedId);
         }
       }
     }
+
+    // Map each mounted element to its DOM shell index if the thread uses consistent turn shells
+    const shellIndexByElement = this.computeShellIndices(root, adapted);
 
     const containerRectTop =
       scrollContainer &&
@@ -148,15 +231,20 @@ export class ConversationHydrator {
         ? scrollContainer.getBoundingClientRect().top
         : 0;
     const containerScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
+    const containerScrollHeight = scrollContainer ? Math.max(1, scrollContainer.scrollHeight) : 0;
 
     let prevMountedOffset: number | null = null;
+    const mountedResolvedIds: string[] = [];
+    const claimedCacheIds = new Set<string>();
 
     for (let i = 0; i < adapted.length; i++) {
       const node = adapted[i];
       const summary = summaries[i];
       const turnNumber = this.adapter.getTurnNumber(node.element);
+      const shellIndex = shellIndexByElement.get(node.element) ?? null;
 
       let verticalOffset: number | null = null;
+      let scrollFraction: number | null = null;
       try {
         const rect = node.element.getBoundingClientRect();
         if (rect.height > 0 || rect.top !== 0) {
@@ -166,13 +254,14 @@ export class ConversationHydrator {
         // Ignore detached/non-layout elements
       }
 
-      // Enforce strictly non-decreasing vertical offsets across simultaneously mounted DOM nodes
-      // so dynamic virtualizer height recalculations cannot invert adjacent turns.
       if (verticalOffset !== null && prevMountedOffset !== null && verticalOffset <= prevMountedOffset) {
         verticalOffset = prevMountedOffset + 1;
       }
       if (verticalOffset !== null) {
         prevMountedOffset = verticalOffset;
+        if (containerScrollHeight > 0) {
+          scrollFraction = Math.max(0, Math.min(1, verticalOffset / containerScrollHeight));
+        }
       }
 
       let resolvedId = node.id;
@@ -190,17 +279,39 @@ export class ConversationHydrator {
         existing = this.cache.get(resolvedId);
       }
 
+      // 1. Match by exact live DOM element identity (handles ID transitions during streaming/hydration)
       if (!existing) {
         for (const [cachedId, cachedRec] of this.cache.entries()) {
-          if (cachedRec.liveElement === node.element) {
+          if (cachedRec.liveElement === node.element && !claimedCacheIds.has(cachedId)) {
             existing = cachedRec;
             if (cachedId !== resolvedId) {
-              this.cache.delete(cachedId);
+              this.renameCachedId(cachedId, resolvedId);
             }
             break;
           }
         }
       }
+
+      // 2. Streaming fingerprint reconciliation: if a node fell back to a content-hash ID
+      //    (`msg-fp-...`) while streaming/growing, match an unclaimed cached fingerprint record
+      //    at the same turnNumber/shellIndex or whose previous text is a strict prefix.
+      if (!existing && resolvedId.startsWith('msg-fp-')) {
+        const prefixCandidate = this.findStreamingFingerprintMatch(
+          node.role,
+          turnNumber,
+          shellIndex,
+          summary.previewText,
+          claimedCacheIds
+        );
+        if (prefixCandidate) {
+          existing = prefixCandidate;
+          this.renameCachedId(prefixCandidate.id, resolvedId);
+        }
+      }
+
+      claimedCacheIds.add(resolvedId);
+      mountedResolvedIds.push(resolvedId);
+
       const cloned = node.element.cloneNode(true) as HTMLElement;
 
       if (!existing) {
@@ -209,6 +320,8 @@ export class ConversationHydrator {
           id: resolvedId,
           role: node.role,
           turnNumber,
+          shellIndex,
+          scrollFraction,
           verticalOffset,
           firstSeenOrder: this.seenCounter,
           summary: { ...summary, id: resolvedId },
@@ -235,6 +348,8 @@ export class ConversationHydrator {
           id: resolvedId,
           role: nextRole,
           turnNumber: turnNumber ?? existing.turnNumber,
+          shellIndex: shellIndex ?? existing.shellIndex,
+          scrollFraction: scrollFraction ?? existing.scrollFraction,
           verticalOffset: verticalOffset ?? existing.verticalOffset,
           summary: shouldRefreshSnapshot
             ? { ...summary, id: resolvedId, role: nextRole }
@@ -245,7 +360,399 @@ export class ConversationHydrator {
       }
     }
 
+    // Splice the live DOM-ordered window into our canonical orderedIds sequence
+    this.mergeMountedWindowIntoOrder(mountedResolvedIds);
+
     return this.getOrderedSummaries();
+  }
+
+  /**
+   * Computes each mounted message element's index inside the thread's top-level turn shell list
+   * (e.g., `[data-virtualized-turn]`, `[data-turn-key]`, `[data-testid*="conversation-turn"]`).
+   * Because virtualizers keep placeholder shells in exact conversation order even when off-screen,
+   * shell indices provide a rock-solid global coordinate system independent of pixel heights.
+   */
+  private computeShellIndices(
+    root: ParentNode,
+    adapted: AdaptedMessageNode[]
+  ): Map<HTMLElement, number> {
+    const result = new Map<HTMLElement, number>();
+    if (adapted.length === 0) return result;
+
+    const shells = Array.from(root.querySelectorAll<HTMLElement>(TURN_SHELL_SELECTOR)).filter(
+      (el) => !el.closest('nav, [data-chatgpt-chrome]')
+    );
+    // Keep outermost shells only so nested wrappers don't double-count
+    const outerShells = shells.filter(
+      (el) => !shells.some((other) => other !== el && other.contains(el))
+    );
+    if (outerShells.length < adapted.length / 2) {
+      return result;
+    }
+
+    const shellPos = new Map<HTMLElement, number>();
+    outerShells.forEach((shell, idx) => shellPos.set(shell, idx));
+
+    for (const node of adapted) {
+      let curr: HTMLElement | null = node.element;
+      while (curr) {
+        const idx = shellPos.get(curr);
+        if (idx !== undefined) {
+          result.set(node.element, idx);
+          break;
+        }
+        curr = curr.parentElement;
+      }
+    }
+    return result;
+  }
+
+  private findStreamingFingerprintMatch(
+    role: MessageRole,
+    turnNumber: number | null,
+    shellIndex: number | null,
+    nextPreview: string,
+    claimedIds: Set<string>
+  ): CachedTurnRecord | null {
+    const cleanNext = nextPreview.replace(/\.\.\.$/, '').trim();
+    for (const rec of this.cache.values()) {
+      if (claimedIds.has(rec.id)) continue;
+      if (!rec.id.startsWith('msg-fp-')) continue;
+      if (rec.role !== role && rec.role !== 'unknown' && role !== 'unknown') continue;
+      if (rec.liveElement.isConnected) continue;
+
+      if (turnNumber !== null && rec.turnNumber !== null && rec.turnNumber === turnNumber) {
+        return rec;
+      }
+      if (shellIndex !== null && rec.shellIndex !== null && rec.shellIndex === shellIndex) {
+        return rec;
+      }
+      const prevClean = rec.summary.previewText.replace(/\.\.\.$/, '').trim();
+      if (
+        prevClean.length >= 16 &&
+        cleanNext.length >= prevClean.length &&
+        cleanNext.startsWith(prevClean.slice(0, Math.min(48, prevClean.length)))
+      ) {
+        return rec;
+      }
+    }
+    return null;
+  }
+
+  private removeFromOrderedIds(id: string): void {
+    const idx = this.orderedIds.indexOf(id);
+    if (idx !== -1) {
+      this.orderedIds.splice(idx, 1);
+    }
+  }
+
+  private renameCachedId(oldId: string, newId: string): void {
+    const rec = this.cache.get(oldId);
+    if (rec) {
+      this.cache.delete(oldId);
+      this.cache.set(newId, { ...rec, id: newId });
+    }
+    const existingNewIdx = this.orderedIds.indexOf(newId);
+    const oldIdx = this.orderedIds.indexOf(oldId);
+    if (oldIdx !== -1) {
+      if (existingNewIdx !== -1) {
+        this.orderedIds.splice(oldIdx, 1);
+      } else {
+        this.orderedIds[oldIdx] = newId;
+      }
+    }
+  }
+
+  /**
+   * Merges a live DOM-ordered window of message IDs into `this.orderedIds` using
+   * anchor-spliced topological merging:
+   * - Simultaneously mounted DOM nodes define an indisputable partial order.
+   * - Overlapping anchors pin newly mounted messages strictly before, between, or after
+   *   already-known messages (handling both bottom-to-top and top-to-bottom scrolling cleanly).
+   * - Disjoint jumps (0 overlapping anchors) insert the cohesive block using turnNumber,
+   *   shellIndex, or normalized scrollFraction, then self-correct once bridging turns mount.
+   */
+  private mergeMountedWindowIntoOrder(windowIds: string[]): void {
+    const dedupedWindow: string[] = [];
+    const windowSet = new Set<string>();
+    for (const id of windowIds) {
+      if (!windowSet.has(id) && this.cache.has(id)) {
+        windowSet.add(id);
+        dedupedWindow.push(id);
+      }
+    }
+    if (dedupedWindow.length === 0) return;
+
+    // Remove any IDs that were pruned from cache
+    this.orderedIds = this.orderedIds.filter((id) => this.cache.has(id));
+
+    if (this.orderedIds.length === 0) {
+      this.orderedIds = [...dedupedWindow];
+      this.enforceStructuralInvariants();
+      return;
+    }
+
+    // Step 1: Enforce indisputable live DOM order among anchors already present in orderedIds.
+    // If two simultaneously mounted DOM nodes were previously inverted (e.g. from a disjoint jump),
+    // permute only those anchor slots in orderedIds to match their exact live DOM order.
+    const existingInWindow = dedupedWindow.filter((id) => this.orderedIds.includes(id));
+    if (existingInWindow.length >= 2) {
+      const slotIndices = existingInWindow
+        .map((id) => this.orderedIds.indexOf(id))
+        .sort((a, b) => a - b);
+      for (let i = 0; i < slotIndices.length; i++) {
+        this.orderedIds[slotIndices[i]] = existingInWindow[i];
+      }
+    }
+
+    // Step 2: Locate anchor indices inside dedupedWindow
+    const anchorWindowIndices: number[] = [];
+    for (let i = 0; i < dedupedWindow.length; i++) {
+      if (this.orderedIds.includes(dedupedWindow[i])) {
+        anchorWindowIndices.push(i);
+      }
+    }
+
+    if (anchorWindowIndices.length === 0) {
+      // Disjoint window (no overlap with cached turns, e.g., user jumped via scrollbar thumb).
+      // Insert as one cohesive block at the best structural/positional boundary.
+      const insertAt = this.findDisjointBlockInsertionIndex(dedupedWindow);
+      this.orderedIds.splice(insertAt, 0, ...dedupedWindow);
+      this.enforceStructuralInvariants();
+      return;
+    }
+
+    // Step 3A: Insert newly discovered IDs BEFORE the first anchor in the window
+    const firstAnchorWinIdx = anchorWindowIndices[0];
+    if (firstAnchorWinIdx > 0) {
+      const leadingNew = dedupedWindow.slice(0, firstAnchorWinIdx);
+      const firstAnchorId = dedupedWindow[firstAnchorWinIdx];
+      const anchorOrdIdx = this.orderedIds.indexOf(firstAnchorId);
+      const insertAt = this.refineLeadingInsertionIndex(anchorOrdIdx, leadingNew);
+      this.orderedIds.splice(insertAt, 0, ...leadingNew);
+    }
+
+    // Step 3B: Insert newly discovered IDs BETWEEN consecutive anchors in the window
+    for (let a = 0; a < anchorWindowIndices.length - 1; a++) {
+      const startWin = anchorWindowIndices[a];
+      const endWin = anchorWindowIndices[a + 1];
+      if (endWin - startWin <= 1) continue;
+
+      const betweenNew = dedupedWindow.slice(startWin + 1, endWin);
+      const leftAnchorId = dedupedWindow[startWin];
+      const rightAnchorId = dedupedWindow[endWin];
+      const leftOrdIdx = this.orderedIds.indexOf(leftAnchorId);
+      const rightOrdIdx = this.orderedIds.indexOf(rightAnchorId);
+
+      if (leftOrdIdx !== -1 && rightOrdIdx !== -1 && leftOrdIdx < rightOrdIdx) {
+        const insertAt = this.refineBetweenInsertionIndex(leftOrdIdx, rightOrdIdx, betweenNew);
+        this.orderedIds.splice(insertAt, 0, ...betweenNew);
+      } else if (leftOrdIdx !== -1) {
+        this.orderedIds.splice(leftOrdIdx + 1, 0, ...betweenNew);
+      }
+    }
+
+    // Step 3C: Insert newly discovered IDs AFTER the last anchor in the window
+    const lastAnchorWinIdx = anchorWindowIndices[anchorWindowIndices.length - 1];
+    if (lastAnchorWinIdx < dedupedWindow.length - 1) {
+      const trailingNew = dedupedWindow.slice(lastAnchorWinIdx + 1);
+      const lastAnchorId = dedupedWindow[lastAnchorWinIdx];
+      const anchorOrdIdx = this.orderedIds.indexOf(lastAnchorId);
+      const insertAt = this.refineTrailingInsertionIndex(anchorOrdIdx, trailingNew);
+      this.orderedIds.splice(insertAt, 0, ...trailingNew);
+    }
+
+    this.enforceStructuralInvariants();
+  }
+
+  /**
+   * When inserting leading new messages before `anchorOrdIdx`, keep them right before the anchor
+   * unless earlier cached records exist with a strictly greater turnNumber/shellIndex.
+   */
+  private refineLeadingInsertionIndex(anchorOrdIdx: number, leadingNew: string[]): number {
+    let pos = anchorOrdIdx;
+    const firstNewRec = this.cache.get(leadingNew[0]);
+    if (!firstNewRec) return pos;
+
+    while (pos > 0) {
+      const prevRec = this.cache.get(this.orderedIds[pos - 1]);
+      if (!prevRec) break;
+      const cmp = this.compareStructuralCoordinate(firstNewRec, prevRec);
+      if (cmp !== null && cmp < 0) {
+        pos -= 1;
+      } else {
+        break;
+      }
+    }
+    return pos;
+  }
+
+  /**
+   * When inserting trailing new messages after `anchorOrdIdx`, place them right after the anchor
+   * (or past any existing cached messages that have a strictly smaller turnNumber/shellIndex).
+   */
+  private refineTrailingInsertionIndex(anchorOrdIdx: number, trailingNew: string[]): number {
+    let pos = anchorOrdIdx + 1;
+    const lastNewRec = this.cache.get(trailingNew[trailingNew.length - 1]);
+    if (!lastNewRec) return pos;
+
+    while (pos < this.orderedIds.length) {
+      const nextRec = this.cache.get(this.orderedIds[pos]);
+      if (!nextRec) break;
+      const cmp = this.compareStructuralCoordinate(lastNewRec, nextRec);
+      if (cmp !== null && cmp > 0) {
+        pos += 1;
+      } else {
+        break;
+      }
+    }
+    return pos;
+  }
+
+  /**
+   * When inserting new messages between `leftOrdIdx` and `rightOrdIdx`, honor any structural
+   * coordinates of unmounted records already sitting in that gap.
+   */
+  private refineBetweenInsertionIndex(
+    leftOrdIdx: number,
+    rightOrdIdx: number,
+    betweenNew: string[]
+  ): number {
+    if (rightOrdIdx === leftOrdIdx + 1) return rightOrdIdx;
+    const firstNewRec = this.cache.get(betweenNew[0]);
+    if (!firstNewRec) return leftOrdIdx + 1;
+
+    for (let pos = leftOrdIdx + 1; pos < rightOrdIdx; pos++) {
+      const existingRec = this.cache.get(this.orderedIds[pos]);
+      if (!existingRec) continue;
+      const cmp = this.compareStructuralCoordinate(firstNewRec, existingRec);
+      if (cmp !== null && cmp < 0) {
+        return pos;
+      }
+    }
+    return rightOrdIdx;
+  }
+
+  private findDisjointBlockInsertionIndex(blockIds: string[]): number {
+    const blockRecords = blockIds
+      .map((id) => this.cache.get(id))
+      .filter((r): r is CachedTurnRecord => Boolean(r));
+    if (blockRecords.length === 0) return this.orderedIds.length;
+
+    const firstBlock = blockRecords[0];
+    const lastBlock = blockRecords[blockRecords.length - 1];
+
+    // 1. Compare by explicit turnNumber or shellIndex against existing records
+    for (let i = 0; i < this.orderedIds.length; i++) {
+      const existing = this.cache.get(this.orderedIds[i]);
+      if (!existing) continue;
+      const cmp = this.compareStructuralCoordinate(lastBlock, existing);
+      if (cmp !== null && cmp < 0) {
+        return i;
+      }
+    }
+
+    // 2. Fallback to normalized scrollFraction (0 = top of chat, 1 = bottom of chat)
+    if (firstBlock.scrollFraction !== null) {
+      const blockMidFraction =
+        lastBlock.scrollFraction !== null
+          ? (firstBlock.scrollFraction + lastBlock.scrollFraction) / 2
+          : firstBlock.scrollFraction;
+
+      for (let i = 0; i < this.orderedIds.length; i++) {
+        const existing = this.cache.get(this.orderedIds[i]);
+        if (existing?.scrollFraction !== null && existing?.scrollFraction !== undefined) {
+          if (blockMidFraction + 0.02 < existing.scrollFraction) {
+            return i;
+          }
+        }
+      }
+    }
+
+    return this.orderedIds.length;
+  }
+
+  /**
+   * Compares two records strictly by authoritative non-pixel structural coordinates
+   * (`turnNumber`, `shellIndex`, and `roleSubOrder` within the same turn/shell).
+   * Returns null if neither coordinate is shared by both records.
+   */
+  private compareStructuralCoordinate(a: CachedTurnRecord, b: CachedTurnRecord): number | null {
+    if (a.turnNumber !== null && b.turnNumber !== null) {
+      if (a.turnNumber !== b.turnNumber) return a.turnNumber - b.turnNumber;
+      const roleDiff = roleSubOrder(a.role) - roleSubOrder(b.role);
+      if (roleDiff !== 0) return roleDiff;
+    }
+    if (a.shellIndex !== null && b.shellIndex !== null) {
+      if (a.shellIndex !== b.shellIndex) return a.shellIndex - b.shellIndex;
+      const roleDiff = roleSubOrder(a.role) - roleSubOrder(b.role);
+      if (roleDiff !== 0) return roleDiff;
+    }
+    return null;
+  }
+
+  /**
+   * Enforces global monotonicity of explicit turnNumbers (and user-before-assistant within
+   * a composite turn) without ever breaking transitivity or scrambling unnumbered turns.
+   */
+  private enforceStructuralInvariants(): void {
+    if (this.orderedIds.length < 2) return;
+
+    // 1. If every cached record has an explicit turnNumber, apply a guaranteed-transitive stable sort
+    const records = this.orderedIds
+      .map((id, idx) => ({ id, idx, rec: this.cache.get(id)! }))
+      .filter((entry) => Boolean(entry.rec));
+
+    if (records.every((r) => r.rec.turnNumber !== null)) {
+      records.sort((a, b) => {
+        const tnDiff = a.rec.turnNumber! - b.rec.turnNumber!;
+        if (tnDiff !== 0) return tnDiff;
+        const roleDiff = roleSubOrder(a.rec.role) - roleSubOrder(b.rec.role);
+        if (roleDiff !== 0) return roleDiff;
+        return a.idx - b.idx;
+      });
+      this.orderedIds = records.map((r) => r.id);
+      return;
+    }
+
+    // 2. Partial-turnNumber / shellIndex case: stably sort ONLY the subset of slots that carry
+    //    explicit turnNumbers among themselves so unnumbered turns remain anchored in place.
+    const numberedSlots = records.filter((r) => r.rec.turnNumber !== null);
+    if (numberedSlots.length >= 2) {
+      const slotPositions = numberedSlots.map((r) => r.idx).sort((a, b) => a - b);
+      const sortedNumbered = [...numberedSlots].sort((a, b) => {
+        const tnDiff = a.rec.turnNumber! - b.rec.turnNumber!;
+        if (tnDiff !== 0) return tnDiff;
+        const roleDiff = roleSubOrder(a.rec.role) - roleSubOrder(b.rec.role);
+        if (roleDiff !== 0) return roleDiff;
+        return a.idx - b.idx;
+      });
+      for (let i = 0; i < slotPositions.length; i++) {
+        this.orderedIds[slotPositions[i]] = sortedNumbered[i].id;
+      }
+    }
+
+    // 3. Also ensure any currently connected live DOM nodes are strictly in live compareDocumentPosition order
+    const connectedSlots: Array<{ pos: number; id: string; el: HTMLElement }> = [];
+    for (let i = 0; i < this.orderedIds.length; i++) {
+      const rec = this.cache.get(this.orderedIds[i]);
+      if (rec?.liveElement.isConnected) {
+        connectedSlots.push({ pos: i, id: rec.id, el: rec.liveElement });
+      }
+    }
+    if (connectedSlots.length >= 2) {
+      const positions = connectedSlots.map((s) => s.pos).sort((a, b) => a - b);
+      const sortedConnected = [...connectedSlots].sort((a, b) => {
+        if (a.el === b.el) return 0;
+        const rel = a.el.compareDocumentPosition(b.el);
+        if (rel & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+        if (rel & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+        return a.pos - b.pos;
+      });
+      for (let i = 0; i < positions.length; i++) {
+        this.orderedIds[positions[i]] = sortedConnected[i].id;
+      }
+    }
   }
 
   private isLikelyVirtualizedThread(
@@ -256,9 +763,7 @@ export class ConversationHydrator {
     if (scrollContainer && scrollContainer.scrollHeight > scrollContainer.clientHeight + 120) {
       return true;
     }
-    const totalShells = root.querySelectorAll(
-      '[data-virtualized-turn], [data-turn-key], [data-testid*="conversation-turn" i]'
-    ).length;
+    const totalShells = root.querySelectorAll(TURN_SHELL_SELECTOR).length;
     if (totalShells > mountedCount) {
       return true;
     }
@@ -330,19 +835,8 @@ export class ConversationHydrator {
       return true;
     }
 
-    const virtualizedTurns = root.querySelectorAll<HTMLElement>(
-      '[data-virtualized-turn], [data-turn-key]'
-    );
-    if (virtualizedTurns.length > 0) {
-      const hasUnmountedTurn = Array.from(virtualizedTurns).some(
-        (shell) =>
-          !shell.querySelector(
-            '[data-chatgpt-search-unit-key], [data-content-search-unit-key], [data-chatgpt-assistant-response], [data-accepted-prompt-id], [data-user-message-bubble="true"]'
-          )
-      );
-      if (hasUnmountedTurn) {
-        return true;
-      }
+    if (this.hasUnmountedTurnShells(root)) {
+      return true;
     }
 
     const scrollContainer = this.findScrollContainer(root, adapted[0]?.element ?? null);
@@ -356,24 +850,241 @@ export class ConversationHydrator {
     return false;
   }
 
-  public getCachedIdentitySnapshot(): { elements: WeakSet<HTMLElement>; ids: Set<string> } {
+  public getCachedIdentitySnapshot(): {
+    elements: WeakSet<HTMLElement>;
+    elementTexts: WeakMap<HTMLElement, string>;
+    ids: Set<string>;
+  } {
     const elements = new WeakSet<HTMLElement>();
+    const elementTexts = new WeakMap<HTMLElement, string>();
     const ids = new Set<string>();
     for (const rec of this.cache.values()) {
       elements.add(rec.liveElement);
-      // Only exclude specific non-generic IDs (UUIDs / search-unit keys), not generic positional msg-001
-      if (!/^msg-\d+$/.test(rec.id)) {
+      elementTexts.set(rec.liveElement, normalizedNodeSignatureText(rec.liveElement));
+      // Only exclude genuine unique message UUIDs/keys — NEVER generic positional/reusable IDs
+      // like `conversation-turn-1` or `msg-001` that a brand-new conversation will immediately reuse!
+      if (!isReusableOrPositionalId(rec.id)) {
         ids.add(rec.id);
       }
     }
-    return { elements, ids };
+    return { elements, elementTexts, ids };
+  }
+
+  /**
+   * Checks whether the DOM currently shows signs that additional content (such as an assistant
+   * response below a user prompt, lazy-loaded virtualized shells, or an active streaming/loading
+   * indicator) is still pending mount or layout expansion.
+   */
+  public hasPendingDynamicContent(root: ParentNode): boolean {
+    if (this.hasUnmountedTurnShells(root)) {
+      return true;
+    }
+
+    const threadScope = root.querySelector('main, [role="main"], #thread') ?? root;
+    if (threadScope.querySelector(PENDING_ACTIVITY_SELECTOR)) {
+      return true;
+    }
+
+    // If the very last discovered message is a user prompt (no assistant response yet),
+    // ChatGPT may still be hydrating or streaming the following assistant response.
+    const ordered = this.getOrderedRecords();
+    const last = ordered[ordered.length - 1];
+    if (last && last.role === 'user') {
+      return true;
+    }
+
+    return false;
+  }
+
+  private hasUnmountedTurnShells(root: ParentNode): boolean {
+    const shells = root.querySelectorAll<HTMLElement>(
+      '[data-virtualized-turn], [data-turn-key], [data-testid*="conversation-turn" i]'
+    );
+    if (shells.length === 0) return false;
+    return Array.from(shells).some(
+      (shell) =>
+        !shell.closest('nav, [data-chatgpt-chrome]') &&
+        !shell.querySelector(MOUNTED_TURN_CONTENT_SELECTOR)
+    );
+  }
+
+  /**
+   * Event-driven boundary waiter used when scrolling reaches the current bottom of a
+   * dynamically growing conversation. Observes DOM mutations and container resizes, performs
+   * a gentle sentinel nudge if needed, and resolves IMMEDIATELY as soon as more content or
+   * height appears so scrolling continues uninterrupted.
+   */
+  public async waitForDynamicContentGrowth(
+    options: DynamicGrowthWaitOptions
+  ): Promise<DynamicGrowthResult> {
+    const {
+      root,
+      scrollContainer,
+      baseQuietMs = 1100,
+      pendingQuietMs = 4200,
+      maxWaitMs = 9000,
+      shouldAbort,
+      onHarvest,
+      getMessageSignature,
+      hasPendingHint,
+    } = options;
+
+    if (shouldAbort?.()) {
+      return { grew: false, aborted: true, reason: 'aborted' };
+    }
+
+    const getViewportH = () => Math.max(240, scrollContainer.clientHeight);
+    const getMaxScroll = () => Math.max(0, scrollContainer.scrollHeight - getViewportH());
+
+    const startScrollHeight = scrollContainer.scrollHeight;
+    const startMaxScroll = getMaxScroll();
+    const startSig = getMessageSignature?.() ?? { count: 0, totalWords: 0, lastPreview: '' };
+
+    const checkGrowth = (): DynamicGrowthResult | null => {
+      if (shouldAbort?.()) {
+        return { grew: false, aborted: true, reason: 'aborted' };
+      }
+
+      onHarvest?.();
+
+      const currScrollHeight = scrollContainer.scrollHeight;
+      const currMaxScroll = getMaxScroll();
+
+      if (currScrollHeight > startScrollHeight + 6) {
+        return { grew: true, aborted: false, reason: 'height' };
+      }
+      if (currMaxScroll > startMaxScroll + 6 || scrollContainer.scrollTop < currMaxScroll - 10) {
+        return { grew: true, aborted: false, reason: 'scroll-room' };
+      }
+
+      if (getMessageSignature) {
+        const currSig = getMessageSignature();
+        if (
+          currSig.count > startSig.count ||
+          currSig.totalWords > startSig.totalWords ||
+          (currSig.lastPreview !== startSig.lastPreview && currSig.lastPreview.length > 0)
+        ) {
+          return { grew: true, aborted: false, reason: 'messages' };
+        }
+      }
+
+      return null;
+    };
+
+    const immediate = checkGrowth();
+    if (immediate) return immediate;
+
+    return new Promise<DynamicGrowthResult>((resolve) => {
+      let settled = false;
+      let lastActivityAt = Date.now();
+      const startedAt = lastActivityAt;
+      let didBoundaryNudge = false;
+      let mutationObserver: MutationObserver | null = null;
+      let resizeObserver: ResizeObserver | null = null;
+      let pollTimer: number | null = null;
+
+      const finish = (result: DynamicGrowthResult) => {
+        if (settled) return;
+        settled = true;
+        mutationObserver?.disconnect();
+        resizeObserver?.disconnect();
+        if (pollTimer !== null) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        resolve(result);
+      };
+
+      const evaluate = (fromObserver: boolean) => {
+        if (settled) return;
+        const growth = checkGrowth();
+        if (growth) {
+          finish(growth);
+          return;
+        }
+
+        const now = Date.now();
+        if (fromObserver) {
+          lastActivityAt = now;
+          return;
+        }
+
+        const elapsed = now - startedAt;
+        const quietElapsed = now - lastActivityAt;
+
+        // After ~360ms of quiet at the bottom, perform one gentle boundary nudge
+        // (up 64px -> back to bottom) to re-trigger lazy virtualizer / IntersectionObserver sentinels.
+        if (!didBoundaryNudge && quietElapsed >= 360) {
+          didBoundaryNudge = true;
+          const currentMax = getMaxScroll();
+          if (currentMax > 80) {
+            this.scrollContainerTo(scrollContainer, Math.max(0, currentMax - 64));
+            setTimeout(() => {
+              if (settled || shouldAbort?.()) return;
+              const updatedMax = getMaxScroll();
+              this.scrollContainerTo(scrollContainer, updatedMax);
+              const postNudge = checkGrowth();
+              if (postNudge) finish(postNudge);
+            }, 60);
+          }
+          return;
+        }
+
+        const pending = hasPendingHint ? hasPendingHint() : this.hasPendingDynamicContent(root);
+        const quietBudget = pending ? pendingQuietMs : baseQuietMs;
+
+        if (quietElapsed >= quietBudget || elapsed >= maxWaitMs) {
+          finish({ grew: false, aborted: false, reason: 'quiet' });
+        }
+      };
+
+      // Observe DOM mutations on thread root or scrollContainer so appearing responses wake us instantly
+      if (typeof MutationObserver !== 'undefined') {
+        try {
+          const observeTarget =
+            (root.querySelector('main, [role="main"], #thread') as Node | null) ??
+            (scrollContainer.isConnected ? scrollContainer : root);
+          mutationObserver = new MutationObserver(() => {
+            evaluate(true);
+          });
+          mutationObserver.observe(observeTarget, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+          });
+        } catch {
+          mutationObserver = null;
+        }
+      }
+
+      // Observe height/size changes directly on scrollContainer and its primary content child
+      if (typeof ResizeObserver !== 'undefined') {
+        try {
+          resizeObserver = new ResizeObserver(() => {
+            evaluate(true);
+          });
+          resizeObserver.observe(scrollContainer);
+          const firstChild = scrollContainer.firstElementChild;
+          if (firstChild instanceof HTMLElement) {
+            resizeObserver.observe(firstChild);
+          }
+        } catch {
+          resizeObserver = null;
+        }
+      }
+
+      pollTimer = window.setInterval(() => {
+        evaluate(false);
+      }, 120);
+    });
   }
 
   /**
    * Performs a bounded, non-destructive top-to-bottom hydration sweep across the conversation's
    * scroll container so ChatGPT's React virtualizer mounts all historical turns and triggers
-   * lazy image loading, waits for dynamic end-of-content growth to settle, then restores the
-   * user's original scroll position (unless interrupted by manual user scrolling).
+   * lazy image loading, waits cleanly through dynamically loading assistant responses until
+   * the true end of content settles, then restores the user's original scroll position
+   * (unless interrupted by manual user scrolling).
    */
   public async hydrateFullConversation(
     root: ParentNode,
@@ -398,26 +1109,46 @@ export class ConversationHydrator {
     const myGeneration = this.sweepGeneration;
     const isStale = () => myGeneration !== this.sweepGeneration;
 
-    const stepDelayMs = options.stepDelayMs ?? 140;
-    const maxSteps = options.maxSteps ?? 450;
-    const maxDurationMs = options.maxDurationMs ?? 30_000;
-    const deadline = Date.now() + maxDurationMs;
+    const stepDelayMs = options.stepDelayMs ?? 125;
+    const maxSteps = options.maxSteps ?? 1200;
+    const maxDurationMs = options.maxDurationMs ?? 90_000;
+    const bottomQuietMs = options.bottomQuietMs ?? 1100;
+    const pendingQuietMs = options.pendingQuietMs ?? 4200;
+    const hardDeadline = Date.now() + maxDurationMs;
+
+    const getSummarySignature = () => {
+      const ordered = this.getOrderedRecords();
+      let totalWords = 0;
+      for (const rec of ordered) {
+        totalWords += rec.summary.wordCount;
+      }
+      const last = ordered[ordered.length - 1];
+      return {
+        count: ordered.length,
+        totalWords,
+        lastPreview: last?.summary.previewText ?? '',
+      };
+    };
 
     const runSweep = async (): Promise<DetectedMessageSummary[]> => {
       if (isStale()) return [];
       const initial = this.harvestCurrentDom(root, conversationKey);
-      let firstAdapted = this.adapter.getMessageNodes(root)[0] ?? null;
-      let scrollContainer = this.findScrollContainer(root, firstAdapted?.element ?? null);
 
-      // On forced refresh, if layout hasn't settled yet, yield one frame and re-resolve scroller
+      const resolveActiveScroller = (): HTMLElement | null => {
+        const currentAdapted = this.adapter.getMessageNodes(root);
+        return this.findScrollContainer(root, currentAdapted[0]?.element ?? null);
+      };
+
+      let scrollContainer = resolveActiveScroller();
+
+      // On forced refresh, if layout hasn't settled yet, yield briefly and re-resolve scroller
       if (
         options.force &&
         (!scrollContainer || scrollContainer.scrollHeight <= scrollContainer.clientHeight + 24)
       ) {
-        await this.waitForPaint(120);
+        await this.waitForPaint(140);
         if (isStale()) return [];
-        firstAdapted = this.adapter.getMessageNodes(root)[0] ?? null;
-        scrollContainer = this.findScrollContainer(root, firstAdapted?.element ?? null);
+        scrollContainer = resolveActiveScroller();
       }
 
       if (!scrollContainer || scrollContainer.scrollHeight <= scrollContainer.clientHeight + 24) {
@@ -433,6 +1164,15 @@ export class ConversationHydrator {
       const originalScrollBehavior = scrollContainer.style.scrollBehavior;
       let userInterrupted = false;
       let reachedEnd = false;
+      let lastEmittedCount = this.cache.size;
+
+      const emitIncrementalProgressIfNeeded = () => {
+        if (!options.onProgressSnapshot) return;
+        if (this.cache.size !== lastEmittedCount) {
+          lastEmittedCount = this.cache.size;
+          options.onProgressSnapshot(this.getOrderedSummaries());
+        }
+      };
 
       const onUserScrollInput = () => {
         userInterrupted = true;
@@ -458,7 +1198,10 @@ export class ConversationHydrator {
         interruptTarget.addEventListener('wheel', onUserScrollInput, { passive: true, capture: true });
         interruptTarget.addEventListener('touchstart', onUserScrollInput, { passive: true, capture: true });
         interruptTarget.addEventListener('pointerdown', onUserScrollInput, { passive: true, capture: true });
-        interruptTarget.addEventListener('keydown', onUserKeyDown as EventListener, { passive: true, capture: true });
+        interruptTarget.addEventListener('keydown', onUserKeyDown as EventListener, {
+          passive: true,
+          capture: true,
+        });
       }
 
       try {
@@ -470,14 +1213,21 @@ export class ConversationHydrator {
         if (isStale() || userInterrupted) return this.getOrderedSummaries();
         this.promoteLazyImages(root);
         this.harvestCurrentDom(root, conversationKey);
+        emitIncrementalProgressIfNeeded();
 
         let topRetries = 0;
         let topStableChecks = 0;
         let prevHeight = scrollContainer.scrollHeight;
         let prevCount = this.cache.size;
 
-        while (topRetries < 12 && Date.now() < deadline) {
+        while (topRetries < 15 && Date.now() < hardDeadline) {
           if (isStale() || userInterrupted) return this.getOrderedSummaries();
+          if (!scrollContainer.isConnected) {
+            const replacement = resolveActiveScroller();
+            if (!replacement) break;
+            scrollContainer = replacement;
+            scrollContainer.style.scrollBehavior = 'auto';
+          }
           if (scrollContainer.scrollTop > 4) {
             this.scrollContainerTo(scrollContainer, 0);
           }
@@ -486,6 +1236,7 @@ export class ConversationHydrator {
 
           this.promoteLazyImages(root);
           this.harvestCurrentDom(root, conversationKey);
+          emitIncrementalProgressIfNeeded();
 
           const nextHeight = scrollContainer.scrollHeight;
           const nextCount = this.cache.size;
@@ -504,73 +1255,97 @@ export class ConversationHydrator {
         }
 
         // Phase 2: Step steadily from top to the actual dynamically settled end of content.
-        // Re-reads clientHeight and scrollHeight every step and requires consecutive stable
-        // checks at the bottom before concluding all dynamically loaded turns are captured.
-        let cursor = scrollContainer.scrollTop;
+        // Syncs cursor to actual scrollTop every step (preventing stale-cursor skips),
+        // re-validates scroller connection, and uses event-driven dynamic growth waiting
+        // whenever hitting a loading boundary so newly arriving assistant responses continue scrolling.
         let steps = 0;
-        let bottomStableChecks = 0;
-        const settleDelayMs = Math.max(180, stepDelayMs);
+        let stuckAtSameTopCount = 0;
 
-        while (steps < maxSteps && Date.now() < deadline) {
+        while (steps < maxSteps && Date.now() < hardDeadline) {
           if (isStale() || userInterrupted) return this.getOrderedSummaries();
 
-          const viewportHeight = Math.max(320, scrollContainer.clientHeight);
-          const stepPx = Math.max(240, Math.floor(viewportHeight * 0.72));
-          const maxScrollBefore = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
-          const countBefore = this.cache.size;
+          if (!scrollContainer.isConnected) {
+            const replacement = resolveActiveScroller();
+            if (!replacement) break;
+            scrollContainer = replacement;
+            scrollContainer.style.scrollBehavior = 'auto';
+          }
 
-          const baseTop = Math.max(cursor, scrollContainer.scrollTop);
-          cursor = Math.min(baseTop + stepPx, maxScrollBefore);
-          this.scrollContainerTo(scrollContainer, cursor);
+          const viewportHeight = Math.max(240, scrollContainer.clientHeight);
+          const stepPx = Math.max(220, Math.floor(viewportHeight * 0.72));
+          const currentTop = scrollContainer.scrollTop;
+          const maxScrollBefore = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
+          const sigBefore = getSummarySignature();
+
+          // Always derive next target from ACTUAL current scrollTop (never a drifted cursor)
+          const targetTop = Math.min(currentTop + stepPx, maxScrollBefore);
+          this.scrollContainerTo(scrollContainer, targetTop);
           await this.waitForPaint(stepDelayMs);
           if (isStale() || userInterrupted) return this.getOrderedSummaries();
 
           this.promoteLazyImages(root);
           this.harvestCurrentDom(root, conversationKey);
+          emitIncrementalProgressIfNeeded();
 
-          const refreshedViewport = Math.max(320, scrollContainer.clientHeight);
+          const refreshedViewport = Math.max(240, scrollContainer.clientHeight);
           const refreshedMax = Math.max(0, scrollContainer.scrollHeight - refreshedViewport);
           const actualTop = scrollContainer.scrollTop;
-          const countAfter = this.cache.size;
+          const sigAfter = getSummarySignature();
 
-          const atBottom = actualTop >= refreshedMax - 8 || cursor >= refreshedMax - 8;
-          const contentExpanded = refreshedMax > maxScrollBefore + 8 || countAfter > countBefore;
+          const contentExpanded =
+            refreshedMax > maxScrollBefore + 6 ||
+            sigAfter.count > sigBefore.count ||
+            sigAfter.totalWords > sigBefore.totalWords;
 
-          if (atBottom) {
+          const didMove = Math.abs(actualTop - currentTop) > 2;
+          if (!didMove && !contentExpanded) {
+            stuckAtSameTopCount += 1;
+          } else {
+            stuckAtSameTopCount = 0;
+          }
+
+          // Only consider ourselves at the current boundary based on ACTUAL scrollTop (or inability to scroll further)
+          const atCurrentBottom = actualTop >= refreshedMax - 8 || stuckAtSameTopCount >= 2;
+
+          if (atCurrentBottom) {
             if (contentExpanded) {
-              // More dynamic content just loaded at the end — keep scrolling down!
-              bottomStableChecks = 0;
-              cursor = actualTop;
+              // Dynamic content already grew during this step — immediately keep stepping down!
+              stuckAtSameTopCount = 0;
             } else {
-              // Perform a deliberate bottom-settle check in case async content arrives shortly after hitting bottom
-              this.scrollContainerTo(scrollContainer, refreshedMax);
-              await this.waitForPaint(settleDelayMs);
-              if (isStale() || userInterrupted) return this.getOrderedSummaries();
+              // Ensure we're flush at the current bottom before waiting for dynamic responses/chunks
+              if (actualTop < refreshedMax - 2) {
+                this.scrollContainerTo(scrollContainer, refreshedMax);
+              }
 
-              this.promoteLazyImages(root);
-              this.harvestCurrentDom(root, conversationKey);
+              const remainingBudget = Math.max(400, hardDeadline - Date.now());
+              const waitResult = await this.waitForDynamicContentGrowth({
+                root,
+                scrollContainer,
+                baseQuietMs: Math.min(bottomQuietMs, remainingBudget),
+                pendingQuietMs: Math.min(pendingQuietMs, remainingBudget),
+                maxWaitMs: Math.min(Math.max(pendingQuietMs * 2, 6000), remainingBudget),
+                shouldAbort: () => isStale() || userInterrupted,
+                onHarvest: () => {
+                  this.promoteLazyImages(root);
+                  this.harvestCurrentDom(root, conversationKey);
+                  emitIncrementalProgressIfNeeded();
+                },
+                getMessageSignature: getSummarySignature,
+                hasPendingHint: () => this.hasPendingDynamicContent(root),
+              });
 
-              const settledMax = Math.max(
-                0,
-                scrollContainer.scrollHeight - Math.max(320, scrollContainer.clientHeight)
-              );
-              if (
-                settledMax > refreshedMax + 8 ||
-                this.cache.size > countAfter ||
-                scrollContainer.scrollTop < settledMax - 8
-              ) {
-                bottomStableChecks = 0;
-                cursor = scrollContainer.scrollTop;
+              if (waitResult.aborted || isStale() || userInterrupted) {
+                return this.getOrderedSummaries();
+              }
+
+              if (waitResult.grew) {
+                // New assistant response or lazy chunk arrived! Reset stuck counter and keep scrolling!
+                stuckAtSameTopCount = 0;
               } else {
-                bottomStableChecks += 1;
-                if (bottomStableChecks >= 2) {
-                  reachedEnd = true;
-                  break;
-                }
+                reachedEnd = true;
+                break;
               }
             }
-          } else {
-            bottomStableChecks = 0;
           }
 
           steps += 1;
@@ -584,12 +1359,16 @@ export class ConversationHydrator {
           interruptTarget.removeEventListener('wheel', onUserScrollInput, { capture: true });
           interruptTarget.removeEventListener('touchstart', onUserScrollInput, { capture: true });
           interruptTarget.removeEventListener('pointerdown', onUserScrollInput, { capture: true });
-          interruptTarget.removeEventListener('keydown', onUserKeyDown as EventListener, { capture: true });
+          interruptTarget.removeEventListener('keydown', onUserKeyDown as EventListener, {
+            capture: true,
+          });
         }
         if (!isStale() && !userInterrupted && scrollContainer.isConnected) {
           this.scrollContainerTo(scrollContainer, originalScrollTop);
         }
-        scrollContainer.style.scrollBehavior = originalScrollBehavior;
+        if (scrollContainer.isConnected) {
+          scrollContainer.style.scrollBehavior = originalScrollBehavior;
+        }
       }
 
       if (isStale()) return [];
@@ -695,9 +1474,6 @@ export class ConversationHydrator {
 
     // 3. Fallback to document.scrollingElement only if it actually scrolls
     if (typeof document !== 'undefined' && document.scrollingElement instanceof HTMLElement) {
-      if (document.scrollingElement.scrollHeight > document.scrollingElement.clientHeight + 16) {
-        return document.scrollingElement;
-      }
       return document.scrollingElement;
     }
     return null;
@@ -724,18 +1500,25 @@ export class ConversationHydrator {
   }
 
   private getOrderedRecords(): CachedTurnRecord[] {
-    return Array.from(this.cache.values()).sort((a, b) => {
-      if (a.turnNumber !== null && b.turnNumber !== null && a.turnNumber !== b.turnNumber) {
-        return a.turnNumber - b.turnNumber;
+    const ordered: CachedTurnRecord[] = [];
+    const seen = new Set<string>();
+
+    for (const id of this.orderedIds) {
+      const rec = this.cache.get(id);
+      if (rec && !seen.has(id)) {
+        seen.add(id);
+        ordered.push(rec);
       }
-      if (
-        a.verticalOffset !== null &&
-        b.verticalOffset !== null &&
-        Math.abs(a.verticalOffset - b.verticalOffset) > 4
-      ) {
-        return a.verticalOffset - b.verticalOffset;
+    }
+
+    // Defensive safety: append any cached record not yet in orderedIds
+    for (const [id, rec] of this.cache.entries()) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        ordered.push(rec);
       }
-      return a.firstSeenOrder - b.firstSeenOrder;
-    });
+    }
+
+    return ordered;
   }
 }

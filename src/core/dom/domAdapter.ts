@@ -986,10 +986,16 @@ export class ChatGptDomAdapter {
   }
 
   public getTurnNumber(el: HTMLElement): number | null {
+    // 1. Prefer explicit conversation-turn-N testid on element or its enclosing turn wrapper
+    const selfTestId = el.getAttribute('data-testid');
+    const ancestorTestId = el
+      .closest<HTMLElement>('[data-testid*="conversation-turn" i]')
+      ?.getAttribute('data-testid');
     const testId =
-      el.getAttribute('data-testid') ??
-      el.closest<HTMLElement>('[data-testid*="conversation-turn" i]')?.getAttribute('data-testid') ??
+      (selfTestId && /conversation-turn-\d+/i.test(selfTestId) ? selfTestId : null) ??
+      ancestorTestId ??
       el.querySelector<HTMLElement>('[data-testid*="conversation-turn" i]')?.getAttribute('data-testid');
+
     if (testId) {
       const match = testId.match(/conversation-turn-(\d+)/i);
       if (match) {
@@ -998,22 +1004,23 @@ export class ChatGptDomAdapter {
       }
     }
 
-    const indexHolder =
+    // 2. Check explicit turn-level index attributes on element or turn-shell ancestors only
+    //    (never read arbitrary inner list-item `data-index` or `aria-posinset`)
+    const turnAttrHolder =
       el.hasAttribute('data-turn-index') ||
       el.hasAttribute('data-virtualized-index') ||
-      el.hasAttribute('data-index') ||
-      el.hasAttribute('aria-posinset')
+      ((el.hasAttribute('data-virtualized-turn') || el.hasAttribute('data-turn-key')) &&
+        el.hasAttribute('data-index'))
         ? el
         : el.closest<HTMLElement>(
-            '[data-turn-index], [data-virtualized-index], [data-virtualized-turn][data-index], [data-turn-key][data-index], [aria-posinset]'
+            '[data-turn-index], [data-virtualized-index], [data-virtualized-turn][data-index], [data-turn-key][data-index]'
           );
 
-    if (indexHolder) {
+    if (turnAttrHolder) {
       const rawIdx =
-        indexHolder.getAttribute('data-turn-index') ??
-        indexHolder.getAttribute('data-virtualized-index') ??
-        indexHolder.getAttribute('data-index') ??
-        indexHolder.getAttribute('aria-posinset');
+        turnAttrHolder.getAttribute('data-turn-index') ??
+        turnAttrHolder.getAttribute('data-virtualized-index') ??
+        turnAttrHolder.getAttribute('data-index');
       if (rawIdx !== null && /^\d+$/.test(rawIdx.trim())) {
         const parsed = parseInt(rawIdx.trim(), 10);
         if (!Number.isNaN(parsed)) return parsed;
