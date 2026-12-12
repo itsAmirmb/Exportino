@@ -42,6 +42,8 @@ export type ExtensionRequest =
   | {
       type: 'EXTRACT_AND_ORGANIZE';
       selectedMessageIds: string[];
+      expectedConversationId?: string;
+      expectedConversationUrl?: string;
       format: OutputFormatId;
       includeSourceLinks?: boolean;
       includeTableOfContents?: boolean;
@@ -49,6 +51,8 @@ export type ExtensionRequest =
   | {
       type: 'EXTRACT_FOR_COLLECTION';
       selectedMessageIds: string[];
+      expectedConversationId?: string;
+      expectedConversationUrl?: string;
     }
   | {
       type: 'FETCH_ASSET_BYTES';

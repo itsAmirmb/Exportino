@@ -322,7 +322,7 @@ function ChromeSidePanelApp() {
         return m ? `${id}:${m.wordCount}:${m.previewText.slice(0, 24)}` : id;
       })
       .join('|');
-    return `${conversationId}::${format}::${includeSourceLinks ? 1 : 0}::${includeTableOfContents ? 1 : 0}::${selSig}`;
+    return `${conversationId}::${lastRouteRef.current ?? ''}::${format}::${includeSourceLinks ? 1 : 0}::${includeTableOfContents ? 1 : 0}::${selSig}`;
   }, [conversationId, messages, selectedIds, format, includeSourceLinks, includeTableOfContents]);
 
   const mergedExportSignature = useMemo(() => {
@@ -464,6 +464,7 @@ function ChromeSidePanelApp() {
       if (conversationChanged || scan.messages.length === 0) {
         setSelectedIds([]);
         setCurrentPreviewResult(null);
+        currentPreviewSignatureRef.current = null;
         replaceCurrentPreviewUrls({});
       } else {
         const validIds = new Set(scan.messages.map((m) => m.id));
@@ -931,6 +932,8 @@ function ChromeSidePanelApp() {
       const res = await sendMessageWithAutoInject(tab, {
         type: 'EXTRACT_AND_ORGANIZE',
         selectedMessageIds: selectedIds,
+        expectedConversationId: conversationId,
+        expectedConversationUrl: lastRouteRef.current ?? undefined,
         format,
         includeSourceLinks,
         includeTableOfContents,
@@ -966,6 +969,7 @@ function ChromeSidePanelApp() {
       }
     }
   }, [
+    conversationId,
     selectedIds,
     format,
     includeSourceLinks,
@@ -1003,6 +1007,8 @@ function ChromeSidePanelApp() {
       const res = await sendMessageWithAutoInject(tab, {
         type: 'EXTRACT_FOR_COLLECTION',
         selectedMessageIds: selectedIds,
+        expectedConversationId: conversationId,
+        expectedConversationUrl: lastRouteRef.current ?? undefined,
       });
       if (!res || !res.ok) {
         throw new Error(res && !res.ok ? res.error : 'Failed to extract messages');
@@ -1067,6 +1073,8 @@ function ChromeSidePanelApp() {
         const res = await sendMessageWithAutoInject(tab, {
           type: 'EXTRACT_AND_ORGANIZE',
           selectedMessageIds: selectedIds,
+          expectedConversationId: conversationId,
+          expectedConversationUrl: lastRouteRef.current ?? undefined,
           format,
           includeSourceLinks,
           includeTableOfContents,

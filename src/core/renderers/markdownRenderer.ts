@@ -8,8 +8,14 @@ import type {
   TableBlockNode,
 } from '../model/documentModel';
 import { isSafeHttpUrl } from '../navigation/sourceLinks';
+import {
+  applyMarkdownRtl,
+  detectTextDirection,
+  isolateLtrRunsInRtl,
+  type TextDirection,
+} from './bidiUtils';
 import type { DocumentRenderer, RenderOptions, RenderedOutput } from './rendererInterface';
-import { buildDocumentToc } from './tocBuilder';
+import { buildDocumentToc, type DocumentToc } from './tocBuilder';
 
 export class MarkdownRenderer implements DocumentRenderer {
   public readonly format = 'markdown' as const;
@@ -24,25 +30,36 @@ export class MarkdownRenderer implements DocumentRenderer {
     const chunks: string[] = [];
 
     if (doc.title) {
-      chunks.push(`# ${doc.title}`);
+      const titleDir = detectTextDirection(doc.title);
+      const formattedTitle =
+        titleDir === 'rtl'
+          ? applyMarkdownRtl(isolateLtrRunsInRtl(doc.title), 'rtl')
+          : doc.title;
+      chunks.push(`# ${formattedTitle}`);
     }
 
     const toc = includeToc ? buildDocumentToc(doc) : null;
     if (toc && toc.entries.length > 0) {
       const tocLines = toc.entries.map((entry) => {
         const indent = '  '.repeat(entry.depth);
-        const slug = entry.title
-          .toLowerCase()
-          .replace(/[^a-z0-9\s-]/g, '')
-          .trim()
-          .replace(/\s+/g, '-');
-        return `${indent}- [${entry.number}. ${entry.title}](#${slug || entry.id})`;
+        const dir = detectTextDirection(entry.title);
+        const displayTitle =
+          dir === 'rtl' ? isolateLtrRunsInRtl(entry.title) : entry.title;
+        const safeLabel = escapeMarkdownLinkLabel(`${entry.number}. ${displayTitle}`);
+        const link = `[${safeLabel}](#${entry.id})`;
+        return `${indent}- ${applyMarkdownRtl(link, dir)}`;
       });
       chunks.push(`## Table of Contents\n\n${tocLines.join('\n')}`);
     }
 
     for (const section of doc.sections) {
-      const rendered = this.renderSection(section, assetBase, isMultiConv, includeSourceLinks);
+      const rendered = this.renderSection(
+        section,
+        assetBase,
+        isMultiConv,
+        includeSourceLinks,
+        toc
+      );
       if (rendered.trim()) {
         chunks.push(rendered);
       }
@@ -53,7 +70,10 @@ export class MarkdownRenderer implements DocumentRenderer {
         const titlePart = ref.title && ref.title !== ref.url ? `${ref.title} — ` : '';
         return `[^${ref.id}]: ${titlePart}${ref.url}`;
       });
-      chunks.push(`## References\n\n${refLines.join('\n')}`);
+      const refAnchor = toc?.referencesEntry
+        ? `<a id="${escapeHtmlAttr(toc.referencesEntry.id)}"></a>\n\n`
+        : '';
+      chunks.push(`${refAnchor}## References\n\n${refLines.join('\n')}`);
     }
 
     const content = `${chunks.join('\n\n').replace(/\n{3,}/g, '\n\n').trim()}\n`;
@@ -71,13 +91,26 @@ export class MarkdownRenderer implements DocumentRenderer {
     section: DocumentSection,
     assetBase: string,
     isMultiConv: boolean,
-    includeSourceLinks: boolean
+    includeSourceLinks: boolean,
+    toc: DocumentToc | null
   ): string {
     const parts: string[] = [];
+    const secTocEntry = toc?.sectionEntryMap.get(section.id);
 
     if (section.heading) {
       const hashes = '#'.repeat(Math.max(2, Math.min(6, section.level)));
-      parts.push(`${hashes} ${section.heading}`);
+      const dir = detectTextDirection(section.heading);
+      const formattedHeading =
+        dir === 'rtl'
+          ? applyMarkdownRtl(isolateLtrRunsInRtl(section.heading), 'rtl')
+          : section.heading;
+      if (secTocEntry) {
+        parts.push(`<a id="${escapeHtmlAttr(secTocEntry.id)}"></a>`);
+      }
+      parts.push(`${hashes} ${formattedHeading}`);
+    } else if (secTocEntry) {
+      // Fallback headingless section referenced by TOC: emit anchor directly before section content
+      parts.push(`<a id="${escapeHtmlAttr(secTocEntry.id)}"></a>`);
     }
 
     if (includeSourceLinks) {
@@ -87,15 +120,25 @@ export class MarkdownRenderer implements DocumentRenderer {
       }
     }
 
-    for (const block of section.blocks) {
+    section.blocks.forEach((block, blockIdx) => {
+      const blockTocEntry = toc?.blockHeadingEntryMap.get(`${section.id}::block-${blockIdx}`);
+      if (blockTocEntry) {
+        parts.push(`<a id="${escapeHtmlAttr(blockTocEntry.id)}"></a>`);
+      }
       const rendered = this.renderBlock(block, assetBase);
       if (rendered.trim()) {
         parts.push(rendered);
       }
-    }
+    });
 
     for (const sub of section.subsections) {
-      const renderedSub = this.renderSection(sub, assetBase, isMultiConv, includeSourceLinks);
+      const renderedSub = this.renderSection(
+        sub,
+        assetBase,
+        isMultiConv,
+        includeSourceLinks,
+        toc
+      );
       if (renderedSub.trim()) {
         parts.push(renderedSub);
       }
@@ -123,7 +166,7 @@ export class MarkdownRenderer implements DocumentRenderer {
         isMultiConv && ref.conversationTitle
           ? `${roleWord} — ${ref.conversationTitle} ↗`
           : `Original ${roleWord.toLowerCase()} ↗`;
-      const escapedLabel = baseLabel.replace(/[\[\]]/g, '\\$&');
+      const escapedLabel = escapeMarkdownLinkLabel(baseLabel);
       links.push(`[${escapedLabel}](${ref.deepLinkUrl})`);
     }
 
@@ -135,10 +178,16 @@ export class MarkdownRenderer implements DocumentRenderer {
     switch (block.type) {
       case 'heading': {
         const hashes = '#'.repeat(Math.max(2, Math.min(6, block.level)));
-        return `${indent}${hashes} ${this.renderInlines(block.children)}`;
+        const plain = extractInlinesPlainText(block.children);
+        const dir = detectTextDirection(plain);
+        const body = applyMarkdownRtl(this.renderInlines(block.children, dir), dir);
+        return `${indent}${hashes} ${body}`;
       }
       case 'paragraph': {
-        return `${indent}${this.renderInlines(block.children)}`;
+        const plain = extractInlinesPlainText(block.children);
+        const dir = detectTextDirection(plain);
+        const body = applyMarkdownRtl(this.renderInlines(block.children, dir), dir);
+        return `${indent}${body}`;
       }
       case 'horizontalRule': {
         return `${indent}---`;
@@ -161,7 +210,10 @@ export class MarkdownRenderer implements DocumentRenderer {
             const childIndent = `${indent}${' '.repeat(marker.length)}`;
             const renderedBlocks = item.blocks.map((child, childIdx) => {
               if (childIdx === 0 && child.type === 'paragraph') {
-                return `${indent}${marker}${this.renderInlines(child.children)}`;
+                const plain = extractInlinesPlainText(child.children);
+                const dir = detectTextDirection(plain);
+                const body = applyMarkdownRtl(this.renderInlines(child.children, dir), dir);
+                return `${indent}${marker}${body}`;
               }
               if (childIdx === 0) {
                 const raw = this.renderBlock(child, assetBase, '');
@@ -169,9 +221,6 @@ export class MarkdownRenderer implements DocumentRenderer {
                 return lines
                   .map((l, li) => (li === 0 ? `${indent}${marker}${l}` : `${childIndent}${l}`))
                   .join('\n');
-              }
-              if (child.type === 'list') {
-                return this.renderBlock(child, assetBase, childIndent);
               }
               return this.renderBlock(child, assetBase, childIndent);
             });
@@ -208,10 +257,18 @@ export class MarkdownRenderer implements DocumentRenderer {
           return `${indent}> [Image unavailable: ${block.alt} — ${reason}]`;
         }
         const imgPath = `${assetBase}${block.relativePath}`;
-        const altEscaped = block.alt.replace(/[\[\]]/g, '\\$&');
-        const imgMd = `${indent}![${altEscaped}](${imgPath})`;
+        const targetWidth = computeMarkdownImageWidth({
+          displayWidth: block.displayWidth,
+          naturalWidth: block.width,
+          naturalHeight: block.height,
+          isDiagramOrChart: false,
+        });
+        const imgMd = `${indent}<img src="${escapeHtmlAttr(imgPath)}" alt="${escapeHtmlAttr(block.alt)}" width="${targetWidth}" />`;
         if (block.caption && block.caption !== block.alt) {
-          return `${imgMd}\n${indent}*${block.caption}*`;
+          const capDir = detectTextDirection(block.caption);
+          const capText =
+            capDir === 'rtl' ? isolateLtrRunsInRtl(block.caption) : block.caption;
+          return `${imgMd}\n${indent}${applyMarkdownRtl(`*${capText}*`, capDir)}`;
         }
         return imgMd;
       }
@@ -222,29 +279,41 @@ export class MarkdownRenderer implements DocumentRenderer {
           parts.push(`${indent}${fence}mermaid\n${block.source}\n${indent}${fence}`);
           if (block.fallbackRelativePath) {
             const label = block.caption || 'Rendered diagram';
-            parts.push(`${indent}![${label}](${assetBase}${block.fallbackRelativePath})`);
+            parts.push(
+              `${indent}<img src="${escapeHtmlAttr(`${assetBase}${block.fallbackRelativePath}`)}" alt="${escapeHtmlAttr(label)}" width="620" />`
+            );
           }
         } else if (block.relativePath) {
           const label = block.caption || `${block.diagramType} diagram`;
-          parts.push(`${indent}![${label}](${assetBase}${block.relativePath})`);
+          parts.push(
+            `${indent}<img src="${escapeHtmlAttr(`${assetBase}${block.relativePath}`)}" alt="${escapeHtmlAttr(label)}" width="620" />`
+          );
         } else {
           parts.push(
             `${indent}> [Diagram unavailable: ${block.caption || block.diagramType} — ${block.warningMessage || 'source inaccessible'}]`
           );
         }
         if (block.caption && !block.fallbackRelativePath && block.source) {
-          parts.push(`${indent}*${block.caption}*`);
+          const capDir = detectTextDirection(block.caption);
+          const capText =
+            capDir === 'rtl' ? isolateLtrRunsInRtl(block.caption) : block.caption;
+          parts.push(`${indent}${applyMarkdownRtl(`*${capText}*`, capDir)}`);
         }
         return parts.join('\n\n');
       }
       case 'flowDiagram': {
         const parts: string[] = [];
         const hasRealConnectors = block.stages.some(
-          (s, i) => i < block.stages.length - 1 && (s.connectorAfter === 'arrow' || s.connectorAfter === 'line')
+          (s, i) =>
+            i < block.stages.length - 1 &&
+            (s.connectorAfter === 'arrow' || s.connectorAfter === 'line')
         );
-        const label = block.title || (hasRealConnectors ? 'Structured flow diagram' : 'Visual card group');
+        const label =
+          block.title || (hasRealConnectors ? 'Structured flow diagram' : 'Visual card group');
         if (block.relativePath) {
-          parts.push(`${indent}![${label.replace(/[\[\]]/g, '\\$&')}](${assetBase}${block.relativePath})`);
+          parts.push(
+            `${indent}<img src="${escapeHtmlAttr(`${assetBase}${block.relativePath}`)}" alt="${escapeHtmlAttr(label)}" width="640" />`
+          );
         }
         if (block.mermaidSource) {
           const fence = this.chooseFence(block.mermaidSource);
@@ -261,8 +330,14 @@ export class MarkdownRenderer implements DocumentRenderer {
               .map((b) => this.renderBlock(b, assetBase, ''))
               .filter(Boolean)
               .join(' ');
-            const line = `${indent}${idx + 1}. **${heading}**${body ? `: ${body}` : ''}`;
-            if (idx < block.stages.length - 1 && (s.connectorAfter === 'arrow' || s.connectorAfter === 'line')) {
+            const dir = detectTextDirection(`${heading} ${body}`);
+            const fmtHeading = dir === 'rtl' ? isolateLtrRunsInRtl(heading) : heading;
+            const itemContent = applyMarkdownRtl(`**${fmtHeading}**${body ? `: ${body}` : ''}`, dir);
+            const line = `${indent}${idx + 1}. ${itemContent}`;
+            if (
+              idx < block.stages.length - 1 &&
+              (s.connectorAfter === 'arrow' || s.connectorAfter === 'line')
+            ) {
               const glyph = s.connectorAfter === 'arrow' ? arrow : '│';
               const edge = s.connectorLabel ? ` ${glyph} *(${s.connectorLabel})*` : ` ${glyph}`;
               return `${line}\n${indent}   ${edge}`;
@@ -276,17 +351,24 @@ export class MarkdownRenderer implements DocumentRenderer {
       case 'timeline': {
         const innerParts: string[] = [];
         if (block.title) {
-          innerParts.push(`### ${block.title}`);
+          const dir = detectTextDirection(block.title);
+          const titleText =
+            dir === 'rtl' ? applyMarkdownRtl(isolateLtrRunsInRtl(block.title), 'rtl') : block.title;
+          innerParts.push(`### ${titleText}`);
         }
         if (block.subtitle) {
-          innerParts.push(`*${block.subtitle}*`);
+          const dir = detectTextDirection(block.subtitle);
+          const subText = dir === 'rtl' ? isolateLtrRunsInRtl(block.subtitle) : block.subtitle;
+          innerParts.push(applyMarkdownRtl(`*${subText}*`, dir));
         }
         const renderedItems = block.items.map((item, idx) => {
           const marker = block.ordered ? `${item.marker || idx + 1}. ` : '- ';
           const childIndent = ' '.repeat(marker.length);
           const itemLines: string[] = [];
           if (item.title) {
-            itemLines.push(`${marker}**${item.title}**`);
+            const dir = detectTextDirection(item.title);
+            const fmtTitle = dir === 'rtl' ? isolateLtrRunsInRtl(item.title) : item.title;
+            itemLines.push(`${marker}${applyMarkdownRtl(`**${fmtTitle}**`, dir)}`);
           }
           item.blocks.forEach((child, childIdx) => {
             const rendered = this.renderBlock(child, assetBase, '');
@@ -326,7 +408,9 @@ export class MarkdownRenderer implements DocumentRenderer {
       case 'callout': {
         const innerParts: string[] = [];
         if (block.title) {
-          innerParts.push(`**${block.title}**`);
+          const dir = detectTextDirection(block.title);
+          const fmtTitle = dir === 'rtl' ? isolateLtrRunsInRtl(block.title) : block.title;
+          innerParts.push(applyMarkdownRtl(`**${fmtTitle}**`, dir));
         }
         for (const child of block.children) {
           const rendered = this.renderBlock(child, assetBase, '');
@@ -342,14 +426,19 @@ export class MarkdownRenderer implements DocumentRenderer {
         const parts: string[] = [];
         const label = block.title || 'Chart visualization';
         if (block.relativePath) {
-          parts.push(`${indent}![${label}](${assetBase}${block.relativePath})`);
+          parts.push(
+            `${indent}<img src="${escapeHtmlAttr(`${assetBase}${block.relativePath}`)}" alt="${escapeHtmlAttr(label)}" width="620" />`
+          );
         } else {
           parts.push(
             `${indent}> [Chart visual unavailable: ${label} — ${block.warningMessage || 'canvas could not be exported'}]`
           );
         }
         if (block.description) {
-          parts.push(`${indent}*${block.description}*`);
+          const dir = detectTextDirection(block.description);
+          const descText =
+            dir === 'rtl' ? isolateLtrRunsInRtl(block.description) : block.description;
+          parts.push(`${indent}${applyMarkdownRtl(`*${descText}*`, dir)}`);
         }
         if (block.dataTable) {
           parts.push(this.renderTable(block.dataTable, indent));
@@ -369,9 +458,16 @@ export class MarkdownRenderer implements DocumentRenderer {
       1
     );
 
+    const renderCell = (children: InlineNode[]): string => {
+      const plain = extractInlinesPlainText(children);
+      const dir = detectTextDirection(plain);
+      const rendered = this.renderInlines(children, dir);
+      return this.escapeTableCell(applyMarkdownRtl(rendered, dir));
+    };
+
     const headerCells = Array.from({ length: colCount }, (_, idx) => {
       const cell = table.headers[idx];
-      return cell ? this.escapeTableCell(this.renderInlines(cell.children)) : '';
+      return cell ? renderCell(cell.children) : '';
     });
 
     const alignRow = Array.from({ length: colCount }, (_, idx) =>
@@ -381,7 +477,7 @@ export class MarkdownRenderer implements DocumentRenderer {
     const bodyRows = table.rows.map((row) =>
       Array.from({ length: colCount }, (_, idx) => {
         const cell = row[idx];
-        return cell ? this.escapeTableCell(this.renderInlines(cell.children)) : '';
+        return cell ? renderCell(cell.children) : '';
       })
     );
 
@@ -405,23 +501,24 @@ export class MarkdownRenderer implements DocumentRenderer {
     return value.replace(/\|/g, '\\|').replace(/\n/g, '<br>');
   }
 
-  private renderInlines(nodes: InlineNode[]): string {
-    return nodes.map((n) => this.renderInline(n)).join('');
+  private renderInlines(nodes: InlineNode[], direction: TextDirection = 'ltr'): string {
+    return nodes.map((n) => this.renderInline(n, direction)).join('');
   }
 
-  private renderInline(node: InlineNode): string {
+  private renderInline(node: InlineNode, direction: TextDirection = 'ltr'): string {
     switch (node.type) {
       case 'text':
-        return node.value;
+        return direction === 'rtl' ? isolateLtrRunsInRtl(node.value) : node.value;
       case 'strong':
-        return `**${this.renderInlines(node.children)}**`;
+        return `**${this.renderInlines(node.children, direction)}**`;
       case 'emphasis':
-        return `*${this.renderInlines(node.children)}*`;
+        return `*${this.renderInlines(node.children, direction)}*`;
       case 'underline':
-        return `<u>${this.renderInlines(node.children)}</u>`;
+        return `<u>${this.renderInlines(node.children, direction)}</u>`;
       case 'strikethrough':
-        return `~~${this.renderInlines(node.children)}~~`;
+        return `~~${this.renderInlines(node.children, direction)}~~`;
       case 'inlineCode': {
+        // Never alter characters inside inline code spans
         if (node.value.includes('`')) {
           return `\`\` ${node.value} \`\``;
         }
@@ -431,15 +528,19 @@ export class MarkdownRenderer implements DocumentRenderer {
         return `$${node.latex}$`;
       }
       case 'link': {
-        const label = this.renderInlines(node.children) || node.url;
+        const renderedChildren = this.renderInlines(node.children, direction);
+        const label = renderedChildren.trim() ? renderedChildren : node.title || node.url;
         if (!node.url) return label;
+        const safeLabel = escapeMarkdownLinkLabel(label);
         const titlePart = node.title ? ` "${node.title.replace(/"/g, '\\"')}"` : '';
-        return `[${label}](${node.url}${titlePart})`;
+        return `[${safeLabel}](${node.url}${titlePart})`;
       }
       case 'footnoteRef':
         return `[^${node.id}]`;
-      case 'badge':
-        return `**${node.text}**`;
+      case 'badge': {
+        const badgeText = direction === 'rtl' ? isolateLtrRunsInRtl(node.text) : node.text;
+        return `**${badgeText}**`;
+      }
       case 'lineBreak':
         return '  \n';
     }
@@ -451,6 +552,84 @@ export class MarkdownRenderer implements DocumentRenderer {
     const maxRun = Math.max(...matches.map((m) => m.length));
     return '`'.repeat(maxRun + 1);
   }
+}
+
+function extractInlinesPlainText(nodes: InlineNode[]): string {
+  return nodes
+    .map((n) => {
+      switch (n.type) {
+        case 'text':
+        case 'inlineCode':
+          return n.value;
+        case 'inlineMath':
+          return n.latex;
+        case 'badge':
+          return n.text;
+        case 'strong':
+        case 'emphasis':
+        case 'underline':
+        case 'strikethrough':
+          return extractInlinesPlainText(n.children);
+        case 'link': {
+          const text = extractInlinesPlainText(n.children);
+          return text || n.title || '';
+        }
+        case 'footnoteRef':
+          return '';
+        case 'lineBreak':
+          return ' ';
+      }
+    })
+    .join('');
+}
+
+function escapeMarkdownLinkLabel(label: string): string {
+  // Escape unescaped `[` and `]` outside inline code backticks so Markdown links never break
+  let out = '';
+  let inCode = false;
+  for (let i = 0; i < label.length; i++) {
+    const ch = label[i];
+    if (ch === '`') {
+      inCode = !inCode;
+      out += ch;
+    } else if (!inCode && (ch === '[' || ch === ']') && label[i - 1] !== '\\') {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function computeMarkdownImageWidth(opts: {
+  displayWidth?: number;
+  naturalWidth?: number;
+  naturalHeight?: number;
+  isDiagramOrChart: boolean;
+}): number {
+  const maxCap = opts.isDiagramOrChart ? 640 : 460;
+  if (opts.displayWidth && opts.displayWidth >= 32) {
+    return Math.round(Math.min(maxCap, Math.max(48, opts.displayWidth)));
+  }
+  if (opts.naturalWidth && opts.naturalWidth >= 32) {
+    // Tall or square high-resolution images (e.g. 1024x1024 DALL-E) look best slightly narrower
+    const isTallOrSquareHighRes =
+      !opts.isDiagramOrChart &&
+      opts.naturalWidth >= 700 &&
+      opts.naturalHeight !== undefined &&
+      opts.naturalHeight >= opts.naturalWidth * 0.85;
+    const cap = isTallOrSquareHighRes ? 400 : maxCap;
+    return Math.round(Math.min(cap, Math.max(48, opts.naturalWidth)));
+  }
+  return opts.isDiagramOrChart ? 600 : 440;
 }
 
 function countDistinctSourceConversations(sections: DocumentSection[]): number {
@@ -471,4 +650,3 @@ function countDistinctSourceConversations(sections: DocumentSection[]): number {
   walk(sections);
   return keys.size;
 }
-

@@ -7,6 +7,7 @@ import type {
   TableBlockNode,
 } from '../model/documentModel';
 import { isSafeHttpUrl } from '../navigation/sourceLinks';
+import { detectDocumentDirection, detectTextDirection } from './bidiUtils';
 import type { DocumentRenderer, RenderOptions, RenderedOutput } from './rendererInterface';
 import { buildDocumentToc, type DocumentToc } from './tocBuilder';
 
@@ -27,16 +28,19 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
     const isMultiConv = countDistinctSourceConversations(doc.sections) > 1;
     const toc = includeToc ? buildDocumentToc(doc) : null;
 
+    const docDir = detectDocumentDirection(collectHtmlTextSamples(doc));
+
     const bodyParts: string[] = [];
     if (doc.title) {
-      bodyParts.push(`<h1>${escapeHtml(doc.title)}</h1>`);
+      const titleDir = detectTextDirection(doc.title);
+      bodyParts.push(`<h1 dir="${titleDir}">${escapeHtml(doc.title)}</h1>`);
     }
     if (toc && toc.entries.length > 0) {
       const tocItems = toc.entries
-        .map(
-          (entry) =>
-            `<li class="toc-item toc-depth-${entry.depth}"><a href="#${escapeHtml(entry.id)}"><span class="toc-num">${escapeHtml(entry.number)}</span><span class="toc-title">${escapeHtml(entry.title)}</span></a></li>`
-        )
+        .map((entry) => {
+          const entryDir = detectTextDirection(entry.title);
+          return `<li class="toc-item toc-depth-${entry.depth}" dir="${entryDir}"><a href="#${escapeHtml(entry.id)}"><span class="toc-num">${escapeHtml(entry.number)}</span><span class="toc-title">${escapeHtml(entry.title)}</span></a></li>`;
+        })
         .join('\n');
       bodyParts.push(
         `<nav class="toc" aria-label="Table of contents"><div class="toc-heading">Table of Contents</div><ol class="toc-list">${tocItems}</ol></nav>`
@@ -61,7 +65,7 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
     }
 
     const html = `<!doctype html>
-<html lang="en">
+<html lang="${docDir === 'rtl' ? 'fa' : 'en'}" dir="${docDir}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -101,7 +105,7 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
     h3 { font-size: 1.12rem; font-weight: 650; margin: 1.6rem 0 0.6rem; color: #1e293b; }
     h4 { font-size: 0.98rem; font-weight: 650; margin: 1.25rem 0 0.45rem; color: #334155; }
     p { margin: 0 0 1rem; }
-    ul, ol { margin: 0 0 1.1rem; padding-left: 1.5rem; }
+    ul, ol { margin: 0 0 1.1rem; padding-inline-start: 1.5rem; }
     li { margin-bottom: 0.4rem; }
     li > p:last-child { margin-bottom: 0; }
     hr { border: 0; border-top: 1px solid #e2e8f0; margin: 2rem 0; }
@@ -113,10 +117,14 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
       overflow-x: auto;
       margin: 1.15rem 0;
       line-height: 1.55;
+      direction: ltr;
+      text-align: left;
     }
     code {
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 0.88em;
+      direction: ltr;
+      unicode-bidi: isolate;
     }
     p code, li code, td code {
       background: #f1f5f9;
@@ -134,20 +142,22 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
     }
     th, td { border: 1px solid #cbd5e1; padding: 0.55rem 0.8rem; vertical-align: top; }
     th { background: #f8fafc; font-weight: 600; color: #0f172a; }
-    figure { margin: 1.5rem 0; }
+    figure { margin: 1.25rem 0; }
     figcaption {
       font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
       font-size: 0.82rem;
       color: #64748b;
-      margin-top: 0.5rem;
+      margin-top: 0.45rem;
     }
     img { max-width: 100%; height: auto; border-radius: 8px; border: 1px solid #e2e8f0; }
+    img.content-img { max-width: min(100%, 480px); max-height: 400px; width: auto; object-fit: contain; }
+    img.diagram-img { max-width: min(100%, 680px); height: auto; }
     blockquote {
       margin: 1.2rem 0;
       padding: 0.85rem 1.1rem;
       background: #f8fafc;
       border: 1px solid #e2e8f0;
-      border-left: 3.5px solid #94a3b8;
+      border-inline-start: 3.5px solid #94a3b8;
       border-radius: 6px;
       color: #334155;
     }
@@ -156,13 +166,13 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
       margin: 1.35rem 0;
       padding: 1rem 1.2rem;
       border: 1px solid #cbd5e1;
-      border-left: 4px solid #0f766e;
+      border-inline-start: 4px solid #0f766e;
       border-radius: 10px;
       background: #f8fafc;
     }
-    .callout-warning { border-left-color: #d97706; background: #fffbeb; border-color: #fde68a; }
-    .callout-tip { border-left-color: #059669; background: #ecfdf5; border-color: #a7f3d0; }
-    .callout-info { border-left-color: #0284c7; background: #f0f9ff; border-color: #bae6fd; }
+    .callout-warning { border-inline-start-color: #d97706; background: #fffbeb; border-color: #fde68a; }
+    .callout-tip { border-inline-start-color: #059669; background: #ecfdf5; border-color: #a7f3d0; }
+    .callout-info { border-inline-start-color: #0284c7; background: #f0f9ff; border-color: #bae6fd; }
     .callout-title {
       font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
       font-size: 0.95rem;
@@ -460,9 +470,9 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
       font-variant-numeric: tabular-nums;
     }
     .toc-depth-0 a { font-weight: 600; }
-    .toc-depth-1 { padding-left: 1.25rem; }
+    .toc-depth-1 { padding-inline-start: 1.25rem; }
     .toc-depth-1 a { color: #334155; font-size: 0.86rem; }
-    .toc-depth-2 { padding-left: 2.4rem; }
+    .toc-depth-2 { padding-inline-start: 2.4rem; }
     .toc-depth-2 a { color: #475569; font-size: 0.82rem; }
     @media print {
       body { margin: 0; max-width: none; padding: 0; }
@@ -499,7 +509,8 @@ ${bodyParts.join('\n')}
     const sectionIdAttr = sectionToc ? ` id="${escapeHtml(sectionToc.id)}"` : '';
     if (section.heading) {
       const tag = `h${Math.max(2, Math.min(6, section.level))}`;
-      parts.push(`<${tag}>${escapeHtml(section.heading)}</${tag}>`);
+      const hDir = detectTextDirection(section.heading);
+      parts.push(`<${tag} dir="${hDir}">${escapeHtml(section.heading)}</${tag}>`);
     }
     if (includeSourceLinks) {
       const sourceNavHtml = this.renderSourceNav(section.sources, isMultiConv);
@@ -511,7 +522,10 @@ ${bodyParts.join('\n')}
       const blockToc = toc?.blockHeadingEntryMap.get(`${section.id}::block-${blockIdx}`);
       if (block.type === 'heading' && blockToc) {
         const tag = `h${Math.max(2, Math.min(6, block.level))}`;
-        parts.push(`<${tag} id="${escapeHtml(blockToc.id)}">${this.renderInlines(block.children)}</${tag}>`);
+        const hDir = detectTextDirection(extractInlinePlain(block.children));
+        parts.push(
+          `<${tag} id="${escapeHtml(blockToc.id)}" dir="${hDir}">${this.renderInlines(block.children)}</${tag}>`
+        );
       } else {
         parts.push(this.renderBlock(block, assetBase, previewUrls));
       }
@@ -563,35 +577,45 @@ ${bodyParts.join('\n')}
     switch (block.type) {
       case 'heading': {
         const tag = `h${Math.max(2, Math.min(6, block.level))}`;
-        return `<${tag}>${this.renderInlines(block.children)}</${tag}>`;
+        const dir = detectTextDirection(extractInlinePlain(block.children));
+        return `<${tag} dir="${dir}">${this.renderInlines(block.children)}</${tag}>`;
       }
-      case 'paragraph':
-        return `<p>${this.renderInlines(block.children)}</p>`;
+      case 'paragraph': {
+        const dir = detectTextDirection(extractInlinePlain(block.children));
+        return `<p dir="${dir}">${this.renderInlines(block.children)}</p>`;
+      }
       case 'horizontalRule':
         return '<hr />';
-      case 'blockquote':
-        return `<blockquote>${block.children.map((c) => this.renderBlock(c, assetBase, previewUrls)).join('\n')}</blockquote>`;
+      case 'blockquote': {
+        const dir = detectTextDirection(extractBlocksPlain(block.children));
+        return `<blockquote dir="${dir}">${block.children.map((c) => this.renderBlock(c, assetBase, previewUrls)).join('\n')}</blockquote>`;
+      }
       case 'callout': {
+        const dir = detectTextDirection(`${block.title ?? ''} ${extractBlocksPlain(block.children)}`);
         const titleHtml = block.title
           ? `<div class="callout-title">${escapeHtml(block.title)}</div>`
           : '';
         const bodyHtml = block.children
           .map((c) => this.renderBlock(c, assetBase, previewUrls))
           .join('\n');
-        return `<aside class="callout callout-${escapeHtml(block.variant)}">${titleHtml}<div class="callout-body">${bodyHtml}</div></aside>`;
+        return `<aside class="callout callout-${escapeHtml(block.variant)}" dir="${dir}">${titleHtml}<div class="callout-body">${bodyHtml}</div></aside>`;
       }
       case 'list': {
         const tag = block.ordered ? 'ol' : 'ul';
         const startAttr = block.ordered && block.start ? ` start="${block.start}"` : '';
+        const listDir = detectTextDirection(block.items.map((i) => extractBlocksPlain(i.blocks)).join(' '));
         const items = block.items
-          .map((item) => `<li>${item.blocks.map((b) => this.renderBlock(b, assetBase, previewUrls)).join('\n')}</li>`)
+          .map((item) => {
+            const itemDir = detectTextDirection(extractBlocksPlain(item.blocks));
+            return `<li dir="${itemDir}">${item.blocks.map((b) => this.renderBlock(b, assetBase, previewUrls)).join('\n')}</li>`;
+          })
           .join('\n');
-        return `<${tag}${startAttr}>${items}</${tag}>`;
+        return `<${tag}${startAttr} dir="${listDir}">${items}</${tag}>`;
       }
       case 'codeBlock':
-        return `<pre><code class="language-${escapeHtml(block.language ?? 'text')}">${escapeHtml(block.code)}</code></pre>`;
+        return `<pre dir="ltr"><code class="language-${escapeHtml(block.language ?? 'text')}">${escapeHtml(block.code)}</code></pre>`;
       case 'mathBlock':
-        return `<div class="math-block">$$${escapeHtml(block.latex)}$$</div>`;
+        return `<div class="math-block" dir="ltr">$$${escapeHtml(block.latex)}$$</div>`;
       case 'table':
         return this.renderTable(block);
       case 'image': {
@@ -599,8 +623,17 @@ ${bodyParts.join('\n')}
           return `<blockquote>Image unavailable: ${escapeHtml(block.alt)} — ${escapeHtml(block.warningMessage ?? '')}</blockquote>`;
         }
         const resolved = previewUrls[block.relativePath] ?? `${assetBase}${block.relativePath}`;
-        const cap = block.caption ? `<figcaption>${escapeHtml(block.caption)}</figcaption>` : '';
-        return `<figure><img src="${escapeHtml(resolved)}" alt="${escapeHtml(block.alt)}" />${cap}</figure>`;
+        const cap =
+          block.caption && block.caption !== block.alt
+            ? `<figcaption${detectTextDirection(block.caption) === 'rtl' ? ' dir="rtl"' : ''}>${escapeHtml(block.caption)}</figcaption>`
+            : '';
+        const targetW = block.displayWidth
+          ? Math.round(Math.min(480, Math.max(48, block.displayWidth)))
+          : block.width
+            ? Math.round(Math.min(480, Math.max(48, block.width)))
+            : undefined;
+        const widthAttr = targetW ? ` width="${targetW}"` : '';
+        return `<figure><img class="content-img" src="${escapeHtml(resolved)}" alt="${escapeHtml(block.alt)}"${widthAttr} />${cap}</figure>`;
       }
       case 'diagram': {
         const resolved = block.fallbackRelativePath
@@ -610,7 +643,7 @@ ${bodyParts.join('\n')}
             : null;
         if (resolved) {
           const cap = block.caption ? `<figcaption>${escapeHtml(block.caption)}</figcaption>` : '';
-          return `<figure><img src="${escapeHtml(resolved)}" alt="${escapeHtml(block.caption || 'Diagram')}" />${cap}</figure>`;
+          return `<figure><img class="diagram-img" src="${escapeHtml(resolved)}" alt="${escapeHtml(block.caption || 'Diagram')}" />${cap}</figure>`;
         }
         if (block.source) {
           return `<pre><code class="language-mermaid">${escapeHtml(block.source)}</code></pre>`;
@@ -735,9 +768,10 @@ ${bodyParts.join('\n')}
   private renderTable(table: TableBlockNode): string {
     const ths = table.headers
       .map((cell, i) => {
-        const align = table.alignments[i];
+        const dir = detectTextDirection(extractInlinePlain(cell.children));
+        const align = table.alignments[i] ?? (dir === 'rtl' ? 'right' : 'left');
         const attr = align ? ` style="text-align:${align}"` : '';
-        return `<th${attr}>${this.renderInlines(cell.children)}</th>`;
+        return `<th dir="${dir}"${attr}>${this.renderInlines(cell.children)}</th>`;
       })
       .join('');
     const trs = table.rows
@@ -745,9 +779,10 @@ ${bodyParts.join('\n')}
         (row) =>
           `<tr>${row
             .map((cell, i) => {
-              const align = table.alignments[i];
+              const dir = detectTextDirection(extractInlinePlain(cell.children));
+              const align = table.alignments[i] ?? (dir === 'rtl' ? 'right' : 'left');
               const attr = align ? ` style="text-align:${align}"` : '';
-              return `<td${attr}>${this.renderInlines(cell.children)}</td>`;
+              return `<td dir="${dir}"${attr}>${this.renderInlines(cell.children)}</td>`;
             })
             .join('')}</tr>`
       )
@@ -770,11 +805,15 @@ ${bodyParts.join('\n')}
           case 'strikethrough':
             return `<del>${this.renderInlines(node.children)}</del>`;
           case 'inlineCode':
-            return `<code>${escapeHtml(node.value)}</code>`;
+            return `<code dir="ltr">${escapeHtml(node.value)}</code>`;
           case 'inlineMath':
-            return `<span class="math-inline">$${escapeHtml(node.latex)}$</span>`;
-          case 'link':
-            return `<a href="${escapeHtml(node.url)}" target="_blank" rel="noopener noreferrer">${this.renderInlines(node.children)}</a>`;
+            return `<span class="math-inline" dir="ltr">$${escapeHtml(node.latex)}$</span>`;
+          case 'link': {
+            const inner = this.renderInlines(node.children);
+            const display = inner.trim() ? inner : escapeHtml(node.title || node.url);
+            if (!node.url) return display;
+            return `<a href="${escapeHtml(node.url)}" target="_blank" rel="noopener noreferrer">${display}</a>`;
+          }
           case 'footnoteRef':
             return `<sup><a href="#ref-${escapeHtml(node.id)}">[${escapeHtml(node.id)}]</a></sup>`;
           case 'badge':
@@ -785,6 +824,60 @@ ${bodyParts.join('\n')}
       })
       .join('');
   }
+}
+
+function extractInlinePlain(nodes: InlineNode[]): string {
+  return nodes
+    .map((n) => {
+      switch (n.type) {
+        case 'text':
+        case 'inlineCode':
+          return n.value;
+        case 'inlineMath':
+          return n.latex;
+        case 'badge':
+          return n.text;
+        case 'strong':
+        case 'emphasis':
+        case 'underline':
+        case 'strikethrough':
+        case 'link':
+          return extractInlinePlain(n.children);
+        case 'footnoteRef':
+          return '';
+        case 'lineBreak':
+          return ' ';
+      }
+    })
+    .join('');
+}
+
+function extractBlocksPlain(blocks: BlockNode[]): string {
+  return blocks
+    .map((b) => {
+      if (b.type === 'paragraph' || b.type === 'heading') return extractInlinePlain(b.children);
+      if (b.type === 'blockquote' || b.type === 'callout') return extractBlocksPlain(b.children);
+      if (b.type === 'list') return b.items.map((i) => extractBlocksPlain(i.blocks)).join(' ');
+      return '';
+    })
+    .filter(Boolean)
+    .join(' ');
+}
+
+function collectHtmlTextSamples(doc: SemanticDocument): string[] {
+  const samples: string[] = [];
+  if (doc.title) samples.push(doc.title);
+  const walk = (sections: DocumentSection[]) => {
+    for (const s of sections) {
+      if (s.heading) samples.push(s.heading);
+      const txt = extractBlocksPlain(s.blocks);
+      if (txt) samples.push(txt.slice(0, 300));
+      if (samples.length >= 16) return;
+      if (s.subsections.length > 0) walk(s.subsections);
+    }
+  };
+  walk(doc.sections);
+  return samples;
 }
 
 function countDistinctSourceConversations(sections: DocumentSection[]): number {

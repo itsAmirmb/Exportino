@@ -167,7 +167,7 @@ export class TextExtractor {
         blocks.push(
           this.tableExtractor.extract(
             el as HTMLTableElement,
-            (cell) => this.extractInlineNodes(cell, ctx),
+            (cell) => this.normalizeInlineNodes(this.extractInlineNodes(cell, ctx)),
             ctx.diagnostics,
             ctx.messageId
           )
@@ -343,8 +343,8 @@ export class TextExtractor {
           continue;
         }
 
-        // If paragraph contains mixed images and text, split cleanly so images become block nodes
-        if (el.querySelector('img')) {
+        // If paragraph contains mixed images and text, split cleanly so images keep their exact relative position
+        if (el.querySelector('img, picture')) {
           const splitBlocks = await this.extractBlocks(el, ctx);
           blocks.push(...splitBlocks);
           continue;
@@ -372,6 +372,15 @@ export class TextExtractor {
         continue;
       }
 
+      // If an inline wrapper (e.g. <span>) contains an embedded image/picture, descend into it
+      // in block mode so the image is preserved in exact relative order alongside surrounding text.
+      if (el.querySelector('img, picture')) {
+        flushInline();
+        const nested = await this.extractBlocks(el, ctx);
+        blocks.push(...nested);
+        continue;
+      }
+
       // Otherwise treat as inline element contributing to current paragraph
       const inlineNodes = this.extractInlineFromNode(el, ctx);
       pendingInline.push(...inlineNodes);
@@ -383,8 +392,40 @@ export class TextExtractor {
 
   public extractInlineNodes(el: Element, ctx: ExtractionContext): InlineNode[] {
     const nodes: InlineNode[] = [];
+    const blockSeparatingTags = new Set([
+      'p',
+      'div',
+      'li',
+      'h1',
+      'h2',
+      'h3',
+      'h4',
+      'h5',
+      'h6',
+      'blockquote',
+      'pre',
+      'ul',
+      'ol',
+    ]);
+
     for (const child of Array.from(el.childNodes)) {
-      nodes.push(...this.extractInlineFromNode(child, ctx));
+      const childTag =
+        child.nodeType === Node.ELEMENT_NODE ? (child as Element).tagName.toLowerCase() : '';
+      const extracted = this.extractInlineFromNode(child, ctx);
+      if (extracted.length === 0) continue;
+
+      if (
+        childTag &&
+        blockSeparatingTags.has(childTag) &&
+        nodes.length > 0 &&
+        nodes[nodes.length - 1].type !== 'lineBreak'
+      ) {
+        nodes.push({ type: 'lineBreak' });
+      }
+      if (childTag === 'li') {
+        nodes.push({ type: 'text', value: '• ' });
+      }
+      nodes.push(...extracted);
     }
     return nodes;
   }
@@ -440,6 +481,10 @@ export class TextExtractor {
           ctx.references
         ),
       ];
+    }
+    if (tag === 'img') {
+      const alt = el.getAttribute('alt')?.trim();
+      return alt ? [{ type: 'text', value: alt }] : [];
     }
 
     return this.extractInlineNodes(el, ctx);

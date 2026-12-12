@@ -16,6 +16,7 @@ export class ImageExtractor {
     const alt = imgEl.getAttribute('alt')?.trim() || caption || 'Image';
     const origin = this.inferOrigin(imgEl, role, primarySrc);
     const simulatedBroken = imgEl.hasAttribute('data-simulate-broken');
+    const { displayWidth, displayHeight } = this.captureDisplayDimensions(imgEl);
 
     if (!primarySrc || simulatedBroken) {
       const reason = simulatedBroken
@@ -72,6 +73,8 @@ export class ImageExtractor {
           originalUrl: candidateUrl.startsWith('data:') ? undefined : candidateUrl,
           width: imgEl.naturalWidth || imgEl.width || undefined,
           height: imgEl.naturalHeight || imgEl.height || undefined,
+          displayWidth,
+          displayHeight,
           status: 'preserved',
         };
       } catch (err) {
@@ -104,6 +107,8 @@ export class ImageExtractor {
         originalUrl: primarySrc.startsWith('data:') ? undefined : primarySrc,
         width: imgEl.naturalWidth || undefined,
         height: imgEl.naturalHeight || undefined,
+        displayWidth,
+        displayHeight,
         status: 'preserved',
         warningMessage: 'Saved rendered PNG fallback because original image bytes were inaccessible.',
       };
@@ -248,5 +253,47 @@ export class ImageExtractor {
     } catch {
       return null;
     }
+  }
+
+  private captureDisplayDimensions(imgEl: HTMLImageElement): {
+    displayWidth?: number;
+    displayHeight?: number;
+  } {
+    const stampedW = parseInt(imgEl.getAttribute('data-exportino-display-w') ?? '', 10);
+    const stampedH = parseInt(imgEl.getAttribute('data-exportino-display-h') ?? '', 10);
+    if (stampedW >= 8 && stampedH >= 8) {
+      return { displayWidth: stampedW, displayHeight: stampedH };
+    }
+
+    try {
+      const rect = imgEl.getBoundingClientRect();
+      if (rect.width >= 8 && rect.height >= 8) {
+        return {
+          displayWidth: Math.round(rect.width),
+          displayHeight: Math.round(rect.height),
+        };
+      }
+    } catch {
+      // Ignore layout query errors in non-browser environments
+    }
+
+    const attrW = parseInt(imgEl.getAttribute('width') ?? '', 10);
+    const attrH = parseInt(imgEl.getAttribute('height') ?? '', 10);
+    const styleW = parseFloat(imgEl.style?.width ?? '');
+    const styleH = parseFloat(imgEl.style?.height ?? '');
+    const w =
+      !Number.isNaN(styleW) && styleW >= 8 && imgEl.style.width.endsWith('px')
+        ? Math.round(styleW)
+        : !Number.isNaN(attrW) && attrW >= 8
+          ? attrW
+          : undefined;
+    const h =
+      !Number.isNaN(styleH) && styleH >= 8 && imgEl.style.height.endsWith('px')
+        ? Math.round(styleH)
+        : !Number.isNaN(attrH) && attrH >= 8
+          ? attrH
+          : undefined;
+
+    return { displayWidth: w, displayHeight: h };
   }
 }

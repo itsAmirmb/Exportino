@@ -169,11 +169,24 @@ function initExportinoContentScript(): void {
       }
     }
     staleGuard = {
-      expiresAt: Date.now() + 2200,
+      expiresAt: Date.now() + 4000,
       elements: snapshot.elements,
       elementTexts: snapshot.elementTexts,
       ids: snapshot.ids,
     };
+  };
+
+  const getActiveStaleHarvestOptions = () => {
+    if (staleGuard && Date.now() > staleGuard.expiresAt) {
+      staleGuard = null;
+    }
+    return staleGuard
+      ? {
+          excludeElements: staleGuard.elements,
+          excludeElementTexts: staleGuard.elementTexts,
+          excludeIds: staleGuard.ids,
+        }
+      : undefined;
   };
 
   const handleRouteChangeIfNeeded = (): boolean => {
@@ -186,11 +199,14 @@ function initExportinoContentScript(): void {
     const prevChatId = lastObservedChatId;
 
     // Distinguish between:
-    // (A) First-message URL assignment: '/' -> '/c/<new-uuid>' (same chat keeps its newly mounted DOM)
-    // (B) Actual navigation away from a chat: '/c/<old-uuid>' -> '/' (New Chat), '/c/<old>' -> '/c/<new>', or root-route switch
-    const isInitialIdAssignment = prevChatId === null && nextChatId !== null;
+    // (A) First-message URL assignment: '/' -> '/c/<new-uuid>' when the user sent their first prompt on New Chat.
+    //     Only skip staleGuard when the '/' page wasn't already holding an unrelated multi-turn thread.
+    // (B) Actual navigation away from a chat: '/c/<old-uuid>' -> '/' (New Chat), '/c/<old>' -> '/c/<new>', or clicking a saved chat from '/'.
+    const currentDomTurns = adapter.getMessageNodes(document);
+    const looksLikeFirstTurnCreation =
+      prevChatId === null && nextChatId !== null && currentDomTurns.length <= 2;
 
-    if (isInitialIdAssignment) {
+    if (looksLikeFirstTurnCreation) {
       staleGuard = null;
     } else {
       captureStaleGuardFromCurrentDom();
@@ -205,14 +221,35 @@ function initExportinoContentScript(): void {
     lastObservedTitle = document.title;
 
     clearTransitionTimers();
-    // Includes a post-staleGuard-expiry check (2350ms > 2200ms) so slow-loading chats never stall
-    transitionTimers = [120, 350, 750, 1400, 2350].map((delay) =>
+    // Includes a post-staleGuard-expiry check (4150ms > 4000ms) so slow-loading chats never stall
+    transitionTimers = [120, 350, 750, 1400, 2600, 4150].map((delay) =>
       window.setTimeout(() => {
         emitConversationUpdateIfChanged();
       }, delay)
     );
 
     return true;
+  };
+
+  const verifyExtractionConversationMatch = (
+    expectedConversationId: string | undefined,
+    activeMeta: ReturnType<typeof getConversationMeta>,
+    selectedMessageIds: string[]
+  ): string | null => {
+    if (!expectedConversationId) return null;
+    if (expectedConversationId === activeMeta.conversationId) return null;
+
+    // Permit legitimate first-message URL assignment ('conv-new-chat' -> 'conv-<uuid>')
+    // only when every requested message ID is confirmed present in the active conversation.
+    if (
+      expectedConversationId === 'conv-new-chat' &&
+      activeMeta.conversationId !== 'conv-new-chat' &&
+      hydrator.hasAllMessageIds(selectedMessageIds, activeMeta.conversationKey)
+    ) {
+      return null;
+    }
+
+    return 'Active ChatGPT conversation changed since your selection. Refresh the panel and re-select messages to export.';
   };
 
   const scanCurrentDocument = () => {
@@ -618,21 +655,51 @@ function initExportinoContentScript(): void {
       if (request.type === 'EXTRACT_FOR_COLLECTION') {
         (async () => {
           try {
+            handleRouteChangeIfNeeded();
+            const harvestOpts = getActiveStaleHarvestOptions();
             const meta = getConversationMeta();
-            hydrator.harvestCurrentDom(document, meta.conversationKey);
+            hydrator.harvestCurrentDom(document, meta.conversationKey, harvestOpts);
+
+            const mismatchError = verifyExtractionConversationMatch(
+              request.expectedConversationId,
+              meta,
+              request.selectedMessageIds
+            );
+            if (mismatchError) {
+              sendResponse({ ok: false, error: mismatchError });
+              return;
+            }
+
             if (
               request.selectedMessageIds.length > 0 &&
-              !hydrator.hasAllMessageIds(request.selectedMessageIds)
+              !hydrator.hasAllMessageIds(request.selectedMessageIds, meta.conversationKey)
             ) {
               await hydrator.hydrateFullConversation(document, meta.conversationKey);
               pushSnapshotNotification(scanCurrentDocument());
             }
-            const preResolvedNodes = hydrator.resolveAdaptedNodes(document, meta.conversationKey);
+
+            // Re-verify active conversation after any async hydration sweep
+            const postHydrateMeta = getConversationMeta();
+            if (postHydrateMeta.conversationKey !== meta.conversationKey) {
+              sendResponse({
+                ok: false,
+                error:
+                  'Active ChatGPT conversation changed while preparing messages. Please try again.',
+              });
+              return;
+            }
+
+            const preResolvedNodes = hydrator.resolveAdaptedNodes(
+              document,
+              postHydrateMeta.conversationKey,
+              getActiveStaleHarvestOptions()
+            );
 
             const entries = await extractMessagesForCollection(document, {
               selectedMessageIds: request.selectedMessageIds,
               preResolvedNodes,
-              conversationUrl: window.location.href,
+              conversationIdOverride: postHydrateMeta.conversationId,
+              conversationUrl: postHydrateMeta.conversationUrl,
               binaryFetcher: extensionBinaryFetcher,
             });
 
@@ -668,22 +735,51 @@ function initExportinoContentScript(): void {
       if (request.type === 'EXTRACT_AND_ORGANIZE') {
         (async () => {
           try {
+            handleRouteChangeIfNeeded();
+            const harvestOpts = getActiveStaleHarvestOptions();
             const meta = getConversationMeta();
-            hydrator.harvestCurrentDom(document, meta.conversationKey);
+            hydrator.harvestCurrentDom(document, meta.conversationKey, harvestOpts);
+
+            const mismatchError = verifyExtractionConversationMatch(
+              request.expectedConversationId,
+              meta,
+              request.selectedMessageIds
+            );
+            if (mismatchError) {
+              sendResponse({ ok: false, error: mismatchError });
+              return;
+            }
+
             if (
               request.selectedMessageIds.length > 0 &&
-              !hydrator.hasAllMessageIds(request.selectedMessageIds)
+              !hydrator.hasAllMessageIds(request.selectedMessageIds, meta.conversationKey)
             ) {
               await hydrator.hydrateFullConversation(document, meta.conversationKey);
               pushSnapshotNotification(scanCurrentDocument());
             }
-            const preResolvedNodes = hydrator.resolveAdaptedNodes(document, meta.conversationKey);
+
+            const postHydrateMeta = getConversationMeta();
+            if (postHydrateMeta.conversationKey !== meta.conversationKey) {
+              sendResponse({
+                ok: false,
+                error:
+                  'Active ChatGPT conversation changed while preparing export. Please refresh and try again.',
+              });
+              return;
+            }
+
+            const preResolvedNodes = hydrator.resolveAdaptedNodes(
+              document,
+              postHydrateMeta.conversationKey,
+              getActiveStaleHarvestOptions()
+            );
 
             const assetManager = new AssetManager(extensionBinaryFetcher);
             const extracted = await engine.extract(document, {
               selectedMessageIds: request.selectedMessageIds,
+              expectedConversationId: postHydrateMeta.conversationId,
               preResolvedNodes,
-              conversationUrl: window.location.href,
+              conversationUrl: postHydrateMeta.conversationUrl,
               assetManager,
             });
 

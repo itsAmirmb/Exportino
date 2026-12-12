@@ -22,6 +22,7 @@ export interface ExtractionResult {
 
 export interface ExtractionOptions {
   selectedMessageIds: string[];
+  expectedConversationId?: string;
   preResolvedNodes?: AdaptedMessageNode[];
   conversationUrl?: string;
   assetManager?: AssetManager;
@@ -55,15 +56,31 @@ export class ContentExtractionEngine {
 
     const conversationUrl = this.adapter.getConversationUrl(root, options.conversationUrl);
     const conversationId = this.adapter.getConversationId(root, conversationUrl);
+    if (
+      options.expectedConversationId &&
+      options.expectedConversationId !== conversationId &&
+      !(options.expectedConversationId === 'conv-new-chat' && conversationId !== 'conv-new-chat')
+    ) {
+      throw new Error(
+        `Conversation mismatch during extraction (expected "${options.expectedConversationId}", active "${conversationId}").`
+      );
+    }
+
     const conversationTitle = this.adapter.getConversationTitle(root);
     const capturedAt = Date.now();
     const allNodes = options.preResolvedNodes ?? this.adapter.getMessageNodes(root);
-    const selectedSet = new Set(options.selectedMessageIds);
-    const targetNodes = allNodes.filter((n) => selectedSet.has(n.id));
+    const uniqueRequestedIds = Array.from(new Set(options.selectedMessageIds));
+    const selectedSet = new Set(uniqueRequestedIds);
+    const seenTargetIds = new Set<string>();
+    const targetNodes = allNodes.filter((n) => {
+      if (!selectedSet.has(n.id) || seenTargetIds.has(n.id)) return false;
+      seenTargetIds.add(n.id);
+      return true;
+    });
     const foundIds = new Set(targetNodes.map((n) => n.id));
 
     // Never silently omit selected messages — explicitly report if any requested ID is missing
-    for (const requestedId of options.selectedMessageIds) {
+    for (const requestedId of uniqueRequestedIds) {
       if (!foundIds.has(requestedId)) {
         diagnostics.warn(
           'MESSAGE_MISSING_FROM_DOM',

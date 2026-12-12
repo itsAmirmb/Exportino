@@ -4,6 +4,7 @@ import { MessageDetector } from './messageDetector';
 
 export interface CachedTurnRecord {
   id: string;
+  conversationKey: string;
   role: MessageRole;
   turnNumber: number | null;
   shellIndex: number | null;
@@ -86,6 +87,31 @@ function isReusableOrPositionalId(id: string): boolean {
 
 function normalizedNodeSignatureText(el: HTMLElement): string {
   return (el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 160);
+}
+
+/**
+ * Clones a mounted turn element while preserving live rendered CSS dimensions on `<img>`
+ * elements so that virtualized off-screen snapshots retain original ChatGPT image sizing.
+ */
+function cloneElementWithImageMetrics(el: HTMLElement): HTMLElement {
+  const cloned = el.cloneNode(true) as HTMLElement;
+  try {
+    const liveImgs = el.querySelectorAll('img');
+    if (liveImgs.length > 0) {
+      const clonedImgs = cloned.querySelectorAll('img');
+      const count = Math.min(liveImgs.length, clonedImgs.length);
+      for (let i = 0; i < count; i++) {
+        const rect = liveImgs[i].getBoundingClientRect();
+        if (rect.width >= 8 && rect.height >= 8) {
+          clonedImgs[i].setAttribute('data-exportino-display-w', String(Math.round(rect.width)));
+          clonedImgs[i].setAttribute('data-exportino-display-h', String(Math.round(rect.height)));
+        }
+      }
+    }
+  } catch {
+    // Ignore layout query errors in non-layout environments
+  }
+  return cloned;
 }
 
 /**
@@ -312,12 +338,13 @@ export class ConversationHydrator {
       claimedCacheIds.add(resolvedId);
       mountedResolvedIds.push(resolvedId);
 
-      const cloned = node.element.cloneNode(true) as HTMLElement;
+      const cloned = cloneElementWithImageMetrics(node.element);
 
       if (!existing) {
         this.seenCounter += 1;
         this.cache.set(resolvedId, {
           id: resolvedId,
+          conversationKey,
           role: node.role,
           turnNumber,
           shellIndex,
@@ -346,6 +373,7 @@ export class ConversationHydrator {
         this.cache.set(resolvedId, {
           ...existing,
           id: resolvedId,
+          conversationKey,
           role: nextRole,
           turnNumber: turnNumber ?? existing.turnNumber,
           shellIndex: shellIndex ?? existing.shellIndex,
@@ -783,25 +811,35 @@ export class ConversationHydrator {
    * and seamlessly falling back to cloned DOM snapshots if ChatGPT's virtualizer recycled
    * off-screen turns.
    */
-  public resolveAdaptedNodes(root: ParentNode, conversationKey: string): AdaptedMessageNode[] {
-    this.harvestCurrentDom(root, conversationKey);
-    return this.getOrderedRecords().map((record, idx) => {
-      const element = record.liveElement.isConnected
-        ? record.liveElement
-        : record.snapshotElement;
-      const contentRoot = this.adapter.resolveContentRoot(element, record.role);
-      return {
-        id: record.id,
-        index: idx,
-        role: record.role,
-        element,
-        contentRoot,
-      };
-    });
+  public resolveAdaptedNodes(
+    root: ParentNode,
+    conversationKey: string,
+    harvestOptions: HarvestOptions = {}
+  ): AdaptedMessageNode[] {
+    this.harvestCurrentDom(root, conversationKey, harvestOptions);
+    return this.getOrderedRecords()
+      .filter((record) => record.conversationKey === conversationKey)
+      .map((record, idx) => {
+        const element = record.liveElement.isConnected
+          ? record.liveElement
+          : record.snapshotElement;
+        const contentRoot = this.adapter.resolveContentRoot(element, record.role);
+        return {
+          id: record.id,
+          index: idx,
+          role: record.role,
+          element,
+          contentRoot,
+        };
+      });
   }
 
-  public hasAllMessageIds(messageIds: string[]): boolean {
-    return messageIds.every((id) => this.cache.has(id));
+  public hasAllMessageIds(messageIds: string[], conversationKey?: string): boolean {
+    const targetKey = conversationKey ?? this.activeConversationKey;
+    return messageIds.every((id) => {
+      const rec = this.cache.get(id);
+      return Boolean(rec && (!targetKey || rec.conversationKey === targetKey));
+    });
   }
 
   public hasBeenHydrated(conversationKey: string): boolean {
@@ -1502,10 +1540,11 @@ export class ConversationHydrator {
   private getOrderedRecords(): CachedTurnRecord[] {
     const ordered: CachedTurnRecord[] = [];
     const seen = new Set<string>();
+    const activeKey = this.activeConversationKey;
 
     for (const id of this.orderedIds) {
       const rec = this.cache.get(id);
-      if (rec && !seen.has(id)) {
+      if (rec && !seen.has(id) && (!activeKey || rec.conversationKey === activeKey)) {
         seen.add(id);
         ordered.push(rec);
       }
@@ -1513,7 +1552,7 @@ export class ConversationHydrator {
 
     // Defensive safety: append any cached record not yet in orderedIds
     for (const [id, rec] of this.cache.entries()) {
-      if (!seen.has(id)) {
+      if (!seen.has(id) && (!activeKey || rec.conversationKey === activeKey)) {
         seen.add(id);
         ordered.push(rec);
       }

@@ -9,6 +9,7 @@ import type {
   TableBlockNode,
 } from '../core/model/documentModel';
 import { isSafeHttpUrl } from '../core/navigation/sourceLinks';
+import { detectTextDirection } from '../core/renderers/bidiUtils';
 import { buildDocumentToc, type DocumentToc, type TocEntry } from '../core/renderers/tocBuilder';
 
 interface DocumentPreviewProps {
@@ -70,7 +71,10 @@ export function DocumentPreview({
     <article className="max-w-[68ch] mx-auto py-8 px-6 text-slate-900 font-serif">
       {doc.title && (
         <header className="mb-8 pb-5 border-b border-slate-200">
-          <h1 className="font-sans text-2xl font-bold tracking-tight text-slate-950 leading-tight">
+          <h1
+            dir={detectTextDirection(doc.title)}
+            className="font-sans text-2xl font-bold tracking-tight text-slate-950 leading-tight"
+          >
             {doc.title}
           </h1>
         </header>
@@ -202,7 +206,11 @@ function SectionView({
       className="space-y-4 scroll-mt-4"
     >
       <div>
-        {section.heading && <HeadingTag className={headingClass}>{section.heading}</HeadingTag>}
+        {section.heading && (
+          <HeadingTag dir={detectTextDirection(section.heading)} className={headingClass}>
+            {section.heading}
+          </HeadingTag>
+        )}
         {validSources.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 font-sans">
             {validSources.map((src) => {
@@ -294,37 +302,52 @@ function BlockView({
   switch (block.type) {
     case 'heading': {
       const Tag = block.level <= 2 ? 'h2' : block.level === 3 ? 'h3' : 'h4';
+      const dir = detectTextDirection(extractPreviewInlinesPlain(block.children));
       return (
-        <Tag className="font-sans text-base font-semibold text-slate-900 pt-2">
+        <Tag dir={dir} className="font-sans text-base font-semibold text-slate-900 pt-2">
           <InlineSequence nodes={block.children} />
         </Tag>
       );
     }
-    case 'paragraph':
+    case 'paragraph': {
+      const dir = detectTextDirection(extractPreviewInlinesPlain(block.children));
       return (
-        <p className="text-[15px] leading-relaxed text-slate-800">
+        <p dir={dir} className="text-[15px] leading-relaxed text-slate-800">
           <InlineSequence nodes={block.children} />
         </p>
       );
+    }
     case 'horizontalRule':
       return <hr className="border-slate-200 my-5" />;
-    case 'blockquote':
+    case 'blockquote': {
+      const dir = detectTextDirection(extractPreviewBlocksPlain(block.children));
       return (
-        <blockquote className="px-4 py-3 rounded-md bg-slate-50 border border-slate-200 text-slate-700 italic space-y-2">
+        <blockquote
+          dir={dir}
+          className="px-4 py-3 rounded-md bg-slate-50 border border-slate-200 text-slate-700 italic space-y-2"
+        >
           {block.children.map((child, idx) => (
             <BlockView key={idx} block={child} assetUrls={assetUrls} />
           ))}
         </blockquote>
       );
+    }
     case 'list': {
       const ListTag = block.ordered ? 'ol' : 'ul';
+      const listDir = detectTextDirection(
+        block.items.map((item) => extractPreviewBlocksPlain(item.blocks)).join(' ')
+      );
       const listClass = block.ordered
-        ? 'list-decimal pl-5 space-y-1.5 text-[15px] text-slate-800'
-        : 'list-disc pl-5 space-y-1.5 text-[15px] text-slate-800';
+        ? 'list-decimal ps-5 space-y-1.5 text-[15px] text-slate-800'
+        : 'list-disc ps-5 space-y-1.5 text-[15px] text-slate-800';
       return (
-        <ListTag start={block.ordered ? block.start : undefined} className={listClass}>
+        <ListTag dir={listDir} start={block.ordered ? block.start : undefined} className={listClass}>
           {block.items.map((item, idx) => (
-            <li key={idx} className="space-y-1.5">
+            <li
+              key={idx}
+              dir={detectTextDirection(extractPreviewBlocksPlain(item.blocks))}
+              className="space-y-1.5"
+            >
               {item.blocks.map((child, cIdx) => (
                 <BlockView key={cIdx} block={child} assetUrls={assetUrls} />
               ))}
@@ -379,6 +402,9 @@ function BlockView({
         );
       }
       const src = assetUrls[block.relativePath];
+      const maxImgW = block.displayWidth
+        ? Math.min(460, Math.max(48, block.displayWidth))
+        : 460;
       return (
         <figure className="space-y-2">
           <div className="p-2 rounded-md border border-slate-200 bg-slate-50 inline-block max-w-full">
@@ -387,7 +413,8 @@ function BlockView({
                 src={src}
                 alt={block.alt}
                 referrerPolicy="no-referrer"
-                className="max-w-full h-auto rounded"
+                style={{ maxWidth: `${maxImgW}px` }}
+                className="w-auto max-w-full max-h-[380px] object-contain h-auto rounded"
               />
             ) : (
               <div className="px-4 py-6 text-xs font-sans text-slate-500">
@@ -689,11 +716,12 @@ function BlockView({
 }
 
 function TableView({ table }: { table: TableBlockNode }) {
-  const alignClass = (idx: number) => {
+  const alignClass = (idx: number, dir: 'rtl' | 'ltr') => {
     const a = table.alignments[idx];
     if (a === 'right') return 'text-right tabular-nums';
     if (a === 'center') return 'text-center';
-    return 'text-left';
+    if (a === 'left') return 'text-left';
+    return dir === 'rtl' ? 'text-right' : 'text-left';
   };
 
   return (
@@ -701,24 +729,35 @@ function TableView({ table }: { table: TableBlockNode }) {
       <table className="w-full text-sm border-collapse">
         <thead>
           <tr className="bg-slate-50 border-b border-slate-200">
-            {table.headers.map((cell, idx) => (
-              <th
-                key={idx}
-                className={`px-3 py-2 font-semibold text-slate-900 ${alignClass(idx)}`}
-              >
-                <InlineSequence nodes={cell.children} />
-              </th>
-            ))}
+            {table.headers.map((cell, idx) => {
+              const dir = detectTextDirection(extractPreviewInlinesPlain(cell.children));
+              return (
+                <th
+                  key={idx}
+                  dir={dir}
+                  className={`px-3 py-2 font-semibold text-slate-900 ${alignClass(idx, dir)}`}
+                >
+                  <InlineSequence nodes={cell.children} />
+                </th>
+              );
+            })}
           </tr>
         </thead>
         <tbody className="divide-y divide-slate-200">
           {table.rows.map((row, rIdx) => (
             <tr key={rIdx} className="bg-white">
-              {row.map((cell, cIdx) => (
-                <td key={cIdx} className={`px-3 py-2 text-slate-700 ${alignClass(cIdx)}`}>
-                  <InlineSequence nodes={cell.children} />
-                </td>
-              ))}
+              {row.map((cell, cIdx) => {
+                const dir = detectTextDirection(extractPreviewInlinesPlain(cell.children));
+                return (
+                  <td
+                    key={cIdx}
+                    dir={dir}
+                    className={`px-3 py-2 text-slate-700 ${alignClass(cIdx, dir)}`}
+                  >
+                    <InlineSequence nodes={cell.children} />
+                  </td>
+                );
+              })}
             </tr>
           ))}
         </tbody>
@@ -762,6 +801,7 @@ function InlineSequence({ nodes }: { nodes: InlineNode[] }) {
             return (
               <code
                 key={idx}
+                dir="ltr"
                 className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[12px] text-slate-800"
               >
                 {node.value}
@@ -771,6 +811,7 @@ function InlineSequence({ nodes }: { nodes: InlineNode[] }) {
             return (
               <code
                 key={idx}
+                dir="ltr"
                 className={`px-1 py-0.5 rounded font-mono text-[12px] ${
                   node.degraded
                     ? 'bg-amber-100 text-amber-900'
@@ -781,7 +822,8 @@ function InlineSequence({ nodes }: { nodes: InlineNode[] }) {
                 ${node.latex}$
               </code>
             );
-          case 'link':
+          case 'link': {
+            const hasChildren = extractPreviewInlinesPlain(node.children).trim().length > 0;
             return (
               <a
                 key={idx}
@@ -790,9 +832,10 @@ function InlineSequence({ nodes }: { nodes: InlineNode[] }) {
                 rel="noopener noreferrer"
                 className="text-teal-700 hover:text-teal-800 underline underline-offset-2"
               >
-                <InlineSequence nodes={node.children} />
+                {hasChildren ? <InlineSequence nodes={node.children} /> : node.title || node.url}
               </a>
             );
+          }
           case 'footnoteRef':
             return (
               <sup key={idx} className="font-sans text-[11px] font-semibold text-teal-700 ml-0.5">
@@ -822,4 +865,48 @@ function InlineSequence({ nodes }: { nodes: InlineNode[] }) {
       })}
     </>
   );
+}
+
+function extractPreviewInlinesPlain(nodes: InlineNode[]): string {
+  return nodes
+    .map((n) => {
+      switch (n.type) {
+        case 'text':
+        case 'inlineCode':
+          return n.value;
+        case 'inlineMath':
+          return n.latex;
+        case 'badge':
+          return n.text;
+        case 'strong':
+        case 'emphasis':
+        case 'underline':
+        case 'strikethrough':
+        case 'link':
+          return extractPreviewInlinesPlain(n.children);
+        case 'footnoteRef':
+          return '';
+        case 'lineBreak':
+          return ' ';
+      }
+    })
+    .join('');
+}
+
+function extractPreviewBlocksPlain(blocks: BlockNode[]): string {
+  return blocks
+    .map((b) => {
+      if (b.type === 'paragraph' || b.type === 'heading') {
+        return extractPreviewInlinesPlain(b.children);
+      }
+      if (b.type === 'blockquote' || b.type === 'callout') {
+        return extractPreviewBlocksPlain(b.children);
+      }
+      if (b.type === 'list') {
+        return b.items.map((i) => extractPreviewBlocksPlain(i.blocks)).join(' ');
+      }
+      return '';
+    })
+    .filter(Boolean)
+    .join(' ');
 }

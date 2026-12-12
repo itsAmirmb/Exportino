@@ -42,8 +42,11 @@ function inlineText(nodes: InlineNode[]): string {
         case 'emphasis':
         case 'underline':
         case 'strikethrough':
-        case 'link':
           return inlineText(n.children);
+        case 'link': {
+          const text = inlineText(n.children);
+          return text || n.title || n.url || '';
+        }
         case 'footnoteRef':
           return '';
         case 'lineBreak':
@@ -57,14 +60,22 @@ function inlineText(nodes: InlineNode[]): string {
     .trim();
 }
 
-function slugifyHeading(text: string): string {
-  const base = text
+/**
+ * GitHub Flavored Markdown (GFM) Unicode-aware heading slugifier.
+ * Preserves Persian/Arabic/CJK/Cyrillic/Latin letters, digits, combining marks, underscores,
+ * and hyphens while stripping invisible BiDi marks and punctuation.
+ */
+export function slugifyHeadingGfm(text: string): string {
+  return text
+    .normalize('NFC')
     .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .replace(/[^\p{L}\p{N}\p{M}\s_-]/gu, '')
     .trim()
     .replace(/\s+/g, '-')
-    .slice(0, 48);
-  return base || 'section';
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 72);
 }
 
 function extractLeadingBlockHeading(blocks: BlockNode[]): string | null {
@@ -94,13 +105,17 @@ export function buildDocumentToc(doc: SemanticDocument): DocumentToc {
   const sectionEntryMap = new Map<string, TocEntry>();
   const blockHeadingEntryMap = new Map<string, TocEntry>();
   const usedIds = new Set<string>();
+  const baseCounts = new Map<string, number>();
 
   const allocateId = (rawTitle: string): string => {
-    const slug = slugifyHeading(rawTitle);
-    let candidate = `toc-${slug}`;
-    let suffix = 2;
+    const base = slugifyHeadingGfm(rawTitle) || 'section';
+    const seen = baseCounts.get(base) ?? 0;
+    baseCounts.set(base, seen + 1);
+
+    let candidate = seen === 0 ? base : `${base}-${seen}`;
+    let extra = seen + 1;
     while (usedIds.has(candidate)) {
-      candidate = `toc-${slug}-${suffix++}`;
+      candidate = `${base}-${extra++}`;
     }
     usedIds.add(candidate);
     return candidate;

@@ -234,9 +234,10 @@ export class ChatGptDomAdapter {
 
   public getMessageNodes(root: ParentNode): AdaptedMessageNode[] {
     const isDoc = this.isDocumentNode(root);
+    const activeChatId = isDoc ? this.extractActiveChatIdFromDocument(root) : null;
     const mainScopes = isDoc
       ? this.queryAllDeep(root, 'main, [role="main"], #thread').filter(
-          (el) => !this.isHiddenElement(el)
+          (el) => !this.isHiddenElement(el) && !el.closest('[inert], [role="dialog"], [role="alertdialog"]')
         )
       : [];
 
@@ -246,26 +247,26 @@ export class ChatGptDomAdapter {
     } = { candidate: null, scope: 'document' };
 
     for (const scopeEl of mainScopes) {
-      const attempt = this.detectWithinScope(scopeEl);
+      const attempt = this.detectWithinScope(scopeEl, activeChatId);
       if (attempt && this.isBetterCandidateSet(attempt, bestMatch.candidate)) {
         bestMatch = { candidate: attempt, scope: 'main' };
       }
     }
 
-    const mainHasBothRoles = Boolean(
-      bestMatch.candidate &&
-        bestMatch.candidate.userCount > 0 &&
-        bestMatch.candidate.assistantCount > 0
-    );
-    if (!bestMatch.candidate || !mainHasBothRoles) {
-      const fullAttempt = this.detectWithinScope(root);
+    // Only fall back to full-document scanning when no visible main scope yielded any turns.
+    // Never widen a valid active <main> thread to document-wide search, which could pull
+    // background kept-alive routes, search dialogs, or sidebar previews from unrelated chats.
+    if (!bestMatch.candidate) {
+      const fullAttempt = this.detectWithinScope(root, activeChatId);
       if (fullAttempt && this.isBetterCandidateSet(fullAttempt, bestMatch.candidate)) {
         bestMatch = { candidate: fullAttempt, scope: 'document' };
       }
     }
 
     const candidates = bestMatch.candidate
-      ? [...bestMatch.candidate.elements].sort((a, b) => this.compareDomOrder(a, b))
+      ? [...bestMatch.candidate.elements]
+          .filter((el) => !this.belongsToDifferentConversation(el, activeChatId))
+          .sort((a, b) => this.compareDomOrder(a, b))
       : [];
 
     const usedIds = new Set<string>();
@@ -325,13 +326,18 @@ export class ChatGptDomAdapter {
    * picks the best complete candidate set, and performs a non-overlapping rescue pass for hybrid
    * threads where some turns use newer DOM wrappers without legacy attributes.
    */
-  private detectWithinScope(searchRoot: ParentNode): CandidateSet | null {
+  private detectWithinScope(
+    searchRoot: ParentNode,
+    activeChatId: string | null = null
+  ): CandidateSet | null {
     const sets: CandidateSet[] = [];
+    const isAllowedTurn = (el: HTMLElement): boolean =>
+      !this.isHardExcluded(el) && !this.belongsToDifferentConversation(el, activeChatId);
 
     // Tier 0: 2026 ChatGPT explicit search-unit & prompt/assistant-response containers
     const rawSearchUnits = this.queryAllDeep(searchRoot, SEARCH_UNIT_SELECTOR).filter(
       (el) =>
-        !this.isHardExcluded(el) &&
+        isAllowedTurn(el) &&
         !this.containsPromptComposer(el) &&
         this.hasMeaningfulContent(el)
     );
@@ -346,7 +352,7 @@ export class ChatGptDomAdapter {
     const rawTurnRoleNodes = this.queryAllDeep(searchRoot, TURN_ROLE_SELECTOR).filter((el) => {
       const val = (el.getAttribute('data-turn') ?? '').trim().toLowerCase();
       if (val !== 'user' && !ASSISTANT_ROLE_VALUES.has(val)) return false;
-      return !this.isHardExcluded(el) && this.hasMeaningfulContent(el);
+      return isAllowedTurn(el) && this.hasMeaningfulContent(el);
     });
     const turnRoleElements = this.normalizeTurnElements(
       this.deduplicateKeepOutermost(rawTurnRoleNodes)
@@ -359,7 +365,7 @@ export class ChatGptDomAdapter {
     const rawAuthorRoleNodes = this.queryAllDeep(searchRoot, AUTHOR_ROLE_SELECTOR).filter((el) => {
       const val = (el.getAttribute('data-message-author-role') ?? '').trim().toLowerCase();
       if (val !== 'user' && !ASSISTANT_ROLE_VALUES.has(val)) return false;
-      return !this.isHardExcluded(el) && this.hasMeaningfulContent(el);
+      return isAllowedTurn(el) && this.hasMeaningfulContent(el);
     });
     const authorRoleElements = this.normalizeTurnElements(
       this.deduplicateKeepInnermost(rawAuthorRoleNodes)
@@ -371,7 +377,7 @@ export class ChatGptDomAdapter {
     // Tier 3: Turn containers ([data-testid*="conversation-turn"], [data-turn-id], [data-turn-key], [data-virtualized-turn])
     const rawTurnContainers = this.queryAllDeep(searchRoot, TURN_CONTAINER_SELECTOR).filter(
       (el) =>
-        !this.isHardExcluded(el) &&
+        isAllowedTurn(el) &&
         !this.containsPromptComposer(el) &&
         this.hasMeaningfulContent(el)
     );
@@ -385,6 +391,7 @@ export class ChatGptDomAdapter {
     // Tier 4: Semantic <article> / <section> turns
     const rawStructural = this.queryAllDeep(searchRoot, 'article, section').filter((el) => {
       if (this.isHeuristicExcluded(el)) return false;
+      if (this.belongsToDifferentConversation(el, activeChatId)) return false;
       if (this.containsPromptComposer(el)) return false;
       return this.looksLikeMessageTurn(el) && this.hasMeaningfulContent(el);
     });
@@ -853,8 +860,50 @@ export class ChatGptDomAdapter {
     return false;
   }
 
+  private extractActiveChatIdFromDocument(root: ParentNode): string | null {
+    const docUrl =
+      (this.isDocumentNode(root) ? root.location?.href : '') ||
+      (typeof window !== 'undefined' ? window.location?.href : '');
+    if (!docUrl) return null;
+    const match = docUrl.match(
+      /\/(?:c|g\/[^/]+\/c|share|project\/[^/]+\/c)\/([a-zA-Z0-9_-]+)/
+    );
+    return match?.[1]?.trim() || null;
+  }
+
+  private extractElementConversationId(el: HTMLElement): string | null {
+    const attrSelector =
+      '[data-conversation-id], [data-chatgpt-selection-conversation-id], [data-response-annotation-conversation]';
+    const holder = el.matches(attrSelector) ? el : el.closest<HTMLElement>(attrSelector);
+    if (!holder) return null;
+    const raw =
+      holder.getAttribute('data-conversation-id')?.trim() ||
+      holder.getAttribute('data-chatgpt-selection-conversation-id')?.trim() ||
+      holder.getAttribute('data-response-annotation-conversation')?.trim();
+    return raw || null;
+  }
+
+  private belongsToDifferentConversation(
+    el: HTMLElement,
+    activeChatId: string | null
+  ): boolean {
+    if (!activeChatId) return false;
+    const elConvId = this.extractElementConversationId(el);
+    if (!elConvId) return false;
+    const normalizedEl = elConvId.replace(/^conv-/, '');
+    const normalizedActive = activeChatId.replace(/^conv-/, '');
+    return normalizedEl !== normalizedActive;
+  }
+
   private isHardExcluded(el: HTMLElement): boolean {
-    if (el.closest('nav, [data-chatgpt-chrome], [data-markdown-copy="exclude"]')) return true;
+    if (
+      el.closest(
+        'nav, aside, [role="dialog"], [role="alertdialog"], [role="complementary"], [hidden], [aria-hidden="true"], [inert], [data-chatgpt-chrome], [data-markdown-copy="exclude"]'
+      )
+    ) {
+      return true;
+    }
+    if (this.isHiddenElement(el)) return true;
     if (this.isInsidePromptComposer(el)) return true;
     return false;
   }
@@ -862,11 +911,12 @@ export class ChatGptDomAdapter {
   private isHeuristicExcluded(el: HTMLElement): boolean {
     if (
       el.closest(
-        'nav, header, footer, [data-chatgpt-chrome], [data-markdown-copy="exclude"], [data-testid*="sidebar" i], [data-testid*="history" i]'
+        'nav, aside, header, footer, [role="dialog"], [role="alertdialog"], [role="complementary"], [hidden], [aria-hidden="true"], [inert], [data-chatgpt-chrome], [data-markdown-copy="exclude"], [data-testid*="sidebar" i], [data-testid*="history" i]'
       )
     ) {
       return true;
     }
+    if (this.isHiddenElement(el)) return true;
     if (this.isInsidePromptComposer(el)) return true;
     return false;
   }

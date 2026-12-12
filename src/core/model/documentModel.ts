@@ -163,6 +163,9 @@ export interface ImageBlockNode {
   originalUrl?: string;
   width?: number;
   height?: number;
+  /** Rendered CSS display dimensions captured from the live ChatGPT layout */
+  displayWidth?: number;
+  displayHeight?: number;
   status: 'preserved' | 'unavailable';
   warningMessage?: string;
 }
