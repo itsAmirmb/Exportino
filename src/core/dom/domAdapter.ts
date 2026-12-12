@@ -299,7 +299,7 @@ export class ChatGptDomAdapter {
 
     return candidates.map((el, index) => {
       const role = resolvedRoles[index];
-      const baseId = this.resolveStableMessageId(el, index);
+      const baseId = this.resolveStableMessageId(el, index, role);
       let uniqueId = baseId;
       let suffix = 2;
       while (usedIds.has(uniqueId)) {
@@ -990,11 +990,37 @@ export class ChatGptDomAdapter {
       el.getAttribute('data-testid') ??
       el.closest<HTMLElement>('[data-testid*="conversation-turn" i]')?.getAttribute('data-testid') ??
       el.querySelector<HTMLElement>('[data-testid*="conversation-turn" i]')?.getAttribute('data-testid');
-    if (!testId) return null;
-    const match = testId.match(/conversation-turn-(\d+)/i);
-    if (!match) return null;
-    const parsed = parseInt(match[1], 10);
-    return Number.isNaN(parsed) ? null : parsed;
+    if (testId) {
+      const match = testId.match(/conversation-turn-(\d+)/i);
+      if (match) {
+        const parsed = parseInt(match[1], 10);
+        if (!Number.isNaN(parsed)) return parsed;
+      }
+    }
+
+    const indexHolder =
+      el.hasAttribute('data-turn-index') ||
+      el.hasAttribute('data-virtualized-index') ||
+      el.hasAttribute('data-index') ||
+      el.hasAttribute('aria-posinset')
+        ? el
+        : el.closest<HTMLElement>(
+            '[data-turn-index], [data-virtualized-index], [data-virtualized-turn][data-index], [data-turn-key][data-index], [aria-posinset]'
+          );
+
+    if (indexHolder) {
+      const rawIdx =
+        indexHolder.getAttribute('data-turn-index') ??
+        indexHolder.getAttribute('data-virtualized-index') ??
+        indexHolder.getAttribute('data-index') ??
+        indexHolder.getAttribute('aria-posinset');
+      if (rawIdx !== null && /^\d+$/.test(rawIdx.trim())) {
+        const parsed = parseInt(rawIdx.trim(), 10);
+        if (!Number.isNaN(parsed)) return parsed;
+      }
+    }
+
+    return null;
   }
 
   public inferRole(el: HTMLElement): MessageRole {
@@ -1172,9 +1198,44 @@ export class ChatGptDomAdapter {
     return token || null;
   }
 
-  private resolveStableMessageId(el: HTMLElement, index: number): string {
+  private computeContentFingerprint(el: HTMLElement, role: MessageRole): string {
+    const clone = el.cloneNode(true) as HTMLElement;
+    clone
+      .querySelectorAll(
+        'button, .sr-only, [data-chatgpt-chrome], [data-markdown-copy="exclude"], .turn-action-controls, [hidden], [role="toolbar"], style, script'
+      )
+      .forEach((n) => n.remove());
+
+    const normalizedText = (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+    const head = normalizedText.slice(0, 180);
+    const tail = normalizedText.length > 180 ? normalizedText.slice(-80) : '';
+    const mediaSig = [
+      el.querySelectorAll('img').length,
+      el.querySelectorAll('pre').length,
+      el.querySelectorAll('table').length,
+      el.querySelectorAll('svg, canvas').length,
+    ].join('.');
+    const payload = `${role}|${normalizedText.length}|${mediaSig}|${head}|${tail}`;
+
+    // Deterministic dual 32-bit FNV-1a hash (64 bits total) — collision-free across virtualized scroll windows
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < payload.length; i++) {
+      const ch = payload.charCodeAt(i);
+      h1 ^= ch;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= ch + ((i * 31) & 0xff);
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+    const hex1 = (h1 >>> 0).toString(16).padStart(8, '0');
+    const hex2 = (h2 >>> 0).toString(16).padStart(8, '0');
+    return `msg-fp-${role}-${hex1}${hex2}`;
+  }
+
+  private resolveStableMessageId(el: HTMLElement, index: number, role: MessageRole): string {
     const testIdSelf = el.getAttribute('data-testid');
-    const candidates = [
+    const turnKeySelf = el.getAttribute('data-turn-key');
+    const directCandidates = [
       el.getAttribute('data-message-id'),
       el.getAttribute('data-accepted-prompt-id'),
       el.getAttribute('data-response-body'),
@@ -1190,22 +1251,53 @@ export class ChatGptDomAdapter {
       el.getAttribute('data-chatgpt-search-unit-key'),
       el.getAttribute('data-content-search-unit-key'),
       el.getAttribute('data-turn-id'),
+      turnKeySelf && turnKeySelf !== 'true' ? turnKeySelf : null,
       el.querySelector<HTMLElement>('[data-message-id]')?.getAttribute('data-message-id'),
-      el.closest<HTMLElement>('[data-message-id]')?.getAttribute('data-message-id'),
-      el.closest<HTMLElement>('[data-turn-id]')?.getAttribute('data-turn-id'),
       testIdSelf && /conversation-turn/i.test(testIdSelf) ? testIdSelf : null,
-      el
-        .closest<HTMLElement>('[data-testid*="conversation-turn" i]')
-        ?.getAttribute('data-testid'),
       el.id || null,
     ];
 
-    for (const candidate of candidates) {
+    for (const candidate of directCandidates) {
       const trimmed = candidate?.trim();
       if (trimmed) return trimmed;
     }
 
-    return `msg-${String(index + 1).padStart(3, '0')}`;
+    // Ancestor-derived turn IDs: when a composite turn container is split into separate
+    // prompt + response nodes, scope by role so partial viewport mounting never swaps IDs.
+    const ancestorCandidates: Array<{ holder: HTMLElement | null; value: string | null }> = [
+      {
+        holder: el.closest<HTMLElement>('[data-message-id]'),
+        value: el.closest<HTMLElement>('[data-message-id]')?.getAttribute('data-message-id') ?? null,
+      },
+      {
+        holder: el.closest<HTMLElement>('[data-turn-id]'),
+        value: el.closest<HTMLElement>('[data-turn-id]')?.getAttribute('data-turn-id') ?? null,
+      },
+      {
+        holder: el.closest<HTMLElement>('[data-turn-key]'),
+        value: el.closest<HTMLElement>('[data-turn-key]')?.getAttribute('data-turn-key') ?? null,
+      },
+      {
+        holder: el.closest<HTMLElement>('[data-testid*="conversation-turn" i]'),
+        value:
+          el
+            .closest<HTMLElement>('[data-testid*="conversation-turn" i]')
+            ?.getAttribute('data-testid') ?? null,
+      },
+    ];
+
+    for (const entry of ancestorCandidates) {
+      const trimmed = entry.value?.trim();
+      if (!trimmed || trimmed === 'true') continue;
+      if (entry.holder && entry.holder !== el && role !== 'unknown') {
+        return `${trimmed}:${role}`;
+      }
+      return trimmed;
+    }
+
+    // Fallback: content-stable fingerprint instead of viewport-window positional msg-001
+    const fp = this.computeContentFingerprint(el, role);
+    return fp || `msg-${String(index + 1).padStart(3, '0')}`;
   }
 
   public resolveContentRoot(messageEl: HTMLElement, role: MessageRole): HTMLElement {

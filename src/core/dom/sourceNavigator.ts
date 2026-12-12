@@ -30,81 +30,121 @@ export class SourceNavigator {
   private activeElement: HTMLElement | null = null;
   private activeBadge: HTMLElement | null = null;
   private activeNavigationToken = 0;
+  private navigating = false;
 
   constructor(
     private adapter: ChatGptDomAdapter = new ChatGptDomAdapter(),
     private hydrator: ConversationHydrator = new ConversationHydrator(adapter)
   ) {}
 
+  public isNavigating(): boolean {
+    return this.navigating;
+  }
+
   public async navigateToTarget(
     root: ParentNode,
     target: ParsedSourceTarget,
-    options: { maxWaitMs?: number } = {}
+    options: { maxWaitMs?: number; maxSteps?: number; maxDurationMs?: number } = {}
   ): Promise<{ found: boolean; matchedBy?: 'id' | 'snippet' | 'index'; role?: MessageRole }> {
     const token = ++this.activeNavigationToken;
     const maxWaitMs = options.maxWaitMs ?? 10000;
-    const deadline = Date.now() + maxWaitMs;
+    const maxSteps = options.maxSteps ?? 400;
+    const maxDurationMs = options.maxDurationMs ?? 20_000;
+    const mountDeadline = Date.now() + maxWaitMs;
 
-    // Step 1: Wait until at least one conversation turn is mounted (handles fresh tab opens / SPA load)
-    let nodes = this.adapter.getMessageNodes(root);
-    while (nodes.length === 0 && Date.now() < deadline) {
+    this.navigating = true;
+    try {
+      // Step 1: Wait until at least one conversation turn is mounted (handles fresh tab opens / SPA load)
+      let nodes = this.adapter.getMessageNodes(root);
+      while (nodes.length === 0 && Date.now() < mountDeadline) {
+        if (token !== this.activeNavigationToken) return { found: false };
+        await this.delay(220);
+        nodes = this.adapter.getMessageNodes(root);
+      }
       if (token !== this.activeNavigationToken) return { found: false };
-      await this.delay(220);
-      nodes = this.adapter.getMessageNodes(root);
-    }
-    if (token !== this.activeNavigationToken) return { found: false };
 
-    // Step 2: Try immediate match against currently mounted turns
-    const immediate = this.matchMountedNode(root, nodes, target);
-    if (immediate) {
-      this.scrollAndHighlight(root, immediate.node.element, immediate.node.role);
-      return { found: true, matchedBy: immediate.matchedBy, role: immediate.node.role };
-    }
+      // Step 2: Try immediate match against currently mounted turns
+      const immediate = this.matchMountedNode(root, nodes, target);
+      if (immediate) {
+        this.scrollAndHighlight(root, immediate.node.element, immediate.node.role);
+        return { found: true, matchedBy: immediate.matchedBy, role: immediate.node.role };
+      }
 
-    // Step 3: Target may be off-screen in a long virtualized ChatGPT thread — run a guided top-to-bottom search
-    const scrollContainer = this.hydrator.findScrollContainer(root, nodes[0]?.element ?? null);
-    if (scrollContainer && scrollContainer.scrollHeight > scrollContainer.clientHeight + 24) {
-      const originalBehavior = scrollContainer.style.scrollBehavior;
-      try {
-        scrollContainer.style.scrollBehavior = 'auto';
-        this.hydrator.scrollContainerTo(scrollContainer, 0);
-        await this.delay(180);
+      // Step 3: Target may be off-screen in a very large or dynamically loaded virtualized thread.
+      // Run a guided top-to-bottom search that adapts to dynamic scrollHeight growth until settled.
+      const scrollContainer = this.hydrator.findScrollContainer(root, nodes[0]?.element ?? null);
+      if (scrollContainer && scrollContainer.scrollHeight > scrollContainer.clientHeight + 24) {
+        const originalBehavior = scrollContainer.style.scrollBehavior;
+        const searchDeadline = Date.now() + maxDurationMs;
+        try {
+          scrollContainer.style.scrollBehavior = 'auto';
+          this.hydrator.scrollContainerTo(scrollContainer, 0);
+          await this.delay(180);
 
-        const viewportHeight = Math.max(320, scrollContainer.clientHeight);
-        const stepPx = Math.max(260, Math.floor(viewportHeight * 0.7));
-        let cursor = 0;
+          let cursor = scrollContainer.scrollTop;
+          let bottomStableChecks = 0;
 
-        for (let step = 0; step < 75; step++) {
-          if (token !== this.activeNavigationToken) return { found: false };
+          for (let step = 0; step < maxSteps && Date.now() < searchDeadline; step++) {
+            if (token !== this.activeNavigationToken) return { found: false };
 
-          const currentNodes = this.adapter.getMessageNodes(root);
-          const match = this.matchMountedNode(root, currentNodes, target);
-          if (match) {
-            scrollContainer.style.scrollBehavior = originalBehavior;
-            this.scrollAndHighlight(root, match.node.element, match.node.role);
-            return { found: true, matchedBy: match.matchedBy, role: match.node.role };
+            const currentNodes = this.adapter.getMessageNodes(root);
+            const match = this.matchMountedNode(root, currentNodes, target);
+            if (match) {
+              scrollContainer.style.scrollBehavior = originalBehavior;
+              this.scrollAndHighlight(root, match.node.element, match.node.role);
+              return { found: true, matchedBy: match.matchedBy, role: match.node.role };
+            }
+
+            const viewportHeight = Math.max(320, scrollContainer.clientHeight);
+            const stepPx = Math.max(260, Math.floor(viewportHeight * 0.72));
+            const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
+
+            if (scrollContainer.scrollTop >= maxScrollTop - 8 || cursor >= maxScrollTop - 8) {
+              // Wait briefly to see if additional content dynamically appends at the end
+              this.hydrator.scrollContainerTo(scrollContainer, maxScrollTop);
+              await this.delay(220);
+              if (token !== this.activeNavigationToken) return { found: false };
+
+              const settledMax = Math.max(
+                0,
+                scrollContainer.scrollHeight - Math.max(320, scrollContainer.clientHeight)
+              );
+              if (settledMax > maxScrollTop + 8) {
+                bottomStableChecks = 0;
+                cursor = scrollContainer.scrollTop;
+                continue;
+              }
+              bottomStableChecks += 1;
+              if (bottomStableChecks >= 2) {
+                break;
+              }
+              continue;
+            }
+
+            bottomStableChecks = 0;
+            cursor = Math.min(Math.max(cursor, scrollContainer.scrollTop) + stepPx, maxScrollTop);
+            this.hydrator.scrollContainerTo(scrollContainer, cursor);
+            await this.delay(140);
           }
-
-          const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
-          if (cursor >= maxScrollTop - 4) break;
-          cursor = Math.min(cursor + stepPx, maxScrollTop);
-          this.hydrator.scrollContainerTo(scrollContainer, cursor);
-          await this.delay(160);
+        } finally {
+          scrollContainer.style.scrollBehavior = originalBehavior;
         }
-      } finally {
-        scrollContainer.style.scrollBehavior = originalBehavior;
+      }
+
+      // Step 4: Final fallback check by index/role if still not matched by ID/snippet
+      const finalNodes = this.adapter.getMessageNodes(root);
+      const fallback = this.matchByIndexFallback(finalNodes, target);
+      if (fallback) {
+        this.scrollAndHighlight(root, fallback.element, fallback.role);
+        return { found: true, matchedBy: 'index', role: fallback.role };
+      }
+
+      return { found: false };
+    } finally {
+      if (token === this.activeNavigationToken) {
+        this.navigating = false;
       }
     }
-
-    // Step 4: Final fallback check by index/role if still not matched by ID/snippet
-    const finalNodes = this.adapter.getMessageNodes(root);
-    const fallback = this.matchByIndexFallback(finalNodes, target);
-    if (fallback) {
-      this.scrollAndHighlight(root, fallback.element, fallback.role);
-      return { found: true, matchedBy: 'index', role: fallback.role };
-    }
-
-    return { found: false };
   }
 
   public matchMountedNode(

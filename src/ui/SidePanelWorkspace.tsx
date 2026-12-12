@@ -13,7 +13,14 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useMemo, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import {
   buildCompositeSourceKey,
   type CollectedMessageItem,
@@ -71,6 +78,122 @@ function summarizeFeatures(f: ContentFeatureCounts): string[] {
   if (f.charts > 0) parts.push(`${f.charts} ${f.charts === 1 ? 'chart' : 'charts'}`);
   if (f.links > 0) parts.push(`${f.links} ${f.links === 1 ? 'link' : 'links'}`);
   return parts;
+}
+
+interface ScrollAnchorState {
+  anchorId: string | null;
+  anchorOffsetTop: number;
+  scrollTop: number;
+}
+
+function escapeAttrSelector(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+/**
+ * Keeps the user's exact reading position locked to their currently visible item
+ * when large lists update dynamically (e.g., earlier turns prepended, items added/reordered)
+ * or when toggling between Side Panel tabs.
+ */
+function useAnchoredListScroll(
+  itemIdsKey: string,
+  isVisible: boolean,
+  resetKey?: string
+) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const anchorRef = useRef<ScrollAnchorState>({
+    anchorId: null,
+    anchorOffsetTop: 0,
+    scrollTop: 0,
+  });
+  const lastResetKeyRef = useRef<string | undefined>(resetKey);
+  const wasVisibleRef = useRef<boolean>(isVisible);
+
+  const captureAnchor = useCallback(() => {
+    const el = containerRef.current;
+    if (!el || !isVisible) return;
+
+    const scrollTop = el.scrollTop;
+    const containerTop = el.getBoundingClientRect().top;
+    const children = el.children;
+    const count = children.length;
+
+    let anchorId: string | null = null;
+    let anchorOffsetTop = 0;
+
+    if (count > 0) {
+      // Binary search for the first child whose bottom extends past containerTop + 4 (O(log N) layout reads)
+      let lo = 0;
+      let hi = count - 1;
+      let firstVisibleIdx = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const rect = children[mid].getBoundingClientRect();
+        if (rect.bottom > containerTop + 4) {
+          firstVisibleIdx = mid;
+          hi = mid - 1;
+        } else {
+          lo = mid + 1;
+        }
+      }
+
+      if (firstVisibleIdx >= 0) {
+        const targetChild = children[firstVisibleIdx] as HTMLElement;
+        const id = targetChild.getAttribute('data-scroll-item-id');
+        if (id) {
+          anchorId = id;
+          anchorOffsetTop = targetChild.getBoundingClientRect().top - containerTop;
+        }
+      }
+    }
+
+    anchorRef.current = { anchorId, anchorOffsetTop, scrollTop };
+  }, [isVisible]);
+
+  // Reset scroll cleanly only when switching to a completely different conversation
+  useLayoutEffect(() => {
+    if (resetKey !== lastResetKeyRef.current) {
+      lastResetKeyRef.current = resetKey;
+      anchorRef.current = { anchorId: null, anchorOffsetTop: 0, scrollTop: 0 };
+      if (containerRef.current) {
+        containerRef.current.scrollTop = 0;
+      }
+    }
+  }, [resetKey]);
+
+  // Restore scroll position when returning to a hidden tab and compensate for prepended/resized items
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    const becameVisible = isVisible && !wasVisibleRef.current;
+    wasVisibleRef.current = isVisible;
+
+    if (!el || !isVisible) return;
+
+    const { anchorId, anchorOffsetTop, scrollTop } = anchorRef.current;
+
+    if (becameVisible && scrollTop > 0) {
+      el.scrollTop = scrollTop;
+    }
+
+    if (scrollTop > 4 && anchorId) {
+      const anchorEl = el.querySelector<HTMLElement>(
+        `[data-scroll-item-id="${escapeAttrSelector(anchorId)}"]`
+      );
+      if (anchorEl) {
+        const containerTop = el.getBoundingClientRect().top;
+        const newOffsetTop = anchorEl.getBoundingClientRect().top - containerTop;
+        const delta = newOffsetTop - anchorOffsetTop;
+        if (Math.abs(delta) > 1) {
+          el.scrollTop = Math.max(0, el.scrollTop + delta);
+        }
+      }
+    }
+
+    // Refresh anchor snapshot after layout stabilization
+    captureAnchor();
+  }, [itemIdsKey, isVisible, captureAnchor]);
+
+  return { containerRef, handleScroll: captureAnchor };
 }
 
 export function SidePanelWorkspace({
@@ -135,6 +258,25 @@ export function SidePanelWorkspace({
   }, [collectionItems]);
 
   const warnings = diagnostics.filter((d) => d.severity === 'warning' || d.severity === 'error');
+
+  const currentMessageIdsKey = useMemo(
+    () => messages.map((m) => m.id).join('\u0001'),
+    [messages]
+  );
+  const collectionItemIdsKey = useMemo(
+    () => collectionItems.map((i) => i.itemId).join('\u0001'),
+    [collectionItems]
+  );
+
+  const currentListScroll = useAnchoredListScroll(
+    currentMessageIdsKey,
+    tab === 'current',
+    conversationId
+  );
+  const collectionListScroll = useAnchoredListScroll(
+    collectionItemIdsKey,
+    tab === 'collection'
+  );
 
   const toggleMessage = (id: string) => {
     if (selectedSet.has(id)) {
@@ -261,9 +403,8 @@ export function SidePanelWorkspace({
       )}
 
       {/* TAB 1: CURRENT CONVERSATION SELECTION */}
-      {tab === 'current' && (
-        <>
-          <div className="px-4 py-2 border-b border-slate-100 flex items-center justify-between gap-2 text-xs">
+      <div className={tab === 'current' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+        <div className="px-4 py-2 border-b border-slate-100 flex items-center justify-between gap-2 text-xs">
             <div className="min-w-0">
               <p className="font-medium text-slate-800 truncate">
                 {conversationTitle || 'Active Conversation'}
@@ -301,7 +442,11 @@ export function SidePanelWorkspace({
             </span>
           </div>
 
-          <div className="flex-1 overflow-y-auto thin-scroll divide-y divide-slate-100">
+          <div
+            ref={currentListScroll.containerRef}
+            onScroll={currentListScroll.handleScroll}
+            className="flex-1 overflow-y-auto thin-scroll [overflow-anchor:none] divide-y divide-slate-100"
+          >
             {messages.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-500">
                 No messages detected in the active conversation.
@@ -317,6 +462,7 @@ export function SidePanelWorkspace({
                 return (
                   <div
                     key={msg.id}
+                    data-scroll-item-id={msg.id}
                     className={`px-4 py-3 transition-colors ${
                       isSelected ? 'bg-teal-50/40' : 'bg-white hover:bg-slate-50'
                     }`}
@@ -450,12 +596,10 @@ export function SidePanelWorkspace({
               <span>Export Current Chat Only</span>
             </button>
           </div>
-        </>
-      )}
+      </div>
 
       {/* TAB 2: PERSISTENT MULTI-CONVERSATION COLLECTION */}
-      {tab === 'collection' && (
-        <>
+      <div className={tab === 'collection' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
           <div className="px-4 py-2 border-b border-slate-100 flex items-center justify-between gap-2 text-xs">
             <span className="text-slate-600 tabular-nums">
               {distinctSourceCount} {distinctSourceCount === 1 ? 'source' : 'sources'} ·{' '}
@@ -472,7 +616,11 @@ export function SidePanelWorkspace({
             )}
           </div>
 
-          <div className="flex-1 overflow-y-auto thin-scroll divide-y divide-slate-100">
+          <div
+            ref={collectionListScroll.containerRef}
+            onScroll={collectionListScroll.handleScroll}
+            className="flex-1 overflow-y-auto thin-scroll [overflow-anchor:none] divide-y divide-slate-100"
+          >
             {collectionItems.length === 0 ? (
               <div className="p-6 text-center space-y-2">
                 <Layers className="w-6 h-6 text-slate-300 mx-auto" />
@@ -497,7 +645,11 @@ export function SidePanelWorkspace({
                 );
 
                 return (
-                  <div key={item.itemId} className="px-4 py-3 bg-white hover:bg-slate-50/70 transition-colors">
+                  <div
+                    key={item.itemId}
+                    data-scroll-item-id={item.itemId}
+                    className="px-4 py-3 bg-white hover:bg-slate-50/70 transition-colors"
+                  >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">
                         <p className="text-[11px] font-medium text-slate-500 truncate">
@@ -694,12 +846,19 @@ export function SidePanelWorkspace({
               </span>
             </button>
           </div>
-        </>
-      )}
+      </div>
 
       {/* TAB 3: LIVE STANDALONE DOCUMENT PREVIEW (used in Chrome Side Panel) */}
-      {tab === 'preview' && previewContent !== undefined && (
-        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{previewContent}</div>
+      {previewContent !== undefined && (
+        <div
+          className={
+            tab === 'preview'
+              ? 'flex-1 min-h-0 flex flex-col overflow-hidden'
+              : 'hidden'
+          }
+        >
+          {previewContent}
+        </div>
       )}
     </div>
   );

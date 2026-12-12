@@ -16,7 +16,9 @@ export interface CachedTurnRecord {
 export interface HydrationSweepOptions {
   stepDelayMs?: number;
   maxSteps?: number;
+  maxDurationMs?: number;
   force?: boolean;
+  interruptOnUserScroll?: boolean;
 }
 
 export interface HarvestOptions {
@@ -34,6 +36,7 @@ export class ConversationHydrator {
   private cache = new Map<string, CachedTurnRecord>();
   private seenCounter = 0;
   private hydratedConversationKeys = new Set<string>();
+  private seenVirtualizedKeys = new Set<string>();
   private inFlightSweep: Promise<DetectedMessageSummary[]> | null = null;
   private sweepGeneration = 0;
 
@@ -58,6 +61,7 @@ export class ConversationHydrator {
     this.cache.clear();
     this.seenCounter = 0;
     this.hydratedConversationKeys.clear();
+    this.seenVirtualizedKeys.clear();
     this.sweepGeneration += 1;
     this.inFlightSweep = null;
   }
@@ -102,6 +106,7 @@ export class ConversationHydrator {
           this.cache.clear();
           this.seenCounter = 0;
           this.hydratedConversationKeys.delete(conversationKey);
+          this.seenVirtualizedKeys.delete(conversationKey);
         }
       }
       return this.getOrderedSummaries();
@@ -110,15 +115,27 @@ export class ConversationHydrator {
     const summaries = this.detector.summarizeAdaptedNodes(adapted);
     const scrollContainer = this.findScrollContainer(root, adapted[0]?.element ?? null);
     const isLikelyVirtualized = this.isLikelyVirtualizedThread(root, scrollContainer, adapted.length);
+    if (isLikelyVirtualized) {
+      this.seenVirtualizedKeys.add(conversationKey);
+    }
 
-    // When the conversation is short / non-virtualized (e.g. a brand-new chat or small thread),
-    // any previously cached record whose live DOM element is now detached cannot be a recycled
-    // off-screen turn — it belongs to a replaced/cleared conversation and must be pruned.
-    if (!isLikelyVirtualized && !this.isSweeping() && this.cache.size > 0) {
+    // When the conversation has never been virtualized / scrollable (e.g. a brand-new or short thread),
+    // prune any previously cached record whose live DOM element is now detached.
+    // Once a thread is known to be virtualized/scrollable, never drop off-screen cached turns!
+    if (
+      !isLikelyVirtualized &&
+      !this.seenVirtualizedKeys.has(conversationKey) &&
+      !this.isSweeping() &&
+      this.cache.size > 0
+    ) {
       const mountedIds = new Set(adapted.map((n) => n.id));
       const mountedElements = new Set(adapted.map((n) => n.element));
       for (const [cachedId, cachedRec] of this.cache.entries()) {
-        if (!cachedRec.liveElement.isConnected && !mountedIds.has(cachedId) && !mountedElements.has(cachedRec.liveElement)) {
+        if (
+          !cachedRec.liveElement.isConnected &&
+          !mountedIds.has(cachedId) &&
+          !mountedElements.has(cachedRec.liveElement)
+        ) {
           this.cache.delete(cachedId);
         }
       }
@@ -131,6 +148,8 @@ export class ConversationHydrator {
         ? scrollContainer.getBoundingClientRect().top
         : 0;
     const containerScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
+
+    let prevMountedOffset: number | null = null;
 
     for (let i = 0; i < adapted.length; i++) {
       const node = adapted[i];
@@ -147,12 +166,35 @@ export class ConversationHydrator {
         // Ignore detached/non-layout elements
       }
 
-      let existing = this.cache.get(node.id);
+      // Enforce strictly non-decreasing vertical offsets across simultaneously mounted DOM nodes
+      // so dynamic virtualizer height recalculations cannot invert adjacent turns.
+      if (verticalOffset !== null && prevMountedOffset !== null && verticalOffset <= prevMountedOffset) {
+        verticalOffset = prevMountedOffset + 1;
+      }
+      if (verticalOffset !== null) {
+        prevMountedOffset = verticalOffset;
+      }
+
+      let resolvedId = node.id;
+      let existing = this.cache.get(resolvedId);
+
+      // Guard against role collision if a shared container ID was reused across distinct DOM nodes
+      if (
+        existing &&
+        existing.liveElement !== node.element &&
+        existing.role !== 'unknown' &&
+        node.role !== 'unknown' &&
+        existing.role !== node.role
+      ) {
+        resolvedId = `${node.id}:${node.role}`;
+        existing = this.cache.get(resolvedId);
+      }
+
       if (!existing) {
         for (const [cachedId, cachedRec] of this.cache.entries()) {
           if (cachedRec.liveElement === node.element) {
             existing = cachedRec;
-            if (cachedId !== node.id) {
+            if (cachedId !== resolvedId) {
               this.cache.delete(cachedId);
             }
             break;
@@ -163,32 +205,40 @@ export class ConversationHydrator {
 
       if (!existing) {
         this.seenCounter += 1;
-        this.cache.set(node.id, {
-          id: node.id,
+        this.cache.set(resolvedId, {
+          id: resolvedId,
           role: node.role,
           turnNumber,
           verticalOffset,
           firstSeenOrder: this.seenCounter,
-          summary,
+          summary: { ...summary, id: resolvedId },
           liveElement: node.element,
           snapshotElement: cloned,
         });
       } else {
         const nextRole: MessageRole = node.role !== 'unknown' ? node.role : existing.role;
-        const shouldRefreshSnapshot =
-          summary.wordCount >= existing.summary.wordCount ||
-          summary.features.images >= existing.summary.features.images ||
-          node.element.isConnected;
 
-        this.cache.set(node.id, {
+        // Never downgrade a rich captured snapshot with a partially unmounted virtualizer stub,
+        // while still updating on genuine streaming growth, image loads, or user edits.
+        const isStreamingOrRicher =
+          summary.wordCount > existing.summary.wordCount ||
+          (summary.wordCount === existing.summary.wordCount &&
+            summary.features.images >= existing.summary.features.images) ||
+          existing.summary.wordCount === 0;
+        const isSubstantialUpdate =
+          summary.wordCount >= Math.floor(existing.summary.wordCount * 0.85) &&
+          summary.previewText !== existing.summary.previewText;
+        const shouldRefreshSnapshot = isStreamingOrRicher || isSubstantialUpdate;
+
+        this.cache.set(resolvedId, {
           ...existing,
-          id: node.id,
+          id: resolvedId,
           role: nextRole,
           turnNumber: turnNumber ?? existing.turnNumber,
           verticalOffset: verticalOffset ?? existing.verticalOffset,
           summary: shouldRefreshSnapshot
-            ? { ...summary, id: node.id, role: nextRole }
-            : { ...existing.summary, id: node.id, role: nextRole },
+            ? { ...summary, id: resolvedId, role: nextRole }
+            : { ...existing.summary, id: resolvedId, role: nextRole },
           liveElement: node.element.isConnected ? node.element : existing.liveElement,
           snapshotElement: shouldRefreshSnapshot ? cloned : existing.snapshotElement,
         });
@@ -322,7 +372,8 @@ export class ConversationHydrator {
   /**
    * Performs a bounded, non-destructive top-to-bottom hydration sweep across the conversation's
    * scroll container so ChatGPT's React virtualizer mounts all historical turns and triggers
-   * lazy image loading, then restores the user's original scroll position.
+   * lazy image loading, waits for dynamic end-of-content growth to settle, then restores the
+   * user's original scroll position (unless interrupted by manual user scrolling).
    */
   public async hydrateFullConversation(
     root: ParentNode,
@@ -347,8 +398,10 @@ export class ConversationHydrator {
     const myGeneration = this.sweepGeneration;
     const isStale = () => myGeneration !== this.sweepGeneration;
 
-    const stepDelayMs = options.stepDelayMs ?? 160;
-    const maxSteps = options.maxSteps ?? 70;
+    const stepDelayMs = options.stepDelayMs ?? 140;
+    const maxSteps = options.maxSteps ?? 450;
+    const maxDurationMs = options.maxDurationMs ?? 30_000;
+    const deadline = Date.now() + maxDurationMs;
 
     const runSweep = async (): Promise<DetectedMessageSummary[]> => {
       if (isStale()) return [];
@@ -374,63 +427,166 @@ export class ConversationHydrator {
         return initial;
       }
 
+      this.seenVirtualizedKeys.add(conversationKey);
+
       const originalScrollTop = scrollContainer.scrollTop;
       const originalScrollBehavior = scrollContainer.style.scrollBehavior;
+      let userInterrupted = false;
+      let reachedEnd = false;
+
+      const onUserScrollInput = () => {
+        userInterrupted = true;
+      };
+      const onUserKeyDown = (e: KeyboardEvent) => {
+        if (
+          e.key === 'ArrowUp' ||
+          e.key === 'ArrowDown' ||
+          e.key === 'PageUp' ||
+          e.key === 'PageDown' ||
+          e.key === 'Home' ||
+          e.key === 'End' ||
+          e.key === ' '
+        ) {
+          userInterrupted = true;
+        }
+      };
+
+      const interruptTarget: EventTarget =
+        typeof window !== 'undefined' ? window : scrollContainer;
+
+      if (options.interruptOnUserScroll) {
+        interruptTarget.addEventListener('wheel', onUserScrollInput, { passive: true, capture: true });
+        interruptTarget.addEventListener('touchstart', onUserScrollInput, { passive: true, capture: true });
+        interruptTarget.addEventListener('pointerdown', onUserScrollInput, { passive: true, capture: true });
+        interruptTarget.addEventListener('keydown', onUserKeyDown as EventListener, { passive: true, capture: true });
+      }
 
       try {
         scrollContainer.style.scrollBehavior = 'auto';
 
-        // Phase 1: Jump to top and handle any lazy-prepended historical chunks if ChatGPT
-        // dynamically expands scrollHeight when reaching scrollTop === 0.
+        // Phase 1: Jump to top and wait until any lazy-prepended historical chunks settle
         this.scrollContainerTo(scrollContainer, 0);
         await this.waitForPaint(stepDelayMs);
-        if (isStale()) return [];
+        if (isStale() || userInterrupted) return this.getOrderedSummaries();
         this.promoteLazyImages(root);
         this.harvestCurrentDom(root, conversationKey);
 
         let topRetries = 0;
+        let topStableChecks = 0;
         let prevHeight = scrollContainer.scrollHeight;
-        while (topRetries < 5) {
-          if (isStale()) return [];
-          if (scrollContainer.scrollTop > 0) {
+        let prevCount = this.cache.size;
+
+        while (topRetries < 12 && Date.now() < deadline) {
+          if (isStale() || userInterrupted) return this.getOrderedSummaries();
+          if (scrollContainer.scrollTop > 4) {
             this.scrollContainerTo(scrollContainer, 0);
-            await this.waitForPaint(stepDelayMs);
-            if (isStale()) return [];
           }
-          const nextHeight = scrollContainer.scrollHeight;
+          await this.waitForPaint(stepDelayMs);
+          if (isStale() || userInterrupted) return this.getOrderedSummaries();
+
           this.promoteLazyImages(root);
           this.harvestCurrentDom(root, conversationKey);
-          if (nextHeight <= prevHeight + 20) break;
-          prevHeight = nextHeight;
+
+          const nextHeight = scrollContainer.scrollHeight;
+          const nextCount = this.cache.size;
+          const grew = nextHeight > prevHeight + 16 || nextCount > prevCount;
+          if (grew) {
+            prevHeight = nextHeight;
+            prevCount = nextCount;
+            topStableChecks = 0;
+          } else {
+            topStableChecks += 1;
+            if (topStableChecks >= 2 || (topRetries === 0 && scrollContainer.scrollTop <= 2)) {
+              break;
+            }
+          }
           topRetries += 1;
         }
 
-        // Phase 2: Step steadily from top to bottom harvesting every virtualized viewport band
-        const viewportHeight = Math.max(320, scrollContainer.clientHeight);
-        const stepPx = Math.max(240, Math.floor(viewportHeight * 0.68));
-        let cursor = 0;
+        // Phase 2: Step steadily from top to the actual dynamically settled end of content.
+        // Re-reads clientHeight and scrollHeight every step and requires consecutive stable
+        // checks at the bottom before concluding all dynamically loaded turns are captured.
+        let cursor = scrollContainer.scrollTop;
         let steps = 0;
+        let bottomStableChecks = 0;
+        const settleDelayMs = Math.max(180, stepDelayMs);
 
-        while (steps < maxSteps) {
-          if (isStale()) return [];
-          const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
-          cursor = Math.min(cursor + stepPx, maxScrollTop);
+        while (steps < maxSteps && Date.now() < deadline) {
+          if (isStale() || userInterrupted) return this.getOrderedSummaries();
+
+          const viewportHeight = Math.max(320, scrollContainer.clientHeight);
+          const stepPx = Math.max(240, Math.floor(viewportHeight * 0.72));
+          const maxScrollBefore = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
+          const countBefore = this.cache.size;
+
+          const baseTop = Math.max(cursor, scrollContainer.scrollTop);
+          cursor = Math.min(baseTop + stepPx, maxScrollBefore);
           this.scrollContainerTo(scrollContainer, cursor);
           await this.waitForPaint(stepDelayMs);
-          if (isStale()) return [];
+          if (isStale() || userInterrupted) return this.getOrderedSummaries();
+
           this.promoteLazyImages(root);
           this.harvestCurrentDom(root, conversationKey);
 
-          const refreshedMax = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
-          if (cursor >= refreshedMax - 4) break;
+          const refreshedViewport = Math.max(320, scrollContainer.clientHeight);
+          const refreshedMax = Math.max(0, scrollContainer.scrollHeight - refreshedViewport);
+          const actualTop = scrollContainer.scrollTop;
+          const countAfter = this.cache.size;
+
+          const atBottom = actualTop >= refreshedMax - 8 || cursor >= refreshedMax - 8;
+          const contentExpanded = refreshedMax > maxScrollBefore + 8 || countAfter > countBefore;
+
+          if (atBottom) {
+            if (contentExpanded) {
+              // More dynamic content just loaded at the end — keep scrolling down!
+              bottomStableChecks = 0;
+              cursor = actualTop;
+            } else {
+              // Perform a deliberate bottom-settle check in case async content arrives shortly after hitting bottom
+              this.scrollContainerTo(scrollContainer, refreshedMax);
+              await this.waitForPaint(settleDelayMs);
+              if (isStale() || userInterrupted) return this.getOrderedSummaries();
+
+              this.promoteLazyImages(root);
+              this.harvestCurrentDom(root, conversationKey);
+
+              const settledMax = Math.max(
+                0,
+                scrollContainer.scrollHeight - Math.max(320, scrollContainer.clientHeight)
+              );
+              if (
+                settledMax > refreshedMax + 8 ||
+                this.cache.size > countAfter ||
+                scrollContainer.scrollTop < settledMax - 8
+              ) {
+                bottomStableChecks = 0;
+                cursor = scrollContainer.scrollTop;
+              } else {
+                bottomStableChecks += 1;
+                if (bottomStableChecks >= 2) {
+                  reachedEnd = true;
+                  break;
+                }
+              }
+            }
+          } else {
+            bottomStableChecks = 0;
+          }
+
           steps += 1;
         }
 
-        if (!isStale()) {
+        if (reachedEnd && !isStale() && !userInterrupted) {
           this.hydratedConversationKeys.add(conversationKey);
         }
       } finally {
-        if (!isStale() && scrollContainer.isConnected) {
+        if (options.interruptOnUserScroll) {
+          interruptTarget.removeEventListener('wheel', onUserScrollInput, { capture: true });
+          interruptTarget.removeEventListener('touchstart', onUserScrollInput, { capture: true });
+          interruptTarget.removeEventListener('pointerdown', onUserScrollInput, { capture: true });
+          interruptTarget.removeEventListener('keydown', onUserKeyDown as EventListener, { capture: true });
+        }
+        if (!isStale() && !userInterrupted && scrollContainer.isConnected) {
           this.scrollContainerTo(scrollContainer, originalScrollTop);
         }
         scrollContainer.style.scrollBehavior = originalScrollBehavior;

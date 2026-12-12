@@ -212,8 +212,10 @@ function ChromeSidePanelApp() {
   const activeTabIdRef = useRef<number | null>(null);
   const lastConversationIdRef = useRef<string | null>(null);
   const lastRouteRef = useRef<string | null>(null);
+  const lastAppliedSeqRef = useRef<number>(0);
   const retryTimersRef = useRef<number[]>([]);
   const scanGenerationRef = useRef<number>(0);
+  const collectionLoadGenRef = useRef<number>(0);
   const isForceHydratingRef = useRef<boolean>(false);
   const previewGenerationRef = useRef<number>(0);
   const currentPreviewUrlsRef = useRef<Record<string, string>>({});
@@ -254,8 +256,24 @@ function ChromeSidePanelApp() {
   }, [replaceCurrentPreviewUrls]);
 
   const loadCollection = useCallback(async () => {
+    const gen = ++collectionLoadGenRef.current;
     const items = await store.loadAll();
-    setCollectionItems(items);
+    // Ignore stale out-of-order IndexedDB reads so older snapshots never overwrite newer collection state
+    if (gen !== collectionLoadGenRef.current) return;
+    setCollectionItems((prev) => {
+      if (
+        prev.length === items.length &&
+        prev.every(
+          (p, idx) =>
+            p.itemId === items[idx].itemId &&
+            p.order === items[idx].order &&
+            p.wordCount === items[idx].wordCount
+        )
+      ) {
+        return prev;
+      }
+      return items;
+    });
   }, [store]);
 
   const applyScanSnapshot = useCallback(
@@ -264,11 +282,26 @@ function ChromeSidePanelApp() {
       conversationTitle: string | null;
       conversationUrl?: string;
       messages: DetectedMessageSummary[];
+      snapshotSeq?: number;
     }) => {
       const nextRoute = getNormalizedRoute(scan.conversationUrl);
       const conversationChanged =
         lastConversationIdRef.current !== scan.conversationId ||
         (nextRoute !== null && lastRouteRef.current !== null && nextRoute !== lastRouteRef.current);
+
+      // For the same conversation route, discard out-of-order older snapshots
+      if (
+        !conversationChanged &&
+        typeof scan.snapshotSeq === 'number' &&
+        scan.snapshotSeq < lastAppliedSeqRef.current
+      ) {
+        return;
+      }
+      if (conversationChanged) {
+        lastAppliedSeqRef.current = scan.snapshotSeq ?? 0;
+      } else if (typeof scan.snapshotSeq === 'number') {
+        lastAppliedSeqRef.current = Math.max(lastAppliedSeqRef.current, scan.snapshotSeq);
+      }
 
       lastConversationIdRef.current = scan.conversationId;
       if (nextRoute !== null) {
@@ -277,7 +310,22 @@ function ChromeSidePanelApp() {
 
       setConversationId(scan.conversationId);
       setConversationTitle(scan.conversationTitle);
-      setMessages(scan.messages);
+      setMessages((prev) => {
+        if (
+          !conversationChanged &&
+          prev.length === scan.messages.length &&
+          prev.every(
+            (p, idx) =>
+              p.id === scan.messages[idx].id &&
+              p.role === scan.messages[idx].role &&
+              p.wordCount === scan.messages[idx].wordCount &&
+              p.previewText === scan.messages[idx].previewText
+          )
+        ) {
+          return prev;
+        }
+        return scan.messages;
+      });
 
       if (conversationChanged || scan.messages.length === 0) {
         setSelectedIds([]);
@@ -487,6 +535,7 @@ function ChromeSidePanelApp() {
     const handleTabActivated = (activeInfo: { tabId: number }) => {
       activeTabIdRef.current = activeInfo.tabId;
       lastRouteRef.current = null;
+      lastAppliedSeqRef.current = 0;
       void scanActiveTab(true);
     };
 
@@ -505,6 +554,7 @@ function ChromeSidePanelApp() {
           const nextChatId = extractChatPathId(nextRoute);
           const isInitialIdAssignment = prevChatId === null && nextChatId !== null;
           lastRouteRef.current = nextRoute;
+          lastAppliedSeqRef.current = 0;
           // Immediately clear stale messages when navigating to a New Chat or another chat
           if (!isInitialIdAssignment) {
             clearCurrentConversationView();
@@ -515,8 +565,8 @@ function ChromeSidePanelApp() {
         void scanActiveTab(true);
         return;
       }
-      if (changeInfo.status === 'complete' || changeInfo.title) {
-        // Do not abort an active Refresh + auto-scroll hydration sweep due to title/status chatter
+      if (changeInfo.status === 'complete') {
+        // Do not abort an active Refresh + auto-scroll hydration sweep due to status chatter
         if (isForceHydratingRef.current) return;
         void scanActiveTab(true);
       }
@@ -563,6 +613,7 @@ function ChromeSidePanelApp() {
           conversationTitle: maybeNotif.conversationTitle ?? null,
           conversationUrl: maybeNotif.conversationUrl,
           messages: maybeNotif.messages,
+          snapshotSeq: maybeNotif.snapshotSeq,
         });
       }
     };

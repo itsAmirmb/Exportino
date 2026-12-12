@@ -1,5 +1,5 @@
 import { AlertTriangle, Check, Copy, FileArchive, Info } from 'lucide-react';
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { SourceLinkRef } from '../core/model/documentModel';
 import type { PipelineRunResult } from '../core/packaging/exportManager';
 import { DocumentPreview } from './DocumentPreview';
@@ -27,6 +27,19 @@ export function OutputInspector({
 }: OutputInspectorProps) {
   const [tab, setTab] = useState<InspectorTab>('document');
   const [copied, setCopied] = useState(false);
+  const bodyScrollRef = useRef<HTMLDivElement | null>(null);
+  const tabScrollTopRef = useRef<Record<InspectorTab, number>>({
+    document: 0,
+    source: 0,
+    ast: 0,
+    package: 0,
+  });
+
+  useLayoutEffect(() => {
+    const el = bodyScrollRef.current;
+    if (!el) return;
+    el.scrollTop = tabScrollTopRef.current[tab] ?? 0;
+  }, [tab]);
 
   const handleCopy = async () => {
     if (!result) return;
@@ -98,7 +111,13 @@ export function OutputInspector({
       </div>
 
       {/* Inspector Body */}
-      <div className="flex-1 overflow-y-auto thin-scroll">
+      <div
+        ref={bodyScrollRef}
+        onScroll={(e) => {
+          tabScrollTopRef.current[tab] = e.currentTarget.scrollTop;
+        }}
+        className="flex-1 overflow-y-auto thin-scroll"
+      >
         {tab === 'document' && (
           <DocumentPreview
             document={doc}
