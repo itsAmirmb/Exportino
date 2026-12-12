@@ -3,9 +3,11 @@ import type {
   DocumentSection,
   InlineNode,
   SemanticDocument,
+  SourceLinkRef,
   TableAlignment,
   TableBlockNode,
 } from '../model/documentModel';
+import { isSafeHttpUrl } from '../navigation/sourceLinks';
 import type { DocumentRenderer, RenderOptions, RenderedOutput } from './rendererInterface';
 
 export class MarkdownRenderer implements DocumentRenderer {
@@ -15,6 +17,7 @@ export class MarkdownRenderer implements DocumentRenderer {
 
   public render(doc: SemanticDocument, options: RenderOptions = {}): RenderedOutput {
     const assetBase = options.assetBasePath ?? '';
+    const isMultiConv = countDistinctSourceConversations(doc.sections) > 1;
     const chunks: string[] = [];
 
     if (doc.title) {
@@ -22,7 +25,7 @@ export class MarkdownRenderer implements DocumentRenderer {
     }
 
     for (const section of doc.sections) {
-      const rendered = this.renderSection(section, assetBase);
+      const rendered = this.renderSection(section, assetBase, isMultiConv);
       if (rendered.trim()) {
         chunks.push(rendered);
       }
@@ -46,12 +49,21 @@ export class MarkdownRenderer implements DocumentRenderer {
     };
   }
 
-  private renderSection(section: DocumentSection, assetBase: string): string {
+  private renderSection(
+    section: DocumentSection,
+    assetBase: string,
+    isMultiConv: boolean
+  ): string {
     const parts: string[] = [];
 
     if (section.heading) {
       const hashes = '#'.repeat(Math.max(2, Math.min(6, section.level)));
       parts.push(`${hashes} ${section.heading}`);
+    }
+
+    const sourceLine = this.renderSourceLinks(section.sources, isMultiConv);
+    if (sourceLine) {
+      parts.push(sourceLine);
     }
 
     for (const block of section.blocks) {
@@ -62,13 +74,40 @@ export class MarkdownRenderer implements DocumentRenderer {
     }
 
     for (const sub of section.subsections) {
-      const renderedSub = this.renderSection(sub, assetBase);
+      const renderedSub = this.renderSection(sub, assetBase, isMultiConv);
       if (renderedSub.trim()) {
         parts.push(renderedSub);
       }
     }
 
     return parts.join('\n\n');
+  }
+
+  private renderSourceLinks(
+    sources: SourceLinkRef[] | undefined,
+    isMultiConv: boolean
+  ): string | null {
+    if (!sources || sources.length === 0) return null;
+    const seen = new Set<string>();
+    const links: string[] = [];
+
+    for (const ref of sources) {
+      if (!ref.deepLinkUrl || !isSafeHttpUrl(ref.deepLinkUrl)) continue;
+      if (seen.has(ref.deepLinkUrl)) continue;
+      seen.add(ref.deepLinkUrl);
+
+      const roleWord =
+        ref.role === 'user' ? 'Prompt' : ref.role === 'assistant' ? 'Response' : 'Message';
+      const baseLabel =
+        isMultiConv && ref.conversationTitle
+          ? `${roleWord} — ${ref.conversationTitle} ↗`
+          : `Original ${roleWord.toLowerCase()} ↗`;
+      const escapedLabel = baseLabel.replace(/[\[\]]/g, '\\$&');
+      links.push(`[${escapedLabel}](${ref.deepLinkUrl})`);
+    }
+
+    if (links.length === 0) return null;
+    return `*${links.join(' · ')}*`;
   }
 
   private renderBlock(block: BlockNode, assetBase: string, indent = ''): string {
@@ -337,3 +376,23 @@ export class MarkdownRenderer implements DocumentRenderer {
     return '`'.repeat(maxRun + 1);
   }
 }
+
+function countDistinctSourceConversations(sections: DocumentSection[]): number {
+  const keys = new Set<string>();
+  const walk = (items: DocumentSection[]) => {
+    for (const s of items) {
+      if (s.sources) {
+        for (const src of s.sources) {
+          const key = src.conversationId || src.conversationUrl;
+          if (key) keys.add(key);
+        }
+      }
+      if (s.subsections.length > 0) {
+        walk(s.subsections);
+      }
+    }
+  };
+  walk(sections);
+  return keys.size;
+}
+

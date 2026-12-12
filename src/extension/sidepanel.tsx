@@ -11,7 +11,14 @@ import type { DiagnosticItem } from '../core/model/diagnostics';
 import type {
   DetectedMessageSummary,
   ExtractionProgressEvent,
+  SourceLinkRef,
 } from '../core/model/documentModel';
+import {
+  extractConciseSnippet,
+  getConversationBaseUrl,
+  isSafeHttpUrl,
+  type ParsedSourceTarget,
+} from '../core/navigation/sourceLinks';
 import { AssetManager } from '../core/packaging/assetManager';
 import { ExportManager, type PipelineRunResult } from '../core/packaging/exportManager';
 import type { BuiltZipEntry } from '../core/packaging/packageBuilder';
@@ -27,6 +34,7 @@ import {
   type ExtractAndOrganizeResponse,
   type ExtractForCollectionResponse,
   type ScanConversationResponse,
+  type ScrollToMessageResponse,
 } from './protocol';
 
 const CHATGPT_URL_PATTERN = /^https:\/\/(chatgpt\.com|chat\.openai\.com)\//i;
@@ -192,6 +200,7 @@ function ChromeSidePanelApp() {
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isWorking, setIsWorking] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
 
   // Live preview state (mirrors dev Workbench OutputInspector)
   const [currentPreviewResult, setCurrentPreviewResult] = useState<PipelineRunResult | null>(null);
@@ -205,6 +214,7 @@ function ChromeSidePanelApp() {
   const lastRouteRef = useRef<string | null>(null);
   const retryTimersRef = useRef<number[]>([]);
   const scanGenerationRef = useRef<number>(0);
+  const isForceHydratingRef = useRef<boolean>(false);
   const previewGenerationRef = useRef<number>(0);
   const currentPreviewUrlsRef = useRef<Record<string, string>>({});
   const mergedPreviewUrlsRef = useRef<Record<string, string>>({});
@@ -345,7 +355,7 @@ function ChromeSidePanelApp() {
   );
 
   const scanActiveTab = useCallback(
-    async (allowHydrationRetry = true, forceHydrate = false) => {
+    async (allowHydrationRetry = true, forceHydrate = false): Promise<number | null> => {
       clearPendingRetries();
       const generation = ++scanGenerationRef.current;
 
@@ -362,9 +372,109 @@ function ChromeSidePanelApp() {
           }, delay)
         );
       }
+
+      return count;
     },
     [clearPendingRetries, performSingleScan]
   );
+
+  const handleRefresh = useCallback(async () => {
+    if (isForceHydratingRef.current) return;
+    isForceHydratingRef.current = true;
+    setIsRefreshing(true);
+    setError(null);
+    setStatusNotice('Rescanning & auto-scrolling conversation…');
+    try {
+      const count = await scanActiveTab(true, true);
+      if (count !== null && count > 0) {
+        setStatusNotice(`Detected ${count} ${count === 1 ? 'message' : 'messages'} in active chat.`);
+      } else if (count === 0) {
+        setStatusNotice(null);
+      } else {
+        setStatusNotice(null);
+      }
+    } finally {
+      isForceHydratingRef.current = false;
+      setIsRefreshing(false);
+    }
+  }, [scanActiveTab]);
+
+  const handleFocusMessage = useCallback(
+    async (messageId: string) => {
+      const msg = messages.find((m) => m.id === messageId);
+      if (!msg) return;
+      try {
+        const tab = await getActiveBrowserTab();
+        if (!tab?.id) return;
+        const target: ParsedSourceTarget = {
+          messageId: msg.id,
+          role: msg.role,
+          index: msg.index,
+          snippet: extractConciseSnippet(msg.previewText),
+        };
+        await sendMessageWithAutoInject(tab, {
+          type: 'SCROLL_TO_MESSAGE',
+          target,
+        });
+      } catch {
+        // Ignore if active tab is no longer reachable
+      }
+    },
+    [messages]
+  );
+
+  const handleNavigateToSource = useCallback(async (source: SourceLinkRef) => {
+    if (!isSafeHttpUrl(source.deepLinkUrl)) return;
+    setError(null);
+
+    const target: ParsedSourceTarget = {
+      messageId: source.messageId,
+      role: source.role,
+      index: source.messageIndex,
+      snippet: source.snippet,
+    };
+
+    const targetBaseUrl = getConversationBaseUrl(source.conversationUrl);
+
+    try {
+      const chatTabs = await chrome.tabs.query({
+        currentWindow: true,
+        url: ['https://chatgpt.com/*', 'https://chat.openai.com/*'],
+      });
+
+      const matchingTab = chatTabs.find(
+        (t) => t.id !== undefined && t.url && getConversationBaseUrl(t.url) === targetBaseUrl
+      );
+
+      if (matchingTab?.id) {
+        await chrome.tabs.update(matchingTab.id, { active: true });
+        const res = await sendMessageWithAutoInject(matchingTab, {
+          type: 'SCROLL_TO_MESSAGE',
+          target,
+        });
+        if (res && res.ok && (res as ScrollToMessageResponse).found) {
+          setStatusNotice(
+            `Jumped to original ${source.role === 'user' ? 'prompt' : 'response'}.`
+          );
+          return;
+        }
+        setStatusNotice('Opened conversation, but the exact message could not be matched.');
+        return;
+      }
+
+      // Open the conversation in a new tab with the Exportino deep-link hash;
+      // background.ts + content.ts will automatically scroll to & highlight the message.
+      await chrome.tabs.create({
+        url: source.deepLinkUrl,
+        active: true,
+      });
+      setStatusNotice(
+        `Opening original ${source.role === 'user' ? 'prompt' : 'response'} in ChatGPT…`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to navigate to original message.');
+    }
+  }, []);
 
   useEffect(() => {
     void loadCollection();
@@ -406,12 +516,15 @@ function ChromeSidePanelApp() {
         return;
       }
       if (changeInfo.status === 'complete' || changeInfo.title) {
+        // Do not abort an active Refresh + auto-scroll hydration sweep due to title/status chatter
+        if (isForceHydratingRef.current) return;
         void scanActiveTab(true);
       }
     };
 
     const handleWindowFocusChanged = (windowId: number) => {
       if (windowId !== chrome.windows.WINDOW_ID_NONE) {
+        if (isForceHydratingRef.current) return;
         void scanActiveTab(true);
       }
     };
@@ -795,6 +908,7 @@ function ChromeSidePanelApp() {
           <OutputInspector
             result={activePreviewResult}
             previewAssetUrls={activePreviewAssetUrls}
+            onNavigateToSource={(src) => void handleNavigateToSource(src)}
             fullBleed
           />
         )}
@@ -846,7 +960,9 @@ function ChromeSidePanelApp() {
       }}
       onExportCurrent={handleExportCurrentOnly}
       onMergeAndExport={handleMergeAndExport}
-      onRefresh={() => void scanActiveTab(true, true)}
+      onRefresh={() => void handleRefresh()}
+      onFocusMessage={(id) => void handleFocusMessage(id)}
+      onNavigateToSource={(src) => void handleNavigateToSource(src)}
       activeTab={activeTab}
       onChangeTab={handleTabChange}
       format={format}
@@ -856,6 +972,7 @@ function ChromeSidePanelApp() {
       statusNotice={statusNotice}
       error={error}
       isWorking={isWorking}
+      isRefreshing={isRefreshing}
       fullBleed
       previewContent={previewSlot}
     />

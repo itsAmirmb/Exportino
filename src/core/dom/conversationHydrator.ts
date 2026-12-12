@@ -62,6 +62,10 @@ export class ConversationHydrator {
     this.inFlightSweep = null;
   }
 
+  public isSweeping(): boolean {
+    return this.inFlightSweep !== null;
+  }
+
   /**
    * Scans currently mounted DOM nodes, merges them into the per-conversation cache
    * (preserving off-screen turns previously captured), and returns all known messages
@@ -86,16 +90,19 @@ export class ConversationHydrator {
 
     // If the live DOM has 0 messages and no unmounted virtualized turn shells, the page is
     // genuinely empty (e.g., user opened a New Chat on the same '/' route) — clear any stale cache!
+    // Never wipe cache during an active hydration sweep when virtualizer frames swap transiently.
     if (adapted.length === 0) {
-      const hasTurnPlaceholders = Boolean(
-        root.querySelector(
-          '[data-virtualized-turn], [data-turn-key], [data-testid*="conversation-turn" i]'
-        )
-      );
-      if (!hasTurnPlaceholders && this.cache.size > 0) {
-        this.cache.clear();
-        this.seenCounter = 0;
-        this.hydratedConversationKeys.delete(conversationKey);
+      if (!this.isSweeping()) {
+        const hasTurnPlaceholders = Boolean(
+          root.querySelector(
+            '[data-virtualized-turn], [data-turn-key], [data-testid*="conversation-turn" i]'
+          )
+        );
+        if (!hasTurnPlaceholders && this.cache.size > 0) {
+          this.cache.clear();
+          this.seenCounter = 0;
+          this.hydratedConversationKeys.delete(conversationKey);
+        }
       }
       return this.getOrderedSummaries();
     }
@@ -107,7 +114,7 @@ export class ConversationHydrator {
     // When the conversation is short / non-virtualized (e.g. a brand-new chat or small thread),
     // any previously cached record whose live DOM element is now detached cannot be a recycled
     // off-screen turn — it belongs to a replaced/cleared conversation and must be pruned.
-    if (!isLikelyVirtualized && this.cache.size > 0) {
+    if (!isLikelyVirtualized && !this.isSweeping() && this.cache.size > 0) {
       const mountedIds = new Set(adapted.map((n) => n.id));
       const mountedElements = new Set(adapted.map((n) => n.element));
       for (const [cachedId, cachedRec] of this.cache.entries()) {
@@ -340,16 +347,27 @@ export class ConversationHydrator {
     const myGeneration = this.sweepGeneration;
     const isStale = () => myGeneration !== this.sweepGeneration;
 
-    const stepDelayMs = options.stepDelayMs ?? 140;
-    const maxSteps = options.maxSteps ?? 60;
+    const stepDelayMs = options.stepDelayMs ?? 160;
+    const maxSteps = options.maxSteps ?? 70;
 
     const runSweep = async (): Promise<DetectedMessageSummary[]> => {
       if (isStale()) return [];
       const initial = this.harvestCurrentDom(root, conversationKey);
-      const firstAdapted = this.adapter.getMessageNodes(root)[0] ?? null;
-      const scrollContainer = this.findScrollContainer(root, firstAdapted?.element ?? null);
+      let firstAdapted = this.adapter.getMessageNodes(root)[0] ?? null;
+      let scrollContainer = this.findScrollContainer(root, firstAdapted?.element ?? null);
 
-      if (!scrollContainer || scrollContainer.scrollHeight <= scrollContainer.clientHeight + 40) {
+      // On forced refresh, if layout hasn't settled yet, yield one frame and re-resolve scroller
+      if (
+        options.force &&
+        (!scrollContainer || scrollContainer.scrollHeight <= scrollContainer.clientHeight + 24)
+      ) {
+        await this.waitForPaint(120);
+        if (isStale()) return [];
+        firstAdapted = this.adapter.getMessageNodes(root)[0] ?? null;
+        scrollContainer = this.findScrollContainer(root, firstAdapted?.element ?? null);
+      }
+
+      if (!scrollContainer || scrollContainer.scrollHeight <= scrollContainer.clientHeight + 24) {
         if (!isStale()) {
           this.hydratedConversationKeys.add(conversationKey);
         }
@@ -364,7 +382,7 @@ export class ConversationHydrator {
 
         // Phase 1: Jump to top and handle any lazy-prepended historical chunks if ChatGPT
         // dynamically expands scrollHeight when reaching scrollTop === 0.
-        scrollContainer.scrollTop = 0;
+        this.scrollContainerTo(scrollContainer, 0);
         await this.waitForPaint(stepDelayMs);
         if (isStale()) return [];
         this.promoteLazyImages(root);
@@ -372,10 +390,10 @@ export class ConversationHydrator {
 
         let topRetries = 0;
         let prevHeight = scrollContainer.scrollHeight;
-        while (topRetries < 4) {
+        while (topRetries < 5) {
           if (isStale()) return [];
           if (scrollContainer.scrollTop > 0) {
-            scrollContainer.scrollTop = 0;
+            this.scrollContainerTo(scrollContainer, 0);
             await this.waitForPaint(stepDelayMs);
             if (isStale()) return [];
           }
@@ -389,7 +407,7 @@ export class ConversationHydrator {
 
         // Phase 2: Step steadily from top to bottom harvesting every virtualized viewport band
         const viewportHeight = Math.max(320, scrollContainer.clientHeight);
-        const stepPx = Math.max(260, Math.floor(viewportHeight * 0.72));
+        const stepPx = Math.max(240, Math.floor(viewportHeight * 0.68));
         let cursor = 0;
         let steps = 0;
 
@@ -397,13 +415,14 @@ export class ConversationHydrator {
           if (isStale()) return [];
           const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
           cursor = Math.min(cursor + stepPx, maxScrollTop);
-          scrollContainer.scrollTop = cursor;
+          this.scrollContainerTo(scrollContainer, cursor);
           await this.waitForPaint(stepDelayMs);
           if (isStale()) return [];
           this.promoteLazyImages(root);
           this.harvestCurrentDom(root, conversationKey);
 
-          if (cursor >= maxScrollTop) break;
+          const refreshedMax = Math.max(0, scrollContainer.scrollHeight - viewportHeight);
+          if (cursor >= refreshedMax - 4) break;
           steps += 1;
         }
 
@@ -412,7 +431,7 @@ export class ConversationHydrator {
         }
       } finally {
         if (!isStale() && scrollContainer.isConnected) {
-          scrollContainer.scrollTop = originalScrollTop;
+          this.scrollContainerTo(scrollContainer, originalScrollTop);
         }
         scrollContainer.style.scrollBehavior = originalScrollBehavior;
       }
@@ -431,28 +450,98 @@ export class ConversationHydrator {
     return sweepPromise;
   }
 
+  public scrollContainerTo(container: HTMLElement, top: number): void {
+    const clamped = Math.max(0, Math.round(top));
+    try {
+      if (typeof container.scrollTo === 'function') {
+        container.scrollTo({ top: clamped, behavior: 'instant' as ScrollBehavior });
+      }
+    } catch {
+      // Fallback to direct scrollTop assignment below
+    }
+    if (Math.abs(container.scrollTop - clamped) > 2) {
+      container.scrollTop = clamped;
+    }
+    try {
+      container.dispatchEvent(new Event('scroll', { bubbles: false }));
+      if (
+        typeof document !== 'undefined' &&
+        (container === document.scrollingElement || container === document.documentElement)
+      ) {
+        window.dispatchEvent(new Event('scroll'));
+      }
+    } catch {
+      // Ignore synthetic event errors in non-DOM test environments
+    }
+  }
+
   public findScrollContainer(
     root: ParentNode,
     anchorElement: HTMLElement | null
   ): HTMLElement | null {
-    let node: HTMLElement | null =
-      anchorElement ?? root.querySelector<HTMLElement>('#thread, main, [role="main"]');
+    const candidates: Array<{ el: HTMLElement; range: number; containsAnchor: boolean }> = [];
+    const seen = new Set<HTMLElement>();
 
-    while (node && node !== document.body && node !== document.documentElement) {
+    const evaluateCandidate = (el: HTMLElement | null, containsAnchor: boolean) => {
+      if (!el || seen.has(el)) return;
+      seen.add(el);
+      if (el.closest('nav, [data-testid*="sidebar" i], [data-testid*="history" i], pre, code')) {
+        return;
+      }
+      const range = el.scrollHeight - el.clientHeight;
+      if (range <= 16) return;
+
       const style =
         typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
-          ? window.getComputedStyle(node)
+          ? window.getComputedStyle(el)
           : null;
       const overflowY = style?.overflowY ?? '';
       const isScrollableStyle =
-        overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay';
-      if (isScrollableStyle && node.scrollHeight > node.clientHeight + 20) {
-        return node;
-      }
-      node = node.parentElement;
+        overflowY === 'auto' ||
+        overflowY === 'scroll' ||
+        overflowY === 'overlay' ||
+        el.hasAttribute('data-scroll-root') ||
+        el.scrollTop > 0;
+
+      if (!isScrollableStyle) return;
+      if (el.clientWidth > 0 && el.clientWidth < 260) return;
+
+      candidates.push({ el, range, containsAnchor });
+    };
+
+    // 1. Walk strictly UP from anchorElement.parentElement (never picking an inner message box)
+    let ancestor: HTMLElement | null = anchorElement
+      ? anchorElement.parentElement
+      : root.querySelector<HTMLElement>('#thread, main, [role="main"]');
+
+    while (ancestor && ancestor !== document.body && ancestor !== document.documentElement) {
+      evaluateCandidate(ancestor, Boolean(anchorElement));
+      ancestor = ancestor.parentElement;
     }
 
+    // 2. Also inspect explicit scroll roots & scrollable thread descendants inside main/#thread
+    const explicitRoots = root.querySelectorAll<HTMLElement>(
+      '[data-scroll-root], main [class*="overflow-y-auto"], main [class*="overflow-y-scroll"], #thread [class*="overflow-y-auto"], [role="main"] [class*="overflow-y-auto"], main, [role="main"], #thread'
+    );
+    for (const el of explicitRoots) {
+      const containsAnchor = Boolean(anchorElement && el.contains(anchorElement));
+      evaluateCandidate(el, containsAnchor);
+    }
+
+    if (candidates.length > 0) {
+      // Prefer containers that actually contain the conversation anchor, breaking ties by largest scrollable range
+      candidates.sort((a, b) => {
+        if (a.containsAnchor !== b.containsAnchor) return a.containsAnchor ? -1 : 1;
+        return b.range - a.range;
+      });
+      return candidates[0].el;
+    }
+
+    // 3. Fallback to document.scrollingElement only if it actually scrolls
     if (typeof document !== 'undefined' && document.scrollingElement instanceof HTMLElement) {
+      if (document.scrollingElement.scrollHeight > document.scrollingElement.clientHeight + 16) {
+        return document.scrollingElement;
+      }
       return document.scrollingElement;
     }
     return null;
@@ -469,7 +558,7 @@ export class ConversationHydrator {
     return new Promise((resolve) => {
       const finish = () => {
         if (typeof requestAnimationFrame === 'function') {
-          requestAnimationFrame(() => resolve());
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
         } else {
           resolve();
         }

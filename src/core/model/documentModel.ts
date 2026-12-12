@@ -286,8 +286,20 @@ export interface MessageSourceInfo {
   conversationUrl?: string;
   originalMessageId: string;
   originalIndex: number;
+  snippet?: string;
   capturedAt: number;
   compositeKey: string;
+}
+
+export interface SourceLinkRef {
+  role: MessageRole;
+  conversationId: string;
+  conversationTitle: string | null;
+  conversationUrl: string;
+  messageId: string;
+  messageIndex: number;
+  snippet?: string;
+  deepLinkUrl: string;
 }
 
 export interface ExtractedMessage {
@@ -327,6 +339,8 @@ export interface DocumentSection {
   kind: SectionKind;
   blocks: BlockNode[];
   subsections: DocumentSection[];
+  /** Original ChatGPT source references (prompt and/or assistant response) for direct navigation */
+  sources?: SourceLinkRef[];
 }
 
 export interface OrganizationDecision {

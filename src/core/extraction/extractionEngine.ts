@@ -1,10 +1,13 @@
+import { buildCompositeSourceKey } from '../collection/collectionTypes';
 import { ChatGptDomAdapter, type AdaptedMessageNode } from '../dom/domAdapter';
 import { DiagnosticsCollector } from '../model/diagnostics';
 import type {
   ExtractedMessage,
   ExtractionProgressEvent,
+  MessageSourceInfo,
   ReferenceEntry,
 } from '../model/documentModel';
+import { extractConciseSnippet } from '../navigation/sourceLinks';
 import { AssetManager } from '../packaging/assetManager';
 import { LinkExtractor } from './linkExtractor';
 import { TextExtractor } from './textExtractor';
@@ -20,6 +23,7 @@ export interface ExtractionResult {
 export interface ExtractionOptions {
   selectedMessageIds: string[];
   preResolvedNodes?: AdaptedMessageNode[];
+  conversationUrl?: string;
   assetManager?: AssetManager;
   diagnostics?: DiagnosticsCollector;
   onProgress?: (event: ExtractionProgressEvent) => void;
@@ -49,7 +53,10 @@ export class ContentExtractionEngine {
       detail: 'Locating selected messages in ChatGPT DOM',
     });
 
+    const conversationUrl = this.adapter.getConversationUrl(root, options.conversationUrl);
+    const conversationId = this.adapter.getConversationId(root, conversationUrl);
     const conversationTitle = this.adapter.getConversationTitle(root);
+    const capturedAt = Date.now();
     const allNodes = options.preResolvedNodes ?? this.adapter.getMessageNodes(root);
     const selectedSet = new Set(options.selectedMessageIds);
     const targetNodes = allNodes.filter((n) => selectedSet.has(n.id));
@@ -117,6 +124,16 @@ export class ContentExtractionEngine {
         )
         .forEach((n) => n.remove());
       const rawText = (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+      const source: MessageSourceInfo = {
+        conversationId,
+        conversationTitle,
+        conversationUrl,
+        originalMessageId: node.id,
+        originalIndex: node.index,
+        snippet: extractConciseSnippet(rawText, 72),
+        capturedAt,
+        compositeKey: buildCompositeSourceKey(conversationId, node.id),
+      };
 
       extractedMessages.push({
         id: node.id,
@@ -126,6 +143,7 @@ export class ContentExtractionEngine {
         blocks,
         references: msgRefs,
         incomplete: hadErrorOrWarning,
+        source,
       });
     }
 

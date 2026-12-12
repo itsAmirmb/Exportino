@@ -19,6 +19,7 @@ export interface PipelineRunResult {
 
 export interface PipelineRunOptions {
   selectedMessageIds: string[];
+  conversationUrl?: string;
   format?: OutputFormatId;
   zipFilename?: string;
   binaryFetcher?: BinaryFetcher;
@@ -71,6 +72,7 @@ export class ExportManager {
 
     const extracted = await this.extractionEngine.extract(domRoot, {
       selectedMessageIds: options.selectedMessageIds,
+      conversationUrl: options.conversationUrl,
       assetManager,
       onProgress: options.onProgress,
     });

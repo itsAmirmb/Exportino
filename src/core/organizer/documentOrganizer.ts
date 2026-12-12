@@ -11,7 +11,9 @@ import type {
   ReferenceEntry,
   SectionKind,
   SemanticDocument,
+  SourceLinkRef,
 } from '../model/documentModel';
+import { buildSourceLinkRef } from '../navigation/sourceLinks';
 
 export interface OrganizeInput {
   conversationTitle: string | null;
@@ -232,7 +234,13 @@ export class DocumentOrganizer {
 
   private wrapSubDocumentAsSection(heading: string, subDoc: SemanticDocument): DocumentSection {
     if (subDoc.sections.length === 1 && !subDoc.sections[0].heading) {
-      return this.createSection(heading, 2, subDoc.sections[0].kind, subDoc.sections[0].blocks);
+      return this.createSection(
+        heading,
+        2,
+        subDoc.sections[0].kind,
+        subDoc.sections[0].blocks,
+        subDoc.sections[0].sources
+      );
     }
 
     // If the single child section is just "Introduction" or "Overview" with no subsections, collapse directly
@@ -241,13 +249,22 @@ export class DocumentOrganizer {
       subDoc.sections[0].subsections.length === 0 &&
       (subDoc.sections[0].heading === 'Introduction' || subDoc.sections[0].heading === 'Overview')
     ) {
-      return this.createSection(heading, 2, 'topic', subDoc.sections[0].blocks);
+      return this.createSection(
+        heading,
+        2,
+        'topic',
+        subDoc.sections[0].blocks,
+        subDoc.sections[0].sources
+      );
     }
 
     const parent = this.createSection(heading, 2, 'topic', []);
     for (const child of subDoc.sections) {
       if (!child.heading && child.subsections.length === 0) {
         parent.blocks.push(...this.demoteBlockHeadings(child.blocks, 1));
+        if (child.sources && child.sources.length > 0) {
+          parent.sources = this.mergeSourceRefs(parent.sources, child.sources);
+        }
       } else {
         parent.subsections.push(this.demoteSectionDepth(child, 1));
       }
@@ -337,11 +354,20 @@ export class DocumentOrganizer {
     // Step 3: Build coherent document sections while preserving order and fidelity
     const sections: DocumentSection[] = [];
     let pendingHeading: { text: string; kind: SectionKind; fromMsgId: string } | null = null;
+    let pendingPromptSources: SourceLinkRef[] = [];
     let isFirstContentSection = true;
+
+    const consumePendingPromptSources = (): SourceLinkRef[] => {
+      const captured = pendingPromptSources;
+      pendingPromptSources = [];
+      return captured;
+    };
 
     for (let i = 0; i < classified.length; i++) {
       const { msg, classification } = classified[i];
       const next = classified[i + 1];
+      const msgSourceRef = buildSourceLinkRef(msg.source, msg.role, msg.rawText);
+      const msgSources = msgSourceRef ? [msgSourceRef] : [];
 
       if (classification === 'user_question') {
         const derived = this.deriveHeadingFromQuestion(msg.rawText);
@@ -354,6 +380,7 @@ export class DocumentOrganizer {
             kind: 'introduction',
             fromMsgId: msg.id,
           };
+          pendingPromptSources = this.mergeSourceRefs(pendingPromptSources, msgSources);
           trace.push({
             messageId: msg.id,
             sourceRole: msg.role,
@@ -374,6 +401,7 @@ export class DocumentOrganizer {
             kind,
             fromMsgId: msg.id,
           };
+          pendingPromptSources = this.mergeSourceRefs(pendingPromptSources, msgSources);
           trace.push({
             messageId: msg.id,
             sourceRole: msg.role,
@@ -385,8 +413,9 @@ export class DocumentOrganizer {
         }
 
         // Unanswered user question (no assistant message selected after it): preserve neutrally so nothing is silently lost
+        const combinedSources = this.mergeSourceRefs(consumePendingPromptSources(), msgSources);
         sections.push(
-          this.createSection(derived || 'Topic Inquiry', 2, 'neutral', msg.blocks)
+          this.createSection(derived || 'Topic Inquiry', 2, 'neutral', msg.blocks, combinedSources)
         );
         trace.push({
           messageId: msg.id,
@@ -408,6 +437,7 @@ export class DocumentOrganizer {
               fromMsgId: msg.id,
             };
           }
+          pendingPromptSources = this.mergeSourceRefs(pendingPromptSources, msgSources);
           trace.push({
             messageId: msg.id,
             sourceRole: msg.role,
@@ -420,7 +450,8 @@ export class DocumentOrganizer {
           continue;
         }
         // Standalone selected instruction with no following output -> keep neutrally
-        sections.push(this.createSection('Notes', 2, 'neutral', msg.blocks));
+        const combinedSources = this.mergeSourceRefs(consumePendingPromptSources(), msgSources);
+        sections.push(this.createSection('Notes', 2, 'neutral', msg.blocks, combinedSources));
         trace.push({
           messageId: msg.id,
           sourceRole: msg.role,
@@ -433,8 +464,15 @@ export class DocumentOrganizer {
       if (classification === 'user_source_material') {
         const inferredHeading = this.inferSourceMaterialHeading(msg);
         const normalizedBlocks = this.normalizeBlockHeadings(msg.blocks, 3);
+        const combinedSources = this.mergeSourceRefs(consumePendingPromptSources(), msgSources);
         sections.push(
-          this.createSection(inferredHeading, 2, 'source_material', normalizedBlocks)
+          this.createSection(
+            inferredHeading,
+            2,
+            'source_material',
+            normalizedBlocks,
+            combinedSources
+          )
         );
         isFirstContentSection = false;
         trace.push({
@@ -449,6 +487,8 @@ export class DocumentOrganizer {
 
       // Assistant explanation / follow-up clarification / standalone note
       let blocks = [...msg.blocks];
+      const pairedPromptSources = consumePendingPromptSources();
+      const primaryExchangeSources = this.mergeSourceRefs(pairedPromptSources, msgSources);
 
       // Strip the very first H1 if we promoted it to the document title
       if (
@@ -469,7 +509,9 @@ export class DocumentOrganizer {
         const splitSections = this.splitByInternalHeadings(
           blocks,
           pendingHeading?.text ?? (isFirstContentSection && documentTitle ? 'Overview' : null),
-          pendingHeading?.kind ?? (isFirstContentSection ? 'introduction' : 'topic')
+          pendingHeading?.kind ?? (isFirstContentSection ? 'introduction' : 'topic'),
+          primaryExchangeSources,
+          msgSources
         );
         sections.push(...splitSections);
         trace.push({
@@ -491,11 +533,23 @@ export class DocumentOrganizer {
           classification === 'followup_clarification' && sections.length > 0 ? 3 : 2;
         if (targetLevel === 3 && sections.length > 0) {
           sections[sections.length - 1].subsections.push(
-            this.createSection(pendingHeading.text, 3, 'clarification', normalizedBlocks)
+            this.createSection(
+              pendingHeading.text,
+              3,
+              'clarification',
+              normalizedBlocks,
+              primaryExchangeSources
+            )
           );
         } else {
           sections.push(
-            this.createSection(pendingHeading.text, 2, pendingHeading.kind, normalizedBlocks)
+            this.createSection(
+              pendingHeading.text,
+              2,
+              pendingHeading.kind,
+              normalizedBlocks,
+              primaryExchangeSources
+            )
           );
         }
         trace.push({
@@ -512,7 +566,15 @@ export class DocumentOrganizer {
 
       // No pending heading and no internal headings: decide safely whether neutral fallback is needed
       if (sections.length === 0 && documentTitle) {
-        sections.push(this.createSection('Overview', 2, 'introduction', normalizedBlocks));
+        sections.push(
+          this.createSection(
+            'Overview',
+            2,
+            'introduction',
+            normalizedBlocks,
+            primaryExchangeSources
+          )
+        );
         trace.push({
           messageId: msg.id,
           sourceRole: msg.role,
@@ -522,7 +584,15 @@ export class DocumentOrganizer {
         });
       } else {
         const neutralHeading = sections.length === 0 ? null : `Section ${sections.length + 1}`;
-        sections.push(this.createSection(neutralHeading, 2, 'neutral', normalizedBlocks));
+        sections.push(
+          this.createSection(
+            neutralHeading,
+            2,
+            'neutral',
+            normalizedBlocks,
+            primaryExchangeSources
+          )
+        );
         diagnostics.info(
           'ORGANIZATION_NEUTRAL_FALLBACK',
           `Message #${msg.index + 1} did not have a clear topical heading; preserved in neutral structured section.`,
@@ -731,7 +801,9 @@ export class DocumentOrganizer {
   private splitByInternalHeadings(
     blocks: BlockNode[],
     introHeading: string | null,
-    introKind: SectionKind
+    introKind: SectionKind,
+    firstSectionSources: SourceLinkRef[] = [],
+    subsequentSources: SourceLinkRef[] = []
   ): DocumentSection[] {
     const result: DocumentSection[] = [];
     const headingLevels = blocks
@@ -742,6 +814,9 @@ export class DocumentOrganizer {
     let currentSection: DocumentSection | null = null;
     let currentSub: DocumentSection | null = null;
 
+    const nextTopSectionSources = () =>
+      result.length === 0 ? firstSectionSources : subsequentSources;
+
     for (const block of blocks) {
       if (block.type === 'heading') {
         const headingText = this.inlineToPlainText(block.children).trim();
@@ -749,12 +824,24 @@ export class DocumentOrganizer {
 
         if (relativeDepth === 0) {
           currentSub = null;
-          currentSection = this.createSection(headingText || 'Section', 2, 'topic', []);
+          currentSection = this.createSection(
+            headingText || 'Section',
+            2,
+            'topic',
+            [],
+            nextTopSectionSources()
+          );
           result.push(currentSection);
         } else {
           const clampedLevel = Math.min(6, 2 + relativeDepth) as 3 | 4 | 5 | 6;
           if (!currentSection) {
-            currentSection = this.createSection(introHeading, 2, introKind, []);
+            currentSection = this.createSection(
+              introHeading,
+              2,
+              introKind,
+              [],
+              nextTopSectionSources()
+            );
             result.push(currentSection);
           }
           if (clampedLevel === 3) {
@@ -767,7 +854,13 @@ export class DocumentOrganizer {
         }
       } else {
         if (!currentSection) {
-          currentSection = this.createSection(introHeading, 2, introKind, []);
+          currentSection = this.createSection(
+            introHeading,
+            2,
+            introKind,
+            [],
+            nextTopSectionSources()
+          );
           result.push(currentSection);
         }
         if (currentSub) {
@@ -778,7 +871,11 @@ export class DocumentOrganizer {
       }
     }
 
-    return result.filter((s) => s.blocks.length > 0 || s.subsections.length > 0);
+    const nonEmpty = result.filter((s) => s.blocks.length > 0 || s.subsections.length > 0);
+    if (nonEmpty.length > 0 && firstSectionSources.length > 0) {
+      nonEmpty[0].sources = this.mergeSourceRefs(firstSectionSources, nonEmpty[0].sources);
+    }
+    return nonEmpty;
   }
 
   private normalizeBlockHeadings(blocks: BlockNode[], baseLevel: 2 | 3 | 4): BlockNode[] {
@@ -794,11 +891,30 @@ export class DocumentOrganizer {
     });
   }
 
+  private mergeSourceRefs(
+    existing: SourceLinkRef[] | undefined,
+    incoming: SourceLinkRef[] | undefined
+  ): SourceLinkRef[] {
+    const merged: SourceLinkRef[] = [];
+    const seen = new Set<string>();
+    for (const list of [existing, incoming]) {
+      if (!list) continue;
+      for (const ref of list) {
+        const key = `${ref.conversationId}::${ref.messageId}::${ref.role}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        merged.push(ref);
+      }
+    }
+    return merged;
+  }
+
   private createSection(
     heading: string | null,
     level: 2 | 3 | 4 | 5 | 6,
     kind: SectionKind,
-    blocks: BlockNode[]
+    blocks: BlockNode[],
+    sources?: SourceLinkRef[]
   ): DocumentSection {
     this.sectionSeq += 1;
     return {
@@ -808,6 +924,7 @@ export class DocumentOrganizer {
       kind,
       blocks,
       subsections: [],
+      sources: sources && sources.length > 0 ? sources : undefined,
     };
   }
 

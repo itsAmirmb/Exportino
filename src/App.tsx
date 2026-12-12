@@ -8,6 +8,7 @@ import { MessageDetector } from './core/dom/messageDetector';
 import type {
   DetectedMessageSummary,
   ExtractionProgressEvent,
+  SourceLinkRef,
 } from './core/model/documentModel';
 import { ExportManager, type PipelineRunResult } from './core/packaging/exportManager';
 import type { OutputFormatId } from './core/renderers/rendererInterface';
@@ -58,6 +59,9 @@ export default function App() {
   );
 
   const activeConversationId = customHtml ? 'conv-custom-dom' : `conv-${activeFixture.id}`;
+  const activeConversationUrl = customHtml
+    ? 'https://chatgpt.com/c/custom-dom'
+    : `https://chatgpt.com/c/${activeFixture.id}`;
   const activeConversationTitle = customHtml
     ? 'Custom Pasted Conversation'
     : activeFixture.conversationTitle;
@@ -131,6 +135,7 @@ export default function App() {
           selectedMessageIds: selectedIds,
           format,
           zipFilename: 'exportino-export.zip',
+          conversationUrl: activeConversationUrl,
         });
         if (!cancelled) {
           setCurrentResult(result);
@@ -143,7 +148,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeView, selectedIds, format, renderedHtml, exportManager]);
+  }, [activeView, selectedIds, format, renderedHtml, activeConversationUrl, exportManager]);
 
   // Live preview of Multi-Conversation Merged Collection pipeline
   useEffect(() => {
@@ -229,6 +234,7 @@ export default function App() {
         selectedMessageIds: selectedIds,
         conversationIdOverride: activeConversationId,
         conversationTitleOverride: activeConversationTitle,
+        conversationUrl: activeConversationUrl,
       });
 
       const addRes = await collectionStore.addMessages(entries);
@@ -264,6 +270,7 @@ export default function App() {
         selectedMessageIds: selectedIds,
         format,
         zipFilename: 'exportino-export.zip',
+        conversationUrl: activeConversationUrl,
         onProgress: (ev) => setProgress(ev),
       });
       setCurrentResult(result);
@@ -324,6 +331,21 @@ export default function App() {
     setHighlightedMsgId(id);
     const el = sandboxRef.current?.querySelector<HTMLElement>(`[data-message-id="${id}"]`);
     el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  const handleNavigateToSource = (source: SourceLinkRef) => {
+    const matchedFixture = CONVERSATION_FIXTURES.find(
+      (f) => `conv-${f.id}` === source.conversationId || source.conversationUrl.endsWith(`/${f.id}`)
+    );
+    if (matchedFixture && (customHtml || matchedFixture.id !== activeFixtureId)) {
+      setCustomHtml(null);
+      setActiveFixtureId(matchedFixture.id);
+      window.setTimeout(() => {
+        handleFocusMessage(source.messageId);
+      }, 120);
+      return;
+    }
+    handleFocusMessage(source.messageId);
   };
 
   const handleOpenFixtureFromTests = (fixtureId: string) => {
@@ -510,6 +532,7 @@ export default function App() {
                     onMergeAndExport={handleMergeAndExport}
                     onRefresh={() => scanSandboxDom(true)}
                     onFocusMessage={handleFocusMessage}
+                    onNavigateToSource={handleNavigateToSource}
                     onClosePanel={() => setIsSidePanelOpen(false)}
                     activeTab={sidePanelTab}
                     onChangeTab={(nextTab) => {
@@ -587,6 +610,7 @@ export default function App() {
                 <OutputInspector
                   result={activePipelineResult}
                   previewAssetUrls={previewAssetUrls}
+                  onNavigateToSource={handleNavigateToSource}
                 />
               </div>
             </section>

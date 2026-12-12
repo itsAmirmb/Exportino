@@ -1,18 +1,44 @@
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight } from 'lucide-react';
 import type {
   BlockNode,
   DocumentSection,
   InlineNode,
   SemanticDocument,
+  SourceLinkRef,
   TableBlockNode,
 } from '../core/model/documentModel';
+import { isSafeHttpUrl } from '../core/navigation/sourceLinks';
 
 interface DocumentPreviewProps {
   document: SemanticDocument | null;
   previewAssetUrls: Record<string, string>;
+  onNavigateToSource?: (source: SourceLinkRef) => void;
 }
 
-export function DocumentPreview({ document: doc, previewAssetUrls }: DocumentPreviewProps) {
+function countDistinctSourceConversations(sections: DocumentSection[]): number {
+  const keys = new Set<string>();
+  const walk = (items: DocumentSection[]) => {
+    for (const s of items) {
+      if (s.sources) {
+        for (const src of s.sources) {
+          const key = src.conversationId || src.conversationUrl;
+          if (key) keys.add(key);
+        }
+      }
+      if (s.subsections.length > 0) {
+        walk(s.subsections);
+      }
+    }
+  };
+  walk(sections);
+  return keys.size;
+}
+
+export function DocumentPreview({
+  document: doc,
+  previewAssetUrls,
+  onNavigateToSource,
+}: DocumentPreviewProps) {
   if (!doc || (doc.sections.length === 0 && !doc.title)) {
     return (
       <div className="py-16 px-6 text-center text-sm text-slate-500">
@@ -20,6 +46,8 @@ export function DocumentPreview({ document: doc, previewAssetUrls }: DocumentPre
       </div>
     );
   }
+
+  const isMultiConv = countDistinctSourceConversations(doc.sections) > 1;
 
   return (
     <article className="max-w-[68ch] mx-auto py-8 px-6 text-slate-900 font-serif">
@@ -33,7 +61,13 @@ export function DocumentPreview({ document: doc, previewAssetUrls }: DocumentPre
 
       <div className="space-y-8">
         {doc.sections.map((section) => (
-          <SectionView key={section.id} section={section} assetUrls={previewAssetUrls} />
+          <SectionView
+            key={section.id}
+            section={section}
+            assetUrls={previewAssetUrls}
+            isMultiConv={isMultiConv}
+            onNavigateToSource={onNavigateToSource}
+          />
         ))}
       </div>
 
@@ -63,22 +97,81 @@ export function DocumentPreview({ document: doc, previewAssetUrls }: DocumentPre
 function SectionView({
   section,
   assetUrls,
+  isMultiConv,
+  onNavigateToSource,
 }: {
   section: DocumentSection;
   assetUrls: Record<string, string>;
+  isMultiConv: boolean;
+  onNavigateToSource?: (source: SourceLinkRef) => void;
 }) {
   const HeadingTag =
     section.level === 2 ? 'h2' : section.level === 3 ? 'h3' : 'h4';
   const headingClass =
     section.level === 2
-      ? 'font-sans text-lg font-semibold text-slate-900 tracking-tight mb-3'
+      ? 'font-sans text-lg font-semibold text-slate-900 tracking-tight mb-2'
       : section.level === 3
-        ? 'font-sans text-base font-semibold text-slate-800 mb-2.5'
-        : 'font-sans text-sm font-semibold text-slate-800 mb-2';
+        ? 'font-sans text-base font-semibold text-slate-800 mb-2'
+        : 'font-sans text-sm font-semibold text-slate-800 mb-1.5';
+
+  const validSources = (section.sources ?? []).filter(
+    (src, idx, list) =>
+      isSafeHttpUrl(src.deepLinkUrl) &&
+      list.findIndex((item) => item.deepLinkUrl === src.deepLinkUrl) === idx
+  );
 
   return (
     <section className="space-y-4">
-      {section.heading && <HeadingTag className={headingClass}>{section.heading}</HeadingTag>}
+      <div>
+        {section.heading && <HeadingTag className={headingClass}>{section.heading}</HeadingTag>}
+        {validSources.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 font-sans">
+            {validSources.map((src) => {
+              const roleWord =
+                src.role === 'user'
+                  ? 'Prompt'
+                  : src.role === 'assistant'
+                    ? 'Response'
+                    : 'Message';
+              const titleAttr = src.conversationTitle
+                ? `Jump to original ${roleWord.toLowerCase()} in ChatGPT (${src.conversationTitle})`
+                : `Jump to original ${roleWord.toLowerCase()} in ChatGPT`;
+
+              return (
+                <a
+                  key={src.deepLinkUrl}
+                  href={src.deepLinkUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={titleAttr}
+                  onClick={
+                    onNavigateToSource
+                      ? (e) => {
+                          e.preventDefault();
+                          onNavigateToSource(src);
+                        }
+                      : undefined
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:border-teal-300 hover:bg-teal-50/70 text-[11px] font-medium text-slate-600 hover:text-teal-800 transition-colors max-w-full"
+                >
+                  {isMultiConv && src.conversationTitle ? (
+                    <>
+                      <span className="font-semibold text-teal-700 shrink-0">{roleWord}</span>
+                      <span className="text-slate-300 shrink-0">·</span>
+                      <span className="truncate max-w-[180px] text-slate-600">
+                        {src.conversationTitle}
+                      </span>
+                    </>
+                  ) : (
+                    <span>Original {roleWord.toLowerCase()}</span>
+                  )}
+                  <ArrowUpRight className="w-3 h-3 shrink-0 opacity-75" />
+                </a>
+              );
+            })}
+          </div>
+        )}
+      </div>
       <div className="space-y-3.5">
         {section.blocks.map((block, idx) => (
           <BlockView key={idx} block={block} assetUrls={assetUrls} />
@@ -87,7 +180,13 @@ function SectionView({
       {section.subsections.length > 0 && (
         <div className="space-y-6 pt-2">
           {section.subsections.map((sub) => (
-            <SectionView key={sub.id} section={sub} assetUrls={assetUrls} />
+            <SectionView
+              key={sub.id}
+              section={sub}
+              assetUrls={assetUrls}
+              isMultiConv={isMultiConv}
+              onNavigateToSource={onNavigateToSource}
+            />
           ))}
         </div>
       )}

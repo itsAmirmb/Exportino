@@ -2,6 +2,7 @@ import { ChatGptDomAdapter, type AdaptedMessageNode } from '../dom/domAdapter';
 import { MessageDetector } from '../dom/messageDetector';
 import { ContentExtractionEngine } from '../extraction/extractionEngine';
 import type { BlockNode, MessageSourceInfo } from '../model/documentModel';
+import { extractConciseSnippet } from '../navigation/sourceLinks';
 import { AssetManager, type BinaryFetcher } from '../packaging/assetManager';
 import {
   buildAssetStorageKey,
@@ -37,14 +38,16 @@ export async function extractMessagesForCollection(
     : detector.detectMessages(domRoot);
   const summaryById = new Map(detectedSummaries.map((s) => [s.id, s]));
 
+  const resolvedConversationUrl = adapter.getConversationUrl(domRoot, options.conversationUrl);
   const extraction = await engine.extract(domRoot, {
     selectedMessageIds: options.selectedMessageIds,
     preResolvedNodes: options.preResolvedNodes,
+    conversationUrl: resolvedConversationUrl,
     assetManager,
   });
 
   const conversationId =
-    options.conversationIdOverride ?? adapter.getConversationId(domRoot, options.conversationUrl);
+    options.conversationIdOverride ?? adapter.getConversationId(domRoot, resolvedConversationUrl);
   const conversationTitle =
     options.conversationTitleOverride !== undefined
       ? options.conversationTitleOverride
@@ -58,9 +61,10 @@ export async function extractMessagesForCollection(
     const source: MessageSourceInfo = {
       conversationId,
       conversationTitle,
-      conversationUrl: options.conversationUrl,
+      conversationUrl: resolvedConversationUrl,
       originalMessageId: msg.id,
       originalIndex: msg.index,
+      snippet: extractConciseSnippet(msg.rawText, 72),
       capturedAt,
       compositeKey: buildCompositeSourceKey(conversationId, msg.id),
     };

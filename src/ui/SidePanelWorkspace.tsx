@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  ArrowUpRight,
   Check,
   ChevronDown,
   ChevronRight,
@@ -22,7 +23,9 @@ import type {
   ContentFeatureCounts,
   DetectedMessageSummary,
   ExtractionProgressEvent,
+  SourceLinkRef,
 } from '../core/model/documentModel';
+import { buildSourceLinkRef } from '../core/navigation/sourceLinks';
 import type { OutputFormatId } from '../core/renderers/rendererInterface';
 
 export type SidePanelTab = 'current' | 'collection' | 'preview';
@@ -42,6 +45,7 @@ export interface SidePanelWorkspaceProps {
   onMergeAndExport: () => void | Promise<void>;
   onRefresh?: () => void;
   onFocusMessage?: (id: string) => void;
+  onNavigateToSource?: (source: SourceLinkRef) => void;
   onClosePanel?: () => void;
   activeTab?: SidePanelTab;
   onChangeTab?: (tab: SidePanelTab) => void;
@@ -52,6 +56,7 @@ export interface SidePanelWorkspaceProps {
   statusNotice?: string | null;
   error?: string | null;
   isWorking?: boolean;
+  isRefreshing?: boolean;
   fullBleed?: boolean;
   previewContent?: ReactNode;
 }
@@ -83,6 +88,7 @@ export function SidePanelWorkspace({
   onMergeAndExport,
   onRefresh,
   onFocusMessage,
+  onNavigateToSource,
   onClosePanel,
   activeTab: controlledTab,
   onChangeTab,
@@ -93,6 +99,7 @@ export function SidePanelWorkspace({
   statusNotice,
   error,
   isWorking = false,
+  isRefreshing = false,
   fullBleed = false,
   previewContent,
 }: SidePanelWorkspaceProps) {
@@ -174,10 +181,16 @@ export function SidePanelWorkspace({
             <button
               type="button"
               onClick={onRefresh}
-              title="Rescan active conversation"
-              className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+              disabled={isRefreshing}
+              title={
+                isRefreshing
+                  ? 'Rescanning & auto-scrolling conversation…'
+                  : 'Rescan & auto-scroll active conversation'
+              }
+              aria-label="Rescan active conversation"
+              className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-60 transition-colors"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
+              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin text-teal-700' : ''}`} />
             </button>
           )}
           {onClosePanel && (
@@ -357,11 +370,21 @@ export function SidePanelWorkspace({
                                 <AlertTriangle className="w-3.5 h-3.5" />
                               </span>
                             )}
+                            {onFocusMessage && (
+                              <button
+                                type="button"
+                                onClick={() => onFocusMessage(msg.id)}
+                                title="Scroll to message in ChatGPT"
+                                aria-label="Scroll to message in ChatGPT"
+                                className="p-1 text-slate-400 hover:text-teal-700 rounded transition-colors"
+                              >
+                                <ArrowUpRight className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => {
                                 setExpandedId(isExpanded ? null : msg.id);
-                                onFocusMessage?.(msg.id);
                               }}
                               aria-label={isExpanded ? 'Collapse preview' : 'Expand preview'}
                               className="p-1 text-slate-400 hover:text-slate-700 rounded"
@@ -510,8 +533,28 @@ export function SidePanelWorkspace({
                         </div>
                       </div>
 
-                      {/* Reorder & Remove Controls */}
+                      {/* Navigate, Reorder & Remove Controls */}
                       <div className="flex items-center gap-0.5 shrink-0">
+                        {(() => {
+                          if (!onNavigateToSource) return null;
+                          const sourceRef = buildSourceLinkRef(
+                            item.source,
+                            item.extracted.role,
+                            item.extracted.rawText
+                          );
+                          if (!sourceRef) return null;
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => onNavigateToSource(sourceRef)}
+                              title="Jump to original message in ChatGPT"
+                              aria-label="Jump to original message in ChatGPT"
+                              className="p-1 text-slate-400 hover:text-teal-700 rounded transition-colors"
+                            >
+                              <ArrowUpRight className="w-3.5 h-3.5" />
+                            </button>
+                          );
+                        })()}
                         <button
                           type="button"
                           onClick={() => moveCollectedItem(idx, -1)}

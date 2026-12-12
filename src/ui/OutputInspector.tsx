@@ -1,5 +1,6 @@
 import { AlertTriangle, Check, Copy, FileArchive, Info } from 'lucide-react';
 import { useState } from 'react';
+import type { SourceLinkRef } from '../core/model/documentModel';
 import type { PipelineRunResult } from '../core/packaging/exportManager';
 import { DocumentPreview } from './DocumentPreview';
 
@@ -9,6 +10,7 @@ interface OutputInspectorProps {
   result: PipelineRunResult | null;
   previewAssetUrls: Record<string, string>;
   fullBleed?: boolean;
+  onNavigateToSource?: (source: SourceLinkRef) => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -21,6 +23,7 @@ export function OutputInspector({
   result,
   previewAssetUrls,
   fullBleed = false,
+  onNavigateToSource,
 }: OutputInspectorProps) {
   const [tab, setTab] = useState<InspectorTab>('document');
   const [copied, setCopied] = useState(false);
@@ -97,7 +100,11 @@ export function OutputInspector({
       {/* Inspector Body */}
       <div className="flex-1 overflow-y-auto thin-scroll">
         {tab === 'document' && (
-          <DocumentPreview document={doc} previewAssetUrls={previewAssetUrls} />
+          <DocumentPreview
+            document={doc}
+            previewAssetUrls={previewAssetUrls}
+            onNavigateToSource={onNavigateToSource}
+          />
         )}
 
         {tab === 'source' && (

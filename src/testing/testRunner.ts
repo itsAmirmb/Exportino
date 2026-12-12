@@ -50,9 +50,11 @@ export async function runFixtureTest(fixture: ConversationFixture): Promise<Fixt
     const selectedIds = fixture.defaultSelectedIds ?? detected.map((m) => m.id);
 
     const exportManager = new ExportManager();
+    const fixtureUrl = `https://chatgpt.com/c/${fixture.id}`;
     const result = await exportManager.runPipeline(host, {
       selectedMessageIds: selectedIds,
       format: 'markdown',
+      conversationUrl: fixtureUrl,
     });
 
     const md = result.rendered.content;
@@ -66,6 +68,16 @@ export async function runFixtureTest(fixture: ConversationFixture): Promise<Fixt
       detail: hasTranscriptLeak
         ? 'Found conversational User:/Assistant: label in rendered Markdown.'
         : 'Output reads as standalone document with zero role prefixes.',
+    });
+
+    // 1b. Universal check: Original-source deep links present for selected messages
+    const hasSourceLinks = md.includes(`${fixtureUrl}#exportino-msg=`);
+    assertions.push({
+      name: 'Original source navigation links',
+      passed: hasSourceLinks,
+      detail: hasSourceLinks
+        ? 'Embedded clickable ChatGPT deep-link references for exported sections.'
+        : 'Missing #exportino-msg= source deep-link references in rendered output.',
     });
 
     // 2. Universal check: ZIP integrity (actually open the generated ZIP with JSZip and verify entries)

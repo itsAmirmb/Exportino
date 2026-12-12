@@ -1,8 +1,23 @@
 import {
+  isChatGptUrl,
+  parseMessageDeepLinkHash,
+  type ParsedSourceTarget,
+} from '../core/navigation/sourceLinks';
+import {
   uint8ArrayToBase64,
   type ExtensionRequest,
   type ExtensionResponse,
+  type ScrollToMessageResponse,
 } from './protocol';
+
+interface PendingNavigationEntry {
+  target: ParsedSourceTarget;
+  url: string;
+  expiresAt: number;
+}
+
+const PENDING_NAVIGATION_TTL_MS = 60_000;
+const pendingNavigations = new Map<number, PendingNavigationEntry>();
 
 const OPENAI_CREDENTIAL_HOSTS = [
   'chatgpt.com',
@@ -141,12 +156,73 @@ chrome.runtime.onStartup.addListener(() => {
   configureSidePanelBehavior();
 });
 
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const candidateUrl = changeInfo.url ?? tab?.url;
+  if (changeInfo.url && isChatGptUrl(changeInfo.url)) {
+    const parsedTarget = parseMessageDeepLinkHash(changeInfo.url);
+    if (parsedTarget) {
+      pendingNavigations.set(tabId, {
+        target: parsedTarget,
+        url: changeInfo.url,
+        expiresAt: Date.now() + PENDING_NAVIGATION_TTL_MS,
+      });
+    }
+  }
+
+  if (changeInfo.status === 'complete' && candidateUrl && isChatGptUrl(candidateUrl)) {
+    const pending = pendingNavigations.get(tabId);
+    if (!pending) return;
+    if (Date.now() > pending.expiresAt) {
+      pendingNavigations.delete(tabId);
+      return;
+    }
+
+    chrome.tabs
+      .sendMessage<ExtensionRequest, ExtensionResponse>(
+        tabId,
+        { type: 'SCROLL_TO_MESSAGE', target: pending.target },
+        { frameId: 0 }
+      )
+      .then((res) => {
+        if (res && res.ok && (res as ScrollToMessageResponse).found) {
+          pendingNavigations.delete(tabId);
+        }
+      })
+      .catch(() => {
+        // Content script may still be initializing; it will pull GET_PENDING_NAVIGATION on boot
+      });
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  pendingNavigations.delete(tabId);
+});
+
 chrome.runtime.onMessage.addListener(
   (
     message: ExtensionRequest,
-    _sender: chrome.runtime.MessageSender,
+    sender: chrome.runtime.MessageSender,
     sendResponse: (response: ExtensionResponse) => void
   ) => {
+    if (message.type === 'GET_PENDING_NAVIGATION') {
+      const tabId = sender.tab?.id;
+      if (tabId === undefined) {
+        sendResponse({ ok: true, target: null });
+        return false;
+      }
+
+      const pending = pendingNavigations.get(tabId);
+      if (!pending || Date.now() > pending.expiresAt) {
+        pendingNavigations.delete(tabId);
+        sendResponse({ ok: true, target: null });
+        return false;
+      }
+
+      pendingNavigations.delete(tabId);
+      sendResponse({ ok: true, target: pending.target });
+      return false;
+    }
+
     if (message.type !== 'FETCH_ASSET_BYTES') {
       return false;
     }

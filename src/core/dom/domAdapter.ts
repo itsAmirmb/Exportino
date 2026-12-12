@@ -217,6 +217,21 @@ export class ChatGptDomAdapter {
     return null;
   }
 
+  public getConversationUrl(root: ParentNode, fallbackUrl?: string): string | undefined {
+    const explicitEl = this.queryFirstDeep(root, '[data-conversation-url]');
+    const explicitUrl = explicitEl?.getAttribute('data-conversation-url')?.trim();
+    if (explicitUrl) {
+      return explicitUrl;
+    }
+    if (fallbackUrl?.trim()) {
+      return fallbackUrl.trim();
+    }
+    if (typeof window !== 'undefined' && window.location?.href) {
+      return window.location.href;
+    }
+    return undefined;
+  }
+
   public getMessageNodes(root: ParentNode): AdaptedMessageNode[] {
     const isDoc = this.isDocumentNode(root);
     const mainScopes = isDoc

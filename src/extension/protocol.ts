@@ -5,9 +5,11 @@ import type {
   ContentFeatureCounts,
   DetectedMessageSummary,
   ExtractedMessage,
+  MessageRole,
   MessageSourceInfo,
   SemanticDocument,
 } from '../core/model/documentModel';
+import type { ParsedSourceTarget } from '../core/navigation/sourceLinks';
 import type { OutputFormatId } from '../core/renderers/rendererInterface';
 
 export interface SerializedAssetPayload {
@@ -49,6 +51,13 @@ export type ExtensionRequest =
   | {
       type: 'FETCH_ASSET_BYTES';
       url: string;
+    }
+  | {
+      type: 'SCROLL_TO_MESSAGE';
+      target: ParsedSourceTarget;
+    }
+  | {
+      type: 'GET_PENDING_NAVIGATION';
     };
 
 export interface ScanConversationResponse {
@@ -80,6 +89,18 @@ export interface FetchAssetBytesResponse {
   mimeType?: string;
 }
 
+export interface ScrollToMessageResponse {
+  ok: true;
+  found: boolean;
+  matchedBy?: 'id' | 'snippet' | 'index';
+  role?: MessageRole;
+}
+
+export interface PendingNavigationResponse {
+  ok: true;
+  target: ParsedSourceTarget | null;
+}
+
 export interface ConversationChangedNotification {
   type: 'CONVERSATION_CHANGED';
   conversationId: string;
@@ -98,6 +119,8 @@ export type ExtensionResponse =
   | ExtractAndOrganizeResponse
   | ExtractForCollectionResponse
   | FetchAssetBytesResponse
+  | ScrollToMessageResponse
+  | PendingNavigationResponse
   | ExtensionErrorResponse;
 
 export function uint8ArrayToBase64(bytes: Uint8Array): string {

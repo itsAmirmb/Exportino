@@ -3,8 +3,10 @@ import type {
   DocumentSection,
   InlineNode,
   SemanticDocument,
+  SourceLinkRef,
   TableBlockNode,
 } from '../model/documentModel';
+import { isSafeHttpUrl } from '../navigation/sourceLinks';
 import type { DocumentRenderer, RenderOptions, RenderedOutput } from './rendererInterface';
 
 /**
@@ -19,13 +21,14 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
   public render(doc: SemanticDocument, options: RenderOptions = {}): RenderedOutput {
     const assetBase = options.assetBasePath ?? '';
     const previewUrls = options.previewAssetUrls ?? {};
+    const isMultiConv = countDistinctSourceConversations(doc.sections) > 1;
 
     const bodyParts: string[] = [];
     if (doc.title) {
       bodyParts.push(`<h1>${escapeHtml(doc.title)}</h1>`);
     }
     for (const section of doc.sections) {
-      bodyParts.push(this.renderSection(section, assetBase, previewUrls));
+      bodyParts.push(this.renderSection(section, assetBase, previewUrls, isMultiConv));
     }
     if (doc.references.length > 0) {
       const items = doc.references
@@ -233,6 +236,51 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
       white-space: nowrap;
     }
     .references { margin-top: 2.5rem; padding-top: 1.25rem; border-top: 1.5px solid #e2e8f0; }
+    .source-nav {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.4rem;
+      margin: -0.25rem 0 0.9rem;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    .source-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      padding: 0.16rem 0.5rem;
+      border-radius: 5px;
+      border: 1px solid #e2e8f0;
+      background: #f8fafc;
+      color: #475569;
+      font-size: 0.72rem;
+      font-weight: 500;
+      text-decoration: none;
+      line-height: 1.35;
+      transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+    }
+    .source-link:hover {
+      border-color: #99f6e4;
+      background: #f0fdfa;
+      color: #0f766e;
+    }
+    .source-link-role {
+      font-weight: 600;
+      color: #0f766e;
+    }
+    .source-link-conv {
+      color: #64748b;
+      max-width: 240px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .source-link-sep {
+      color: #cbd5e1;
+    }
+    @media print {
+      .source-nav { display: none; }
+    }
   </style>
 </head>
 <body>
@@ -251,20 +299,58 @@ ${bodyParts.join('\n')}
   private renderSection(
     section: DocumentSection,
     assetBase: string,
-    previewUrls: Record<string, string>
+    previewUrls: Record<string, string>,
+    isMultiConv: boolean
   ): string {
     const parts: string[] = [];
     if (section.heading) {
       const tag = `h${Math.max(2, Math.min(6, section.level))}`;
       parts.push(`<${tag}>${escapeHtml(section.heading)}</${tag}>`);
     }
+    const sourceNavHtml = this.renderSourceNav(section.sources, isMultiConv);
+    if (sourceNavHtml) {
+      parts.push(sourceNavHtml);
+    }
     for (const block of section.blocks) {
       parts.push(this.renderBlock(block, assetBase, previewUrls));
     }
     for (const sub of section.subsections) {
-      parts.push(this.renderSection(sub, assetBase, previewUrls));
+      parts.push(this.renderSection(sub, assetBase, previewUrls, isMultiConv));
     }
     return `<section data-section-kind="${section.kind}">${parts.join('\n')}</section>`;
+  }
+
+  private renderSourceNav(
+    sources: SourceLinkRef[] | undefined,
+    isMultiConv: boolean
+  ): string | null {
+    if (!sources || sources.length === 0) return null;
+    const seen = new Set<string>();
+    const arrowIcon = `<svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3.5 8.5L8.5 3.5M8.5 3.5H4.5M8.5 3.5V7.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    const links: string[] = [];
+
+    for (const ref of sources) {
+      if (!ref.deepLinkUrl || !isSafeHttpUrl(ref.deepLinkUrl)) continue;
+      if (seen.has(ref.deepLinkUrl)) continue;
+      seen.add(ref.deepLinkUrl);
+
+      const roleWord =
+        ref.role === 'user' ? 'Prompt' : ref.role === 'assistant' ? 'Response' : 'Message';
+      const labelHtml =
+        isMultiConv && ref.conversationTitle
+          ? `<span class="source-link-role">${escapeHtml(roleWord)}</span><span class="source-link-sep">·</span><span class="source-link-conv">${escapeHtml(ref.conversationTitle)}</span>`
+          : `<span>Original ${escapeHtml(roleWord.toLowerCase())}</span>`;
+      const titleAttr = ref.conversationTitle
+        ? `Open original ${roleWord.toLowerCase()} in ChatGPT (${ref.conversationTitle})`
+        : `Open original ${roleWord.toLowerCase()} in ChatGPT`;
+
+      links.push(
+        `<a class="source-link" href="${escapeHtml(ref.deepLinkUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(titleAttr)}" data-source-role="${escapeHtml(ref.role)}" data-source-message-id="${escapeHtml(ref.messageId)}" data-source-conversation-id="${escapeHtml(ref.conversationId)}">${labelHtml}${arrowIcon}</a>`
+      );
+    }
+
+    if (links.length === 0) return null;
+    return `<div class="source-nav" aria-label="Original ChatGPT source">${links.join('')}</div>`;
   }
 
   private renderBlock(
@@ -449,6 +535,25 @@ ${bodyParts.join('\n')}
       })
       .join('');
   }
+}
+
+function countDistinctSourceConversations(sections: DocumentSection[]): number {
+  const keys = new Set<string>();
+  const walk = (items: DocumentSection[]) => {
+    for (const s of items) {
+      if (s.sources) {
+        for (const src of s.sources) {
+          const key = src.conversationId || src.conversationUrl;
+          if (key) keys.add(key);
+        }
+      }
+      if (s.subsections.length > 0) {
+        walk(s.subsections);
+      }
+    }
+  };
+  walk(sections);
+  return keys.size;
 }
 
 function escapeHtml(raw: string): string {
