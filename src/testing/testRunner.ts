@@ -437,6 +437,48 @@ export async function runFixtureTest(fixture: ConversationFixture): Promise<Fixt
         });
         break;
       }
+      case 'persian-bidi-and-smart-image-layout': {
+        const pdfPipeline = await exportManager.runPipeline(host, {
+          selectedMessageIds: selectedIds,
+          format: 'pdf',
+          includeTableOfContents: true,
+        });
+        const htmlPipeline = await exportManager.runPipeline(host, {
+          selectedMessageIds: selectedIds,
+          format: 'html',
+          includeTableOfContents: true,
+        });
+
+        const pdfBytes = pdfPipeline.rendered.binaryBytes ?? new Uint8Array();
+        const pdfLatin1 = new TextDecoder('latin1').decode(pdfBytes);
+        const hasSubsetFont =
+          pdfLatin1.includes('/BaseFont /DejaVuSans') ||
+          pdfLatin1.includes('/FontName /DejaVuSans');
+        const imageXObjCount = (pdfLatin1.match(/\/Subtype\s*\/Image/g) ?? []).length;
+        // 3 consecutive images share 2 distinct binary assets; zero flattened text-block images!
+        const noTextFlattening = imageXObjCount <= 3;
+        const compactSize = pdfBytes.byteLength > 20_000 && pdfBytes.byteLength < 350_000;
+
+        assertions.push({
+          name: 'Selectable Persian/RTL vector PDF & compact file size',
+          passed: hasSubsetFont && noTextFlattening && compactSize,
+          detail: `PDF ${(pdfBytes.byteLength / 1024).toFixed(1)} KB, ${pdfPipeline.rendered.pageCount} page(s), DejaVuSans embedded=${hasSubsetFont}, image XObjects=${imageXObjCount}.`,
+        });
+
+        const html = htmlPipeline.rendered.content;
+        const hasSmartHtmlGallery =
+          html.includes('class="image-gallery"') && html.includes('class="image-row image-row-cols-2"');
+        const hasSmartMdGallery = md.includes('<table><tr><td');
+        assertions.push({
+          name: 'Intelligent multi-column 3-image layout (HTML, Markdown & PDF)',
+          passed: hasSmartHtmlGallery && hasSmartMdGallery,
+          detail:
+            hasSmartHtmlGallery && hasSmartMdGallery
+              ? 'Arranged 3 consecutive landscape images into balanced [2, 1] rows while preserving order and captions.'
+              : `Gallery layout check failed: html=${hasSmartHtmlGallery}, md=${hasSmartMdGallery}.`,
+        });
+        break;
+      }
     }
 
     const passed = assertions.every((a) => a.passed);

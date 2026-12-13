@@ -663,4 +663,45 @@ def scaled_dot_product_attention(q, k, v):
       </div>
     `,
   },
+  {
+    id: 'persian-bidi-and-smart-image-layout',
+    name: '16. Persian Mixed RTL/LTR Selectable PDF & Smart 3-Image Gallery',
+    category: 'Typography & Layout',
+    description: 'Verifies compact selectable vector Persian/mixed RTL-LTR PDF output (no flattened text images) and context-aware side-by-side layout for 3 consecutive images across PDF, HTML, and Markdown.',
+    conversationTitle: 'راهنمای معماری React Native و چیدمان تصاویر (۲۰۲۶)',
+    html: `
+      <div data-conversation-title="راهنمای معماری React Native و چیدمان تصاویر (۲۰۲۶)">
+        <article data-message-author-role="user" data-message-id="fa-1">
+          <div data-message-content><p>یک راهنمای کوتاه درباره معماری <code>React Native</code> و نمایش سه تصویر متوالی بنویس.</p></div>
+        </article>
+        <article data-message-author-role="assistant" data-message-id="fa-2">
+          <div class="markdown" dir="rtl">
+            <h2>معماری مدرن و پردازش داده‌ها</h2>
+            <p>سلام! در <strong>نسخه ۱۴۰۴</strong> فریم‌ورک <code>React Native</code> ارتباط بین لایه جاوااسکریپت و کد بومی سریع‌تر می‌شود و اطلاعات از طریق <a href="https://reactnative.dev">مستندات رسمی React Native</a> قابل بررسی است.</p>
+            <table>
+              <thead><tr><th>بخش</th><th>فناوری</th><th>سال</th></tr></thead>
+              <tbody>
+                <tr><td>موتور اجرا</td><td><code>Hermes</code></td><td>۲۰۲۶</td></tr>
+                <tr><td>واسط کاربری</td><td>Fabric Renderer</td><td>2026</td></tr>
+              </tbody>
+            </table>
+            <h2>نمونه تصاویر متوالی</h2>
+            <p>سه تصویر زیر به صورت متوالی در پاسخ قرار دارند و باید هوشمندانه کنار هم چیده شوند:</p>
+            <figure>
+              <img src="${UPLOADED_ARCHITECTURE_PNG.dataUri}" alt="نمای اول معماری" width="220" height="120" />
+              <figcaption>نمای اول</figcaption>
+            </figure>
+            <figure>
+              <img src="${GENERATED_ILLUSTRATION_PNG.dataUri}" alt="نمای دوم معماری" width="220" height="120" />
+              <figcaption>نمای دوم</figcaption>
+            </figure>
+            <figure>
+              <img src="${UPLOADED_ARCHITECTURE_PNG.dataUri}" alt="نمای سوم معماری" width="220" height="120" />
+              <figcaption>نمای سوم</figcaption>
+            </figure>
+          </div>
+        </article>
+      </div>
+    `,
+  },
 ];

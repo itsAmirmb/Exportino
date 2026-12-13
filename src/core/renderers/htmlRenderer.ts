@@ -1,6 +1,7 @@
 import type {
   BlockNode,
   DocumentSection,
+  ImageBlockNode,
   InlineNode,
   SemanticDocument,
   SourceLinkRef,
@@ -8,6 +9,11 @@ import type {
 } from '../model/documentModel';
 import { isSafeHttpUrl } from '../navigation/sourceLinks';
 import { detectDocumentDirection, detectTextDirection } from './bidiUtils';
+import {
+  groupBlocksWithImageRuns,
+  planImageRows,
+  WEB_IMAGE_LAYOUT_DEFAULTS,
+} from './imageLayoutPlanner';
 import type { DocumentRenderer, RenderOptions, RenderedOutput } from './rendererInterface';
 import { buildDocumentToc, type DocumentToc } from './tocBuilder';
 
@@ -42,8 +48,9 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
           return `<li class="toc-item toc-depth-${entry.depth}" dir="${entryDir}"><a href="#${escapeHtml(entry.id)}"><span class="toc-num">${escapeHtml(entry.number)}</span><span class="toc-title">${escapeHtml(entry.title)}</span></a></li>`;
         })
         .join('\n');
+      const tocBreakClass = toc.entries.length >= 8 ? ' toc-break-after' : '';
       bodyParts.push(
-        `<nav class="toc" aria-label="Table of contents"><div class="toc-heading">Table of Contents</div><ol class="toc-list">${tocItems}</ol></nav>`
+        `<nav class="toc${tocBreakClass}" aria-label="Table of contents"><div class="toc-heading">Table of Contents</div><ol class="toc-list">${tocItems}</ol></nav>`
       );
     }
     for (const section of doc.sections) {
@@ -152,6 +159,40 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
     img { max-width: 100%; height: auto; border-radius: 8px; border: 1px solid #e2e8f0; }
     img.content-img { max-width: min(100%, 480px); max-height: 400px; width: auto; object-fit: contain; }
     img.diagram-img { max-width: min(100%, 680px); height: auto; }
+    .image-gallery { margin: 1.15rem 0; display: flex; flex-direction: column; gap: 0.85rem; }
+    .image-row {
+      display: flex;
+      flex-direction: row;
+      align-items: flex-start;
+      gap: 0.75rem;
+      width: 100%;
+    }
+    .image-row-item {
+      margin: 0;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .image-row-item img.content-img {
+      width: 100%;
+      max-width: 100%;
+      max-height: 320px;
+      height: auto;
+      display: block;
+      object-fit: contain;
+    }
+    .image-row-cols-3 .image-row-item img.content-img {
+      max-height: 265px;
+    }
+    .image-row-item figcaption {
+      margin-top: 0.35rem;
+      font-size: 0.78rem;
+      line-height: 1.4;
+    }
+    @media (max-width: 560px) {
+      .image-row { flex-direction: column; }
+      .image-row-item { flex: none !important; max-width: 100% !important; width: 100%; }
+    }
     blockquote {
       margin: 1.2rem 0;
       padding: 0.85rem 1.1rem;
@@ -476,9 +517,13 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
     .toc-depth-2 a { color: #475569; font-size: 0.82rem; }
     @media print {
       body { margin: 0; max-width: none; padding: 0; }
-      .toc { break-inside: avoid; break-after: page; }
+      .toc { break-inside: avoid; }
+      .toc-break-after { break-after: page; }
       h2, h3, h4 { break-after: avoid; }
-      pre, table, figure, .callout, .timeline-card, .flow-diagram { break-inside: avoid; }
+      pre, table, figure, .image-row, .callout, .timeline-card, .flow-diagram {
+        break-inside: avoid;
+        page-break-inside: avoid;
+      }
     }
   </style>
 </head>
@@ -518,22 +563,129 @@ ${bodyParts.join('\n')}
         parts.push(sourceNavHtml);
       }
     }
-    section.blocks.forEach((block, blockIdx) => {
-      const blockToc = toc?.blockHeadingEntryMap.get(`${section.id}::block-${blockIdx}`);
-      if (block.type === 'heading' && blockToc) {
-        const tag = `h${Math.max(2, Math.min(6, block.level))}`;
-        const hDir = detectTextDirection(extractInlinePlain(block.children));
-        parts.push(
-          `<${tag} id="${escapeHtml(blockToc.id)}" dir="${hDir}">${this.renderInlines(block.children)}</${tag}>`
-        );
-      } else {
-        parts.push(this.renderBlock(block, assetBase, previewUrls));
-      }
-    });
+    parts.push(
+      this.renderBlockSequence(section.blocks, assetBase, previewUrls, 760, {
+        sectionId: section.id,
+        toc,
+      })
+    );
     for (const sub of section.subsections) {
       parts.push(this.renderSection(sub, assetBase, previewUrls, isMultiConv, includeSourceLinks, toc));
     }
     return `<section${sectionIdAttr} data-section-kind="${section.kind}">${parts.join('\n')}</section>`;
+  }
+
+  private renderBlockSequence(
+    blocks: BlockNode[],
+    assetBase: string,
+    previewUrls: Record<string, string>,
+    availableWidth: number,
+    tocContext?: { sectionId: string; toc: DocumentToc | null }
+  ): string {
+    const grouped = groupBlocksWithImageRuns(blocks);
+    const out: string[] = [];
+
+    for (const item of grouped) {
+      if (item.kind === 'imageRun') {
+        out.push(this.renderImageRun(item.images, assetBase, previewUrls, availableWidth));
+        continue;
+      }
+
+      const block = item.block;
+      const blockToc = tocContext?.toc?.blockHeadingEntryMap.get(
+        `${tocContext.sectionId}::block-${item.originalIndex}`
+      );
+      if (block.type === 'heading' && blockToc) {
+        const tag = `h${Math.max(2, Math.min(6, block.level))}`;
+        const hDir = detectTextDirection(extractInlinePlain(block.children));
+        out.push(
+          `<${tag} id="${escapeHtml(blockToc.id)}" dir="${hDir}">${this.renderInlines(block.children)}</${tag}>`
+        );
+      } else {
+        out.push(this.renderBlock(block, assetBase, previewUrls));
+      }
+    }
+
+    return out.join('\n');
+  }
+
+  private renderImageRun(
+    images: ImageBlockNode[],
+    assetBase: string,
+    previewUrls: Record<string, string>,
+    availableWidth: number
+  ): string {
+    if (images.length === 1) {
+      return this.renderSingleImageFigure(images[0], assetBase, previewUrls);
+    }
+
+    const rows = planImageRows(
+      images.map((img, index) => ({
+        index,
+        width: img.width ?? img.displayWidth ?? 640,
+        height: img.height ?? img.displayHeight ?? 420,
+        displayWidth: img.displayWidth,
+        displayHeight: img.displayHeight,
+        caption: img.caption && img.caption !== img.alt ? img.caption : undefined,
+      })),
+      {
+        ...WEB_IMAGE_LAYOUT_DEFAULTS,
+        availableWidth,
+      }
+    );
+
+    const hasMultiCol = rows.some((r) => r.columns >= 2);
+    if (!hasMultiCol) {
+      return images
+        .map((img) => this.renderSingleImageFigure(img, assetBase, previewUrls))
+        .join('\n');
+    }
+
+    const rowHtml = rows.map((row) => {
+      if (row.columns === 1) {
+        return this.renderSingleImageFigure(images[row.items[0].index], assetBase, previewUrls);
+      }
+
+      const cellsHtml = row.items
+        .map((cell) => {
+          const img = images[cell.index];
+          const resolved =
+            previewUrls[img.relativePath!] ?? `${assetBase}${img.relativePath!}`;
+          const cap =
+            img.caption && img.caption !== img.alt
+              ? `<figcaption${detectTextDirection(img.caption) === 'rtl' ? ' dir="rtl"' : ''}>${escapeHtml(img.caption)}</figcaption>`
+              : '';
+          const maxW = Math.round(cell.drawWidth);
+          return `<figure class="image-row-item" style="flex: ${cell.flexWeight.toFixed(3)} 1 0%; max-width: ${maxW}px;"><img class="content-img" src="${escapeHtml(resolved)}" alt="${escapeHtml(img.alt)}" />${cap}</figure>`;
+        })
+        .join('\n');
+
+      return `<div class="image-row image-row-cols-${row.columns}">${cellsHtml}</div>`;
+    });
+
+    return `<div class="image-gallery">${rowHtml.join('\n')}</div>`;
+  }
+
+  private renderSingleImageFigure(
+    block: ImageBlockNode,
+    assetBase: string,
+    previewUrls: Record<string, string>
+  ): string {
+    if (block.status === 'unavailable' || !block.relativePath) {
+      return `<blockquote>Image unavailable: ${escapeHtml(block.alt)} — ${escapeHtml(block.warningMessage ?? '')}</blockquote>`;
+    }
+    const resolved = previewUrls[block.relativePath] ?? `${assetBase}${block.relativePath}`;
+    const cap =
+      block.caption && block.caption !== block.alt
+        ? `<figcaption${detectTextDirection(block.caption) === 'rtl' ? ' dir="rtl"' : ''}>${escapeHtml(block.caption)}</figcaption>`
+        : '';
+    const targetW = block.displayWidth
+      ? Math.round(Math.min(480, Math.max(48, block.displayWidth)))
+      : block.width
+        ? Math.round(Math.min(480, Math.max(48, block.width)))
+        : undefined;
+    const widthAttr = targetW ? ` width="${targetW}"` : '';
+    return `<figure><img class="content-img" src="${escapeHtml(resolved)}" alt="${escapeHtml(block.alt)}"${widthAttr} />${cap}</figure>`;
   }
 
   private renderSourceNav(
@@ -588,16 +740,14 @@ ${bodyParts.join('\n')}
         return '<hr />';
       case 'blockquote': {
         const dir = detectTextDirection(extractBlocksPlain(block.children));
-        return `<blockquote dir="${dir}">${block.children.map((c) => this.renderBlock(c, assetBase, previewUrls)).join('\n')}</blockquote>`;
+        return `<blockquote dir="${dir}">${this.renderBlockSequence(block.children, assetBase, previewUrls, 690)}</blockquote>`;
       }
       case 'callout': {
         const dir = detectTextDirection(`${block.title ?? ''} ${extractBlocksPlain(block.children)}`);
         const titleHtml = block.title
           ? `<div class="callout-title">${escapeHtml(block.title)}</div>`
           : '';
-        const bodyHtml = block.children
-          .map((c) => this.renderBlock(c, assetBase, previewUrls))
-          .join('\n');
+        const bodyHtml = this.renderBlockSequence(block.children, assetBase, previewUrls, 680);
         return `<aside class="callout callout-${escapeHtml(block.variant)}" dir="${dir}">${titleHtml}<div class="callout-body">${bodyHtml}</div></aside>`;
       }
       case 'list': {
@@ -607,7 +757,7 @@ ${bodyParts.join('\n')}
         const items = block.items
           .map((item) => {
             const itemDir = detectTextDirection(extractBlocksPlain(item.blocks));
-            return `<li dir="${itemDir}">${item.blocks.map((b) => this.renderBlock(b, assetBase, previewUrls)).join('\n')}</li>`;
+            return `<li dir="${itemDir}">${this.renderBlockSequence(item.blocks, assetBase, previewUrls, 700)}</li>`;
           })
           .join('\n');
         return `<${tag}${startAttr} dir="${listDir}">${items}</${tag}>`;
@@ -618,23 +768,8 @@ ${bodyParts.join('\n')}
         return `<div class="math-block" dir="ltr">$$${escapeHtml(block.latex)}$$</div>`;
       case 'table':
         return this.renderTable(block);
-      case 'image': {
-        if (block.status === 'unavailable' || !block.relativePath) {
-          return `<blockquote>Image unavailable: ${escapeHtml(block.alt)} — ${escapeHtml(block.warningMessage ?? '')}</blockquote>`;
-        }
-        const resolved = previewUrls[block.relativePath] ?? `${assetBase}${block.relativePath}`;
-        const cap =
-          block.caption && block.caption !== block.alt
-            ? `<figcaption${detectTextDirection(block.caption) === 'rtl' ? ' dir="rtl"' : ''}>${escapeHtml(block.caption)}</figcaption>`
-            : '';
-        const targetW = block.displayWidth
-          ? Math.round(Math.min(480, Math.max(48, block.displayWidth)))
-          : block.width
-            ? Math.round(Math.min(480, Math.max(48, block.width)))
-            : undefined;
-        const widthAttr = targetW ? ` width="${targetW}"` : '';
-        return `<figure><img class="content-img" src="${escapeHtml(resolved)}" alt="${escapeHtml(block.alt)}"${widthAttr} />${cap}</figure>`;
-      }
+      case 'image':
+        return this.renderSingleImageFigure(block, assetBase, previewUrls);
       case 'diagram': {
         const resolved = block.fallbackRelativePath
           ? previewUrls[block.fallbackRelativePath] ?? `${assetBase}${block.fallbackRelativePath}`
@@ -675,7 +810,7 @@ ${bodyParts.join('\n')}
               : '';
             const body =
               stage.blocks.length > 0
-                ? `<div class="flow-stage-body">${stage.blocks.map((b) => this.renderBlock(b, assetBase, previewUrls)).join('\n')}</div>`
+                ? `<div class="flow-stage-body">${this.renderBlockSequence(stage.blocks, assetBase, previewUrls, isHorizontal ? 340 : 660)}</div>`
                 : '';
             const stageHtml = `<div class="flow-stage">${badge}<div class="flow-stage-title">${escapeHtml(stage.title)}</div>${subtitle}${body}</div>`;
             if (idx < block.stages.length - 1) {
@@ -730,16 +865,14 @@ ${bodyParts.join('\n')}
             const titleHtml = item.title
               ? `<div class="timeline-item-title">${escapeHtml(item.title)}</div>`
               : '';
-            const bodyHtml = item.blocks
-              .map((b) => this.renderBlock(b, assetBase, previewUrls))
-              .join('\n');
+            const bodyHtml = this.renderBlockSequence(item.blocks, assetBase, previewUrls, 650);
             return `<li class="timeline-item"><div class="timeline-rail">${markerHtml}${stemHtml}</div><div class="timeline-content">${titleHtml}<div class="timeline-item-body">${bodyHtml}</div></div></li>`;
           })
           .join('\n');
 
         const footerHtml =
           block.footerBlocks && block.footerBlocks.length > 0
-            ? `<div class="timeline-footer">${block.footerBlocks.map((b) => this.renderBlock(b, assetBase, previewUrls)).join('\n')}</div>`
+            ? `<div class="timeline-footer">${this.renderBlockSequence(block.footerBlocks, assetBase, previewUrls, 650)}</div>`
             : '';
 
         return `<section class="timeline-card">${headerHtml}<ol class="timeline-list">${itemsHtml}</ol>${footerHtml}</section>`;

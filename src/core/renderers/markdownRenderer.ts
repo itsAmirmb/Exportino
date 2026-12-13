@@ -1,6 +1,7 @@
 import type {
   BlockNode,
   DocumentSection,
+  ImageBlockNode,
   InlineNode,
   SemanticDocument,
   SourceLinkRef,
@@ -14,6 +15,11 @@ import {
   isolateLtrRunsInRtl,
   type TextDirection,
 } from './bidiUtils';
+import {
+  groupBlocksWithImageRuns,
+  planImageRows,
+  WEB_IMAGE_LAYOUT_DEFAULTS,
+} from './imageLayoutPlanner';
 import type { DocumentRenderer, RenderOptions, RenderedOutput } from './rendererInterface';
 import { buildDocumentToc, type DocumentToc } from './tocBuilder';
 
@@ -120,16 +126,13 @@ export class MarkdownRenderer implements DocumentRenderer {
       }
     }
 
-    section.blocks.forEach((block, blockIdx) => {
-      const blockTocEntry = toc?.blockHeadingEntryMap.get(`${section.id}::block-${blockIdx}`);
-      if (blockTocEntry) {
-        parts.push(`<a id="${escapeHtmlAttr(blockTocEntry.id)}"></a>`);
-      }
-      const rendered = this.renderBlock(block, assetBase);
-      if (rendered.trim()) {
-        parts.push(rendered);
-      }
+    const renderedBlocks = this.renderBlockSequence(section.blocks, assetBase, '', 760, {
+      sectionId: section.id,
+      toc,
     });
+    if (renderedBlocks.trim()) {
+      parts.push(renderedBlocks);
+    }
 
     for (const sub of section.subsections) {
       const renderedSub = this.renderSection(
@@ -174,6 +177,105 @@ export class MarkdownRenderer implements DocumentRenderer {
     return `*${links.join(' · ')}*`;
   }
 
+  private renderBlockSequence(
+    blocks: BlockNode[],
+    assetBase: string,
+    indent = '',
+    availableWidth = 760,
+    tocContext?: { sectionId: string; toc: DocumentToc | null }
+  ): string {
+    const grouped = groupBlocksWithImageRuns(blocks);
+    const out: string[] = [];
+
+    for (const item of grouped) {
+      if (item.kind === 'imageRun') {
+        const renderedRun = this.renderImageRun(item.images, assetBase, indent, availableWidth);
+        if (renderedRun.trim()) out.push(renderedRun);
+        continue;
+      }
+
+      const blockTocEntry = tocContext?.toc?.blockHeadingEntryMap.get(
+        `${tocContext.sectionId}::block-${item.originalIndex}`
+      );
+      if (blockTocEntry) {
+        out.push(`${indent}<a id="${escapeHtmlAttr(blockTocEntry.id)}"></a>`);
+      }
+      const rendered = this.renderBlock(item.block, assetBase, indent);
+      if (rendered.trim()) {
+        out.push(rendered);
+      }
+    }
+
+    return out.join('\n\n');
+  }
+
+  private renderImageRun(
+    images: ImageBlockNode[],
+    assetBase: string,
+    indent: string,
+    availableWidth: number
+  ): string {
+    if (images.length === 1) {
+      return this.renderBlock(images[0], assetBase, indent);
+    }
+
+    const rows = planImageRows(
+      images.map((img, index) => ({
+        index,
+        width: img.width ?? img.displayWidth ?? 640,
+        height: img.height ?? img.displayHeight ?? 420,
+        displayWidth: img.displayWidth,
+        displayHeight: img.displayHeight,
+        caption: img.caption && img.caption !== img.alt ? img.caption : undefined,
+      })),
+      {
+        ...WEB_IMAGE_LAYOUT_DEFAULTS,
+        availableWidth,
+      }
+    );
+
+    const chunks: string[] = [];
+    for (const row of rows) {
+      if (row.columns === 1) {
+        chunks.push(this.renderBlock(images[row.items[0].index], assetBase, indent));
+        continue;
+      }
+
+      const rowHasCaptions = row.items.some((cell) => {
+        const img = images[cell.index];
+        return Boolean(img.caption && img.caption !== img.alt);
+      });
+
+      if (rowHasCaptions) {
+        const tds = row.items
+          .map((cell) => {
+            const img = images[cell.index];
+            const imgPath = `${assetBase}${img.relativePath!}`;
+            const w = Math.round(cell.drawWidth);
+            const cap =
+              img.caption && img.caption !== img.alt
+                ? `<br /><em>${escapeHtmlAttr(img.caption)}</em>`
+                : '';
+            return `<td valign="top"><img src="${escapeHtmlAttr(imgPath)}" alt="${escapeHtmlAttr(img.alt)}" width="${w}" />${cap}</td>`;
+          })
+          .join('');
+        chunks.push(`${indent}<table><tr>${tds}</tr></table>`);
+      } else {
+        const imgs = row.items
+          .map((cell) => {
+            const img = images[cell.index];
+            const imgPath = `${assetBase}${img.relativePath!}`;
+            const w = Math.round(cell.drawWidth);
+            return `<img src="${escapeHtmlAttr(imgPath)}" alt="${escapeHtmlAttr(img.alt)}" width="${w}" />`;
+          })
+          .join(' ');
+        chunks.push(`${indent}<p>${imgs}</p>`);
+      }
+    }
+
+    return chunks.join('\n\n');
+  }
+
   private renderBlock(block: BlockNode, assetBase: string, indent = ''): string {
     switch (block.type) {
       case 'heading': {
@@ -193,10 +295,7 @@ export class MarkdownRenderer implements DocumentRenderer {
         return `${indent}---`;
       }
       case 'blockquote': {
-        const inner = block.children
-          .map((child) => this.renderBlock(child, assetBase, ''))
-          .filter(Boolean)
-          .join('\n\n');
+        const inner = this.renderBlockSequence(block.children, assetBase, '', 680);
         return inner
           .split('\n')
           .map((line) => (line.trim() ? `${indent}> ${line}` : `${indent}>`))
@@ -412,10 +511,8 @@ export class MarkdownRenderer implements DocumentRenderer {
           const fmtTitle = dir === 'rtl' ? isolateLtrRunsInRtl(block.title) : block.title;
           innerParts.push(applyMarkdownRtl(`**${fmtTitle}**`, dir));
         }
-        for (const child of block.children) {
-          const rendered = this.renderBlock(child, assetBase, '');
-          if (rendered.trim()) innerParts.push(rendered);
-        }
+        const renderedChildren = this.renderBlockSequence(block.children, assetBase, '', 680);
+        if (renderedChildren.trim()) innerParts.push(renderedChildren);
         const combined = innerParts.join('\n\n');
         return combined
           .split('\n')

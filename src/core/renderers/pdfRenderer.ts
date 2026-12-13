@@ -4,6 +4,7 @@ import type {
   BlockNode,
   DocumentSection,
   ExtractionProgressEvent,
+  ImageBlockNode,
   InlineNode,
   SemanticDocument,
   SourceLinkRef,
@@ -17,10 +18,33 @@ import type { AssetManager, StoredAsset } from '../packaging/assetManager';
 import {
   detectDocumentDirection,
   detectTextDirection,
-  NON_LATIN_SCRIPT_RE,
+  hasRtlCharacters,
   prepareCanvasBidiLine,
   type TextDirection,
 } from './bidiUtils';
+import {
+  groupBlocksWithImageRuns,
+  PDF_IMAGE_LAYOUT_DEFAULTS,
+  planImageRows,
+  type ImageLayoutInput,
+} from './imageLayoutPlanner';
+import {
+  getCachedUnicodePdfFonts,
+  loadUnicodePdfFonts,
+  needsUnicodeVectorFont,
+  normalizePdfUnicodeFontCMaps,
+  registerUnicodeFontsOnPdf,
+  requiresCanvasRasterFallback,
+  UNICODE_PDF_FONT_FAMILY,
+  UNICODE_PDF_FONT_FAMILY_BOLD,
+  type LoadedUnicodeFontBundle,
+} from './pdfUnicodeFont';
+import {
+  encodePdfActualTextHex,
+  layoutBidiLineLogical,
+  shapeRtlWordToVisual,
+  tokenizeLineForPdfBidi,
+} from './persianPdfShaper';
 import type { DocumentRenderer, RenderOptions, RenderedOutput } from './rendererInterface';
 import { buildDocumentToc, type DocumentToc, type TocEntry } from './tocBuilder';
 
@@ -37,15 +61,25 @@ const MAX_Y = PAGE_HEIGHT - MARGIN_BOTTOM;
 // never alters title wrapping or page breaks (accommodates up to 4-digit page numbers cleanly).
 const TOC_PAGE_NUM_COLUMN_WIDTH = 28;
 
-// Browser PNGs larger than these thresholds are transcoded onto a white canvas as crisp JPEG
-// so jsPDF embeds them via fast raw DCT passthrough instead of pure-JS PNG decode + re-deflate.
-const LARGE_PNG_BYTE_THRESHOLD = 180 * 1024;
-const LARGE_PNG_DIM_THRESHOLD = 1200;
-const MAX_RASTER_DIM_PX = 1400;
+// Adaptive PDF image optimization thresholds (balances sharp readability with compact file size)
+const PHOTO_MAX_DIM_PX = 1100;
+const DIAGRAM_MAX_DIM_PX = 1350;
+const PHOTO_JPEG_QUALITY = 0.82;
+const DIAGRAM_JPEG_QUALITY = 0.88;
+const SMALL_JPEG_PASSTHROUGH_BYTES = 110 * 1024;
+const SMALL_PNG_PASSTHROUGH_BYTES = 35 * 1024;
+const SMALL_PNG_PASSTHROUGH_DIM = 600;
 const ASSET_PREP_CONCURRENCY = 5;
 
+const VISUAL_TEXT_OPTS = {
+  isInputVisual: true,
+  isOutputVisual: true,
+  isInputRtl: false,
+  isOutputRtl: false,
+} as const;
+
 type Rgb = [number, number, number];
-type FontFamily = 'helvetica' | 'courier';
+type FontFamily = 'helvetica' | 'courier' | typeof UNICODE_PDF_FONT_FAMILY;
 type FontStyle = 'normal' | 'bold' | 'italic' | 'bolditalic';
 
 const COLORS = {
@@ -277,12 +311,49 @@ function sanitizePdfText(raw: string): string {
   return out.replace(/[ \t]{2,}/g, ' ');
 }
 
-function needsCanvasTextFallback(text: string): boolean {
-  return typeof document !== 'undefined' && NON_LATIN_SCRIPT_RE.test(text);
+/**
+ * Sanitizes Unicode text for the embedded DejaVuSans TTF font: preserves Persian, Arabic,
+ * Hebrew, Cyrillic, Greek, Latin Extended, ZWNJ (\u200C), and typographic symbols while
+ * replacing emoji (not in DejaVuSans) cleanly so zero missing-glyph boxes ever appear.
+ */
+function sanitizeUnicodeVectorText(raw: string): string {
+  if (!raw || PURE_ASCII_RE.test(raw)) return raw;
+
+  let out = '';
+  for (const ch of raw) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp === 0x200c) {
+      out += ch; // Preserve Persian ZWNJ (نیم‌فاصله)
+      continue;
+    }
+    if (
+      cp === 0x200b ||
+      cp === 0x200d ||
+      cp === 0x200e ||
+      cp === 0x200f ||
+      (cp >= 0x2066 && cp <= 0x2069) ||
+      cp === 0xfe0e ||
+      cp === 0xfe0f ||
+      cp === 0xfeff
+    ) {
+      continue;
+    }
+    if (cp === 0x00a0) {
+      out += ' ';
+      continue;
+    }
+    // Emoji range (SMP) — replace with crisp readable token or omit cleanly
+    if (cp >= 0x1f000) {
+      const mapped = SYMBOL_REPLACEMENTS[ch];
+      if (mapped) out += mapped;
+      continue;
+    }
+    out += ch;
+  }
+  return out.replace(/[ \t]{2,}/g, ' ');
 }
 
-// Reused module-level scratch canvas so genuine non-Latin documents avoid allocating
-// hundreds of temporary <canvas> DOM elements and triggering GC pauses.
+// Reused module-level scratch canvas for rare non-DejaVu scripts (CJK/Thai/Devanagari)
 let sharedTextCanvas: HTMLCanvasElement | null = null;
 
 function getSharedTextCanvas(): HTMLCanvasElement | null {
@@ -299,11 +370,12 @@ interface WrappedCanvasLine {
 }
 
 /**
- * Renders genuine non-Latin text (Persian/Arabic/Hebrew/CJK/Cyrillic/Greek/Thai/Devanagari)
- * into one or more page-sized crisp 192 DPI JPEG slices for instant jsPDF DCT passthrough,
- * with full UAX #9 BiDi RTL isolation and optional clickable link hitbox tracking.
+ * Compact raster fallback used ONLY for scripts genuinely absent from DejaVuSans
+ * (e.g. CJK Unified Ideographs, Japanese, Korean, Devanagari, Thai).
+ * Persian, Arabic, Hebrew, Cyrillic, Greek, and mixed RTL/LTR render as real selectable
+ * vector TrueType text and NEVER enter this function when Unicode fonts are loaded!
  */
-function renderUnicodeBlockToImages(
+function renderRareScriptBlockToImages(
   text: string,
   maxWidthPt: number,
   options: {
@@ -323,14 +395,13 @@ function renderUnicodeBlockToImages(
   const ctx = canvas.getContext('2d');
   if (!ctx) return [];
 
-  // 2x scale = 192 DPI (crisp print quality, 2.25x fewer pixels than 3x)
-  const scale = 2;
+  const scale = 1.75; // 168 DPI crisp text at compact size
   const pxPerPt = 96 / 72;
   const maxWidthPx = Math.max(40, Math.round(maxWidthPt * pxPerPt));
   const fontSizePx = options.fontSizePt * pxPerPt;
   const lineHeightPx = fontSizePx * (options.lineHeight ?? 1.45);
   const weight = options.fontWeight === 'bold' ? '700' : '400';
-  const fontSpec = `${weight} ${fontSizePx}px system-ui, -apple-system, "Vazirmatn", "Segoe UI", Tahoma, Arial, sans-serif`;
+  const fontSpec = `${weight} ${fontSizePx}px system-ui, -apple-system, "Segoe UI", Tahoma, Arial, sans-serif`;
 
   ctx.font = fontSpec;
   const direction: TextDirection = options.direction ?? detectTextDirection(text);
@@ -349,7 +420,6 @@ function renderUnicodeBlockToImages(
       if (seen.has(hint.url)) continue;
       const cleanLabel = hint.text.trim();
       if (!cleanLabel) continue;
-      // Match full link label or first significant token if wrapped across lines
       const firstToken = cleanLabel.split(/\s+/)[0] ?? '';
       if (
         lineText.includes(cleanLabel) ||
@@ -377,7 +447,6 @@ function renderUnicodeBlockToImages(
     };
 
     let current = words[0];
-    // Handle single ultra-long token (e.g. URL inside narrow table cell)
     if (ctx.measureText(current).width > maxWidthPx - 4) {
       let piece = '';
       for (const ch of current) {
@@ -415,8 +484,6 @@ function renderUnicodeBlockToImages(
     pushLine(current);
   }
 
-  // Fallback: if links existed on this block/cell but none matched substring tokens,
-  // attach the first link to the first non-empty line so no link destination is ever lost.
   if (linkHints.length > 0 && wrappedLines.every((l) => l.urls.length === 0)) {
     const firstNonEmpty = wrappedLines.find((l) => l.text.trim().length > 0);
     if (firstNonEmpty) {
@@ -459,8 +526,7 @@ function renderUnicodeBlockToImages(
       const lineObj = chunk[idx];
       const drawnText = prepareCanvasBidiLine(lineObj.text, direction);
       const isEntireLineSingleLink =
-        lineObj.urls.length === 1 &&
-        lineObj.text.trim() === lineObj.urls[0].label.trim();
+        lineObj.urls.length === 1 && lineObj.text.trim() === lineObj.urls[0].label.trim();
 
       drawCtx.fillStyle = isEntireLineSingleLink ? '#0f766e' : baseColor;
       const lineY = idx * lineHeightPx + 1;
@@ -483,7 +549,10 @@ function renderUnicodeBlockToImages(
       }
 
       if (lineObj.urls.length > 0) {
-        const measuredLineW = Math.min(maxWidthPx - 2, Math.max(24, drawCtx.measureText(drawnText).width));
+        const measuredLineW = Math.min(
+          maxWidthPx - 2,
+          Math.max(24, drawCtx.measureText(drawnText).width)
+        );
         const lineStartX =
           effectiveAlign === 'right'
             ? Math.max(0, anchorX - measuredLineW)
@@ -504,9 +573,8 @@ function renderUnicodeBlockToImages(
     }
 
     try {
-      // JPEG 0.92 allows jsPDF raw DCT passthrough (<1ms) instead of pure-JS PNG inflate/deflate
       slices.push({
-        dataUrl: canvas.toDataURL('image/jpeg', 0.92),
+        dataUrl: canvas.toDataURL('image/jpeg', 0.84),
         format: 'JPEG',
         width: maxWidthPt,
         height: totalHeightPx / pxPerPt,
@@ -531,6 +599,12 @@ function uint8ArrayToBase64Local(bytes: Uint8Array): string {
     return btoa(binary);
   }
   return Buffer.from(bytes).toString('base64');
+}
+
+function estimateBase64ByteLength(dataUrl: string): number {
+  const commaIdx = dataUrl.indexOf(',');
+  const b64Len = commaIdx >= 0 ? dataUrl.length - commaIdx - 1 : dataUrl.length;
+  return Math.floor((b64Len * 3) / 4);
 }
 
 function readPngDimensions(bytes: Uint8Array): { width: number; height: number } | null {
@@ -570,12 +644,13 @@ function readJpegDimensions(bytes: Uint8Array): { width: number; height: number 
 }
 
 /**
- * Rasterizes SVGs, WebPs, GIFs, or oversized PNGs onto a white background as a crisp JPEG (0.92),
- * capped at MAX_RASTER_DIM_PX so jsPDF embeds it via fast raw DCT passthrough with zero PNG re-encoding.
+ * Downscales and compresses images onto a crisp white background as JPEG so PDF exports stay
+ * compact and fast while preserving sharpness (240+ DPI at rendered PDF dimensions).
  */
-async function rasterizeImageBlobToJpeg(
+async function optimizeRasterToJpeg(
   bytes: Uint8Array,
-  mimeType: string
+  mimeType: string,
+  options: { maxDimPx: number; quality: number }
 ): Promise<PreparedPdfImage | null> {
   if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
 
@@ -605,20 +680,22 @@ async function rasterizeImageBlobToJpeg(
     const natH = img.naturalHeight || img.height || 360;
     const maxEdge = Math.max(natW, natH);
     const scale = mimeType.includes('svg')
-      ? Math.min(2, MAX_RASTER_DIM_PX / maxEdge)
-      : Math.min(1, MAX_RASTER_DIM_PX / maxEdge);
+      ? Math.min(2, options.maxDimPx / maxEdge)
+      : Math.min(1, options.maxDimPx / maxEdge);
 
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(natW * scale));
     canvas.height = Math.max(1, Math.round(natH * scale));
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
     return {
-      dataUrl: canvas.toDataURL('image/jpeg', 0.92),
+      dataUrl: canvas.toDataURL('image/jpeg', options.quality),
       format: 'JPEG',
       width: natW,
       height: natH,
@@ -635,9 +712,24 @@ async function rasterizeImageBlobToJpeg(
 async function prepareSingleAsset(stored: StoredAsset): Promise<[string, PreparedPdfImage] | null> {
   const mime = stored.metadata.mimeType.toLowerCase();
   const rel = stored.metadata.relativePath;
+  const isDiagramOrChart =
+    stored.metadata.category === 'diagrams' || stored.metadata.category === 'charts';
+  const maxDimPx = isDiagramOrChart ? DIAGRAM_MAX_DIM_PX : PHOTO_MAX_DIM_PX;
+  const quality = isDiagramOrChart ? DIAGRAM_JPEG_QUALITY : PHOTO_JPEG_QUALITY;
 
   if (mime === 'image/jpeg' || mime === 'image/jpg') {
     const dims = readJpegDimensions(stored.bytes) ?? { width: 640, height: 360 };
+    const maxEdge = Math.max(dims.width, dims.height);
+    const needsOptimize =
+      maxEdge > maxDimPx || stored.bytes.byteLength > SMALL_JPEG_PASSTHROUGH_BYTES;
+
+    if (needsOptimize && typeof document !== 'undefined') {
+      const optimized = await optimizeRasterToJpeg(stored.bytes, mime, { maxDimPx, quality });
+      if (optimized && estimateBase64ByteLength(optimized.dataUrl) < stored.bytes.byteLength) {
+        return [rel, optimized];
+      }
+    }
+
     const b64 = uint8ArrayToBase64Local(stored.bytes);
     return [
       rel,
@@ -652,12 +744,16 @@ async function prepareSingleAsset(stored: StoredAsset): Promise<[string, Prepare
 
   if (mime === 'image/png') {
     const dims = readPngDimensions(stored.bytes) ?? { width: 640, height: 360 };
-    const isLargePng =
-      stored.bytes.byteLength > LARGE_PNG_BYTE_THRESHOLD ||
-      Math.max(dims.width, dims.height) > LARGE_PNG_DIM_THRESHOLD;
+    // jsPDF inflates PNGs into raw RGB + alpha streams; transcode non-trivial PNGs to crisp JPEG
+    const keepRawPng =
+      stored.bytes.byteLength <= SMALL_PNG_PASSTHROUGH_BYTES &&
+      Math.max(dims.width, dims.height) <= SMALL_PNG_PASSTHROUGH_DIM;
 
-    if (isLargePng && typeof document !== 'undefined') {
-      const transcoded = await rasterizeImageBlobToJpeg(stored.bytes, mime);
+    if (!keepRawPng && typeof document !== 'undefined') {
+      const transcoded = await optimizeRasterToJpeg(stored.bytes, mime, {
+        maxDimPx,
+        quality: isDiagramOrChart ? DIAGRAM_JPEG_QUALITY : 0.84,
+      });
       if (transcoded) {
         return [rel, transcoded];
       }
@@ -676,7 +772,7 @@ async function prepareSingleAsset(stored: StoredAsset): Promise<[string, Prepare
   }
 
   if (mime.includes('svg') || mime.includes('webp') || mime.includes('gif')) {
-    const rasterized = await rasterizeImageBlobToJpeg(stored.bytes, mime);
+    const rasterized = await optimizeRasterToJpeg(stored.bytes, mime, { maxDimPx, quality });
     if (rasterized) {
       return [rel, rasterized];
     }
@@ -738,11 +834,7 @@ function flattenInlines(
         break;
       case 'link': {
         const href = sanitizePdfLinkUrl(node.url);
-        const childSegs = flattenInlines(
-          node.children,
-          { ...style, href },
-          refUrlMap
-        );
+        const childSegs = flattenInlines(node.children, { ...style, href }, refUrlMap);
         const hasVisible = childSegs.some((s) => !s.lineBreak && s.text.trim().length > 0);
         if (hasVisible) {
           out.push(...childSegs);
@@ -787,9 +879,50 @@ function extractBlockPlainText(blocks: BlockNode[]): string {
       for (const item of b.items) {
         parts.push(extractBlockPlainText(item.blocks));
       }
+    } else if (b.type === 'table') {
+      for (const h of b.headers) parts.push(inlinesToPlainText(h.children));
+      for (const r of b.rows) {
+        for (const c of r) parts.push(inlinesToPlainText(c.children));
+      }
+    } else if (b.type === 'codeBlock') {
+      parts.push(b.code);
+    } else if (b.type === 'image' && b.caption) {
+      parts.push(b.caption);
+    } else if (b.type === 'timeline') {
+      if (b.title) parts.push(b.title);
+      if (b.subtitle) parts.push(b.subtitle);
+      for (const it of b.items) {
+        if (it.title) parts.push(it.title);
+        parts.push(extractBlockPlainText(it.blocks));
+      }
+      if (b.footerBlocks) parts.push(extractBlockPlainText(b.footerBlocks));
+    } else if (b.type === 'flowDiagram') {
+      if (b.title) parts.push(b.title);
+      for (const st of b.stages) {
+        if (st.title) parts.push(st.title);
+        if (st.connectorLabel) parts.push(st.connectorLabel);
+        parts.push(extractBlockPlainText(st.blocks));
+      }
     }
   }
   return parts.filter(Boolean).join(' ');
+}
+
+function documentNeedsUnicodeFont(doc: SemanticDocument): boolean {
+  if (doc.title && needsUnicodeVectorFont(doc.title)) return true;
+  for (const ref of doc.references) {
+    if (needsUnicodeVectorFont(ref.title || ref.label || '')) return true;
+  }
+  const walk = (sections: DocumentSection[]): boolean => {
+    for (const s of sections) {
+      if (s.heading && needsUnicodeVectorFont(s.heading)) return true;
+      const txt = extractBlockPlainText(s.blocks);
+      if (txt && needsUnicodeVectorFont(txt)) return true;
+      if (s.subsections.length > 0 && walk(s.subsections)) return true;
+    }
+    return false;
+  };
+  return walk(doc.sections);
 }
 
 function collectDocumentTextSamples(doc: SemanticDocument): string[] {
@@ -863,21 +996,20 @@ export function computePdfMediaDimensions(
   const isDiagramOrChart = opts.kind === 'diagram' || opts.kind === 'chart';
   const maxW = isDiagramOrChart
     ? Math.min(availableWidth * 0.92, 445)
-    : Math.min(availableWidth * 0.72, 330);
-  const maxH = isDiagramOrChart ? 255 : 215;
+    : aspect >= 1.85
+      ? Math.min(availableWidth * 0.94, 460)
+      : Math.min(availableWidth * 0.72, 340);
+  const maxH = isDiagramOrChart ? 255 : 225;
 
   let desiredW: number;
   if (opts.displayWidth && opts.displayWidth >= 24) {
-    // Convert live CSS pixels (~96dpi) to compact PDF points
     desiredW = opts.displayWidth * 0.66;
   } else if (!isDiagramOrChart && Math.max(natW, natH) >= 768) {
-    // High-res 2x retina screenshot or 1024x1024 generated image
     desiredW = natW * 0.36;
   } else {
     desiredW = natW * (isDiagramOrChart ? 0.72 : 0.66);
   }
 
-  // Never upscale beyond ~75% of natural pixel size
   desiredW = Math.min(desiredW, natW * 0.75, maxW);
   let drawW = Math.max(36, desiredW);
   let drawH = drawW / aspect;
@@ -924,15 +1056,30 @@ function nowMs(): number {
     : Date.now();
 }
 
+interface StyledRichUnit {
+  logical: string;
+  visual: string;
+  width: number;
+  dir: TextDirection;
+  isSpace: boolean;
+  needsActualText: boolean;
+  bold: boolean;
+  italic: boolean;
+  code: boolean;
+  href?: string;
+  badgeTone?: BadgeTone;
+}
+
 class PdfLayoutContext {
   public pdf: jsPDF;
   public y = MARGIN_TOP;
   public readonly tocPositions = new Map<string, { pageNumber: number; y: number }>();
+  public readonly unicodeFontReady: boolean;
 
   private readonly pendingTocRows: PendingTocRow[] = [];
   private readonly refUrlMap = new Map<string, string>();
   private readonly docDirection: TextDirection;
-  private activeFontFamily: FontFamily | null = null;
+  private activeFontFamily: string | null = null;
   private activeFontStyle: FontStyle | null = null;
   private activeFontSize = -1;
   private activeTextColorKey = '';
@@ -943,7 +1090,8 @@ class PdfLayoutContext {
     private readonly images: Map<string, PreparedPdfImage>,
     private readonly includeSourceLinks: boolean,
     private readonly includeToc: boolean,
-    private readonly isMultiConv: boolean
+    private readonly isMultiConv: boolean,
+    unicodeFontBundle: LoadedUnicodeFontBundle | null
   ) {
     for (const ref of doc.references) {
       if (ref.id && ref.url) {
@@ -957,12 +1105,25 @@ class PdfLayoutContext {
       unit: 'pt',
       format: 'a4',
       compress: true,
+      putOnlyUsedFonts: true,
+      floatPrecision: 2,
     });
+
+    this.unicodeFontReady = unicodeFontBundle
+      ? registerUnicodeFontsOnPdf(this.pdf, unicodeFontBundle)
+      : false;
+
     this.pdf.setProperties({
       title: sanitizePdfText(doc.title || 'Exported Document') || 'Exported Document',
       subject: 'Exported structured document',
       creator: 'Exportino',
     });
+  }
+
+  public finalizeForOutput(): void {
+    if (this.unicodeFontReady) {
+      normalizePdfUnicodeFontCMaps(this.pdf);
+    }
   }
 
   public getCurrentPage(): number {
@@ -994,10 +1155,14 @@ class PdfLayoutContext {
   }
 
   private setFontStyle(style: FontStyle, family: FontFamily = 'helvetica'): void {
-    if (this.activeFontFamily !== family || this.activeFontStyle !== style) {
-      this.pdf.setFont(family, style);
-      this.activeFontFamily = family;
-      this.activeFontStyle = style;
+    const isUnicodeBold =
+      family === UNICODE_PDF_FONT_FAMILY && (style === 'bold' || style === 'bolditalic');
+    const actualFamily: string = isUnicodeBold ? UNICODE_PDF_FONT_FAMILY_BOLD : family;
+    const resolvedStyle: FontStyle = family === UNICODE_PDF_FONT_FAMILY ? 'normal' : style;
+    if (this.activeFontFamily !== actualFamily || this.activeFontStyle !== resolvedStyle) {
+      this.pdf.setFont(actualFamily, resolvedStyle);
+      this.activeFontFamily = actualFamily;
+      this.activeFontStyle = resolvedStyle;
     }
   }
 
@@ -1024,9 +1189,217 @@ class PdfLayoutContext {
     }
   }
 
+  private shouldUseUnicodeVector(text: string): boolean {
+    return (
+      this.unicodeFontReady &&
+      needsUnicodeVectorFont(text) &&
+      !requiresCanvasRasterFallback(text, true)
+    );
+  }
+
+  private emitVisualToken(
+    visual: string,
+    logical: string,
+    needsActualText: boolean,
+    x: number,
+    baselineY: number
+  ): void {
+    if (!visual) return;
+    if (needsActualText && logical) {
+      const pdfInternal = this.pdf.internal as unknown as { out?: (s: string) => void };
+      if (typeof pdfInternal?.out === 'function') {
+        pdfInternal.out(`/Span << /ActualText ${encodePdfActualTextHex(logical)} >> BDC`);
+        this.pdf.text(visual, x, baselineY, VISUAL_TEXT_OPTS);
+        pdfInternal.out('EMC');
+        return;
+      }
+    }
+    this.pdf.text(visual, x, baselineY, VISUAL_TEXT_OPTS);
+  }
+
   /**
-   * Renders a plain string block using canvas fallback whenever it contains non-Latin script
-   * (Persian, Arabic, Hebrew, CJK, Cyrillic, etc.) and fast vector PDF text otherwise.
+   * Wraps Unicode text (Persian/Arabic/mixed RTL+LTR) into visual lines using real DejaVuSans
+   * shaped glyph metrics so wrapping never overflows or prematurely breaks lines.
+   */
+  private wrapUnicodeLines(
+    text: string,
+    maxWidth: number,
+    fontSize: number,
+    bold: boolean,
+    baseDir: TextDirection
+  ): string[] {
+    this.applyTextStyle(UNICODE_PDF_FONT_FAMILY, bold ? 'bold' : 'normal', fontSize);
+    const safeWidth = Math.max(20, maxWidth);
+
+    const measureCandidate = (candidate: string): number => {
+      const tokens = tokenizeLineForPdfBidi(candidate, baseDir);
+      let sum = 0;
+      for (const tok of tokens) {
+        sum += this.pdf.getTextWidth(tok.visual);
+      }
+      return sum;
+    };
+
+    const lines: string[] = [];
+    for (const para of text.split('\n')) {
+      const words = para.split(/\s+/).filter(Boolean);
+      if (words.length === 0) {
+        lines.push('');
+        continue;
+      }
+
+      const pushBrokenLongWord = (longWord: string): string => {
+        const chars = Array.from(longWord);
+        let piece = '';
+        for (const ch of chars) {
+          if (piece && measureCandidate(piece + ch) > safeWidth) {
+            lines.push(piece);
+            piece = ch;
+          } else {
+            piece += ch;
+          }
+        }
+        return piece;
+      };
+
+      let current = words[0];
+      if (measureCandidate(current) > safeWidth) {
+        current = pushBrokenLongWord(current);
+      }
+
+      for (let i = 1; i < words.length; i++) {
+        const nextWord = words[i];
+        const candidate = `${current} ${nextWord}`;
+        if (measureCandidate(candidate) <= safeWidth) {
+          current = candidate;
+        } else {
+          if (current) lines.push(current);
+          current = nextWord;
+          if (measureCandidate(current) > safeWidth) {
+            current = pushBrokenLongWord(current);
+          }
+        }
+      }
+      if (current) lines.push(current);
+    }
+
+    return lines;
+  }
+
+  /**
+   * Draws a single line of selectable, searchable vector Unicode text with full BiDi layout
+   * and per-RTL-word `/ActualText` preservation. Returns rendered line width in points.
+   */
+  private drawUnicodeVectorLine(
+    line: string,
+    x: number,
+    baselineY: number,
+    width: number,
+    opts: {
+      fontSize: number;
+      bold?: boolean;
+      color: Rgb;
+      direction: TextDirection;
+      align: 'left' | 'center' | 'right';
+    }
+  ): number {
+    this.applyTextStyle(
+      UNICODE_PDF_FONT_FAMILY,
+      opts.bold ? 'bold' : 'normal',
+      opts.fontSize,
+      opts.color
+    );
+
+    const { positioned, totalWidth } = layoutBidiLineLogical(
+      line,
+      opts.direction,
+      opts.align,
+      x,
+      width,
+      (vis) => this.pdf.getTextWidth(vis)
+    );
+
+    for (const item of positioned) {
+      this.emitVisualToken(
+        item.token.visual,
+        item.token.logical,
+        item.token.needsActualText,
+        item.x,
+        baselineY
+      );
+    }
+
+    return totalWidth;
+  }
+
+  /**
+   * Truncates a Unicode string cleanly to fit within `maxWidth` in `DejaVuSans`.
+   */
+  private truncateUnicodeToWidth(
+    text: string,
+    maxWidth: number,
+    fontSize: number,
+    bold: boolean,
+    dir: TextDirection
+  ): { fitted: string; width: number } {
+    this.applyTextStyle(UNICODE_PDF_FONT_FAMILY, bold ? 'bold' : 'normal', fontSize);
+    const measure = (s: string) => {
+      const toks = tokenizeLineForPdfBidi(s, dir);
+      return toks.reduce((acc, t) => acc + this.pdf.getTextWidth(t.visual), 0);
+    };
+
+    const fullW = measure(text);
+    if (fullW <= maxWidth) return { fitted: text, width: fullW };
+
+    const chars = Array.from(text);
+    let lo = 0;
+    let hi = chars.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >>> 1;
+      const cand = `${chars.slice(0, mid).join('').trimEnd()}...`;
+      if (measure(cand) <= maxWidth) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const fitted = `${chars.slice(0, lo).join('').trimEnd()}...`;
+    return { fitted, width: measure(fitted) };
+  }
+
+  /**
+   * Measures wrapped height of a plain/Unicode string without drawing (used for atomic image
+   * row + caption page-break calculations).
+   */
+  private measurePlainOrUnicodeHeight(
+    text: string,
+    width: number,
+    fontSize: number,
+    lineHeight: number,
+    bold = false
+  ): number {
+    const trimmed = text.trim();
+    if (!trimmed) return 0;
+
+    if (this.shouldUseUnicodeVector(trimmed)) {
+      const cleaned = sanitizeUnicodeVectorText(trimmed);
+      const dir = detectTextDirection(cleaned);
+      const lines = this.wrapUnicodeLines(cleaned, width, fontSize, bold, dir);
+      return Math.max(1, lines.length) * lineHeight;
+    }
+
+    const sanitized = sanitizePdfText(trimmed);
+    if (!sanitized) return 0;
+    this.applyTextStyle('helvetica', bold ? 'bold' : 'normal', fontSize);
+    const lines = this.pdf.splitTextToSize(sanitized, Math.max(24, width)) as string[];
+    return Math.max(1, lines.length) * lineHeight;
+  }
+
+  /**
+   * Renders a plain string block as real selectable vector text:
+   * - Embedded subsetted `DejaVuSans` for Persian, Arabic, Hebrew, Cyrillic, Greek & symbols
+   * - Built-in `helvetica` for pure Latin/WinAnsi
+   * - Compact canvas fallback ONLY for rare scripts absent from DejaVuSans (CJK/Thai/Indic)
    */
   private renderPlainOrUnicodeText(
     text: string,
@@ -1049,8 +1422,8 @@ class PdfLayoutContext {
     const dir = detectTextDirection(trimmed);
     const align = opts.align ?? (dir === 'rtl' ? 'right' : 'left');
 
-    if (needsCanvasTextFallback(trimmed)) {
-      const slices = renderUnicodeBlockToImages(trimmed, width, {
+    if (requiresCanvasRasterFallback(trimmed, this.unicodeFontReady)) {
+      const slices = renderRareScriptBlockToImages(trimmed, width, {
         fontSizePt: opts.fontSize,
         fontWeight: opts.bold ? 'bold' : 'normal',
         colorCss: opts.colorCss,
@@ -1070,12 +1443,32 @@ class PdfLayoutContext {
             img.width,
             img.height,
             undefined,
-            'FAST'
+            'MEDIUM'
           );
           this.y += img.height + 2;
         }
         return;
       }
+    }
+
+    if (this.shouldUseUnicodeVector(trimmed)) {
+      const cleaned = sanitizeUnicodeVectorText(trimmed);
+      if (!cleaned) return;
+      const lines = this.wrapUnicodeLines(cleaned, width, opts.fontSize, Boolean(opts.bold), dir);
+      for (const line of lines) {
+        this.ensureSpace(opts.lineHeight + 2);
+        if (line) {
+          this.drawUnicodeVectorLine(line, x, this.y + opts.fontSize, width, {
+            fontSize: opts.fontSize,
+            bold: opts.bold,
+            color: opts.color,
+            direction: dir,
+            align,
+          });
+        }
+        this.y += opts.lineHeight;
+      }
+      return;
     }
 
     const sanitized = sanitizePdfText(trimmed);
@@ -1172,10 +1565,12 @@ class PdfLayoutContext {
     if (!this.includeToc || this.toc.entries.length === 0) return;
 
     this.renderTableOfContentsPlaceholders();
-    if (this.toc.entries.length >= 3 || this.y > PAGE_HEIGHT * 0.45) {
+    // Only force a dedicated TOC page when the TOC is substantial; compact TOCs flow cleanly
+    // into Section 1 on Page 1 without leaving half of Page 1 blank!
+    if (this.toc.entries.length >= 8 || this.y > PAGE_HEIGHT * 0.52) {
       this.addPage();
     } else {
-      this.y += 14;
+      this.y += 18;
     }
   }
 
@@ -1191,9 +1586,9 @@ class PdfLayoutContext {
     this.pdf.rect(barX, this.y, 38, 3, 'F');
     this.y += 14;
 
-    if (needsCanvasTextFallback(title)) {
-      const slices = renderUnicodeBlockToImages(title, CONTENT_WIDTH, {
-        fontSizePt: 21,
+    if (requiresCanvasRasterFallback(title, this.unicodeFontReady)) {
+      const slices = renderRareScriptBlockToImages(title, CONTENT_WIDTH, {
+        fontSizePt: 20,
         fontWeight: 'bold',
         colorCss: '#0f172a',
         lineHeight: 1.28,
@@ -1209,11 +1604,25 @@ class PdfLayoutContext {
           img.width,
           img.height,
           undefined,
-          'FAST'
+          'MEDIUM'
         );
         this.y += img.height + 4;
       }
       if (slices.length > 0) this.y += 4;
+    } else if (this.shouldUseUnicodeVector(title)) {
+      const cleaned = sanitizeUnicodeVectorText(title);
+      const lines = this.wrapUnicodeLines(cleaned, CONTENT_WIDTH, 19, true, titleDir);
+      for (const line of lines) {
+        this.drawUnicodeVectorLine(line, MARGIN_X, this.y + 16, CONTENT_WIDTH, {
+          fontSize: 19,
+          bold: true,
+          color: COLORS.ink,
+          direction: titleDir,
+          align: isRtlTitle ? 'right' : 'left',
+        });
+        this.y += 24;
+      }
+      this.y += 2;
     } else {
       this.applyTextStyle('helvetica', 'bold', 21, COLORS.ink);
       const lines = this.pdf.splitTextToSize(sanitizePdfText(title), CONTENT_WIDTH) as string[];
@@ -1270,9 +1679,20 @@ class PdfLayoutContext {
     const entries = this.toc.entries;
     if (entries.length === 0) return;
 
+    const isRtlDoc = this.docDirection === 'rtl';
     this.ensureSpace(48);
-    this.applyTextStyle('helvetica', 'bold', 9.5, COLORS.accent);
-    this.pdf.text('TABLE OF CONTENTS', MARGIN_X, this.y + 8);
+    if (isRtlDoc && this.unicodeFontReady) {
+      this.drawUnicodeVectorLine('فهرست مطالب', MARGIN_X, this.y + 8, CONTENT_WIDTH, {
+        fontSize: 10.5,
+        bold: true,
+        color: COLORS.accent,
+        direction: 'rtl',
+        align: 'right',
+      });
+    } else {
+      this.applyTextStyle('helvetica', 'bold', 9.5, COLORS.accent);
+      this.pdf.text('TABLE OF CONTENTS', MARGIN_X, this.y + 8);
+    }
     this.y += 15;
 
     this.pdf.setDrawColor(...COLORS.border);
@@ -1282,7 +1702,7 @@ class PdfLayoutContext {
 
     for (const entry of entries) {
       const isTop = entry.depth === 0;
-      const fontSize = isTop ? 10.5 : entry.depth === 1 ? 9.5 : 8.8;
+      const fontSize = isTop ? 10.2 : entry.depth === 1 ? 9.3 : 8.7;
       const rowHeight = isTop ? 20 : 17;
       const indent = entry.depth === 0 ? 0 : entry.depth === 1 ? 16 : 30;
 
@@ -1294,48 +1714,80 @@ class PdfLayoutContext {
       this.applyTextStyle('helvetica', isTop ? 'bold' : 'normal', fontSize - 0.5, COLORS.accent);
       const numText = sanitizePdfText(entry.number);
       const numWidth = Math.max(22, this.pdf.getTextWidth(numText) + 8);
-      this.pdf.text(numText, MARGIN_X + indent, baselineY);
+      if (isRtlDoc) {
+        this.pdf.text(numText, MARGIN_X + CONTENT_WIDTH - indent, baselineY, { align: 'right' });
+      } else {
+        this.pdf.text(numText, MARGIN_X + indent, baselineY);
+      }
 
-      const titleX = MARGIN_X + indent + numWidth;
       const maxTitleWidth = Math.max(
         120,
         CONTENT_WIDTH - indent - numWidth - TOC_PAGE_NUM_COLUMN_WIDTH - 18
       );
-
-      this.applyTextStyle('helvetica', isTop ? 'bold' : 'normal', fontSize, isTop ? COLORS.ink : COLORS.body);
+      const titleX = isRtlDoc
+        ? MARGIN_X + TOC_PAGE_NUM_COLUMN_WIDTH + 18
+        : MARGIN_X + indent + numWidth;
 
       let renderedTitleWidth = 0;
-      if (needsCanvasTextFallback(entry.title)) {
+      if (requiresCanvasRasterFallback(entry.title, this.unicodeFontReady)) {
         const entryDir = detectTextDirection(entry.title);
-        const slices = renderUnicodeBlockToImages(entry.title, maxTitleWidth, {
+        const slices = renderRareScriptBlockToImages(entry.title, maxTitleWidth, {
           fontSizePt: fontSize,
           fontWeight: isTop ? 'bold' : 'normal',
           colorCss: isTop ? '#0f172a' : '#334155',
           lineHeight: 1.25,
           maxSliceHeightPt: rowHeight - 2,
           direction: entryDir,
-          align: entryDir === 'rtl' ? 'right' : 'left',
+          align: isRtlDoc || entryDir === 'rtl' ? 'right' : 'left',
         });
         const img = slices[0];
         if (img) {
           const drawH = Math.min(rowHeight - 2, img.height);
           const drawW = Math.min(maxTitleWidth, (img.width / img.height) * drawH);
+          const drawX = isRtlDoc ? titleX + maxTitleWidth - drawW : titleX;
           this.pdf.addImage(
             img.dataUrl,
             img.format,
-            titleX,
+            drawX,
             rowTopY + 1,
             drawW,
             drawH,
             undefined,
-            'FAST'
+            'MEDIUM'
           );
           renderedTitleWidth = drawW;
         }
+      } else if (this.shouldUseUnicodeVector(entry.title)) {
+        const cleanedTitle = sanitizeUnicodeVectorText(entry.title);
+        const entryDir = detectTextDirection(cleanedTitle);
+        const { fitted } = this.truncateUnicodeToWidth(
+          cleanedTitle,
+          maxTitleWidth,
+          fontSize,
+          isTop,
+          entryDir
+        );
+        renderedTitleWidth = this.drawUnicodeVectorLine(fitted, titleX, baselineY, maxTitleWidth, {
+          fontSize,
+          bold: isTop,
+          color: isTop ? COLORS.ink : COLORS.body,
+          direction: entryDir,
+          align: isRtlDoc ? 'right' : 'left',
+        });
       } else {
+        this.applyTextStyle(
+          'helvetica',
+          isTop ? 'bold' : 'normal',
+          fontSize,
+          isTop ? COLORS.ink : COLORS.body
+        );
         const cleanTitle = sanitizePdfText(entry.title);
         const fitted = this.truncateToWidth(cleanTitle, maxTitleWidth);
-        this.pdf.text(fitted, titleX, baselineY);
+        if (isRtlDoc) {
+          this.pdf.text(fitted, titleX + maxTitleWidth, baselineY, { align: 'right' });
+        } else {
+          this.pdf.text(fitted, titleX, baselineY);
+        }
         renderedTitleWidth = this.pdf.getTextWidth(fitted);
       }
 
@@ -1345,7 +1797,7 @@ class PdfLayoutContext {
         rowTopY,
         baselineY,
         indent,
-        titleX,
+        titleX: isRtlDoc ? titleX + maxTitleWidth - renderedTitleWidth : titleX,
         renderedTitleWidth,
         fontSize,
         rowHeight,
@@ -1364,6 +1816,7 @@ class PdfLayoutContext {
   private stampDeferredTocPageNumbers(): void {
     if (this.pendingTocRows.length === 0) return;
 
+    const isRtlDoc = this.docDirection === 'rtl';
     let currentPage = -1;
     let cachedDotWidth = 0;
 
@@ -1379,8 +1832,12 @@ class PdfLayoutContext {
       this.applyTextStyle('helvetica', row.isTop ? 'bold' : 'normal', row.fontSize);
       const pageLabelWidth = Math.max(18, (pageLabel ? this.pdf.getTextWidth(pageLabel) : 0) + 6);
 
-      const leaderStart = row.titleX + row.renderedTitleWidth + 6;
-      const leaderEnd = MARGIN_X + CONTENT_WIDTH - pageLabelWidth - 4;
+      const leaderStart = isRtlDoc
+        ? MARGIN_X + pageLabelWidth + 4
+        : row.titleX + row.renderedTitleWidth + 6;
+      const leaderEnd = isRtlDoc
+        ? row.titleX - 6
+        : MARGIN_X + CONTENT_WIDTH - pageLabelWidth - 4;
       if (leaderEnd - leaderStart > 12) {
         this.applyTextStyle('helvetica', 'normal', 8.5, COLORS.subtleText);
         if (cachedDotWidth <= 0) {
@@ -1397,11 +1854,19 @@ class PdfLayoutContext {
           row.fontSize,
           row.isTop ? COLORS.ink : COLORS.muted
         );
-        this.pdf.text(pageLabel, MARGIN_X + CONTENT_WIDTH, row.baselineY, { align: 'right' });
+        if (isRtlDoc) {
+          this.pdf.text(pageLabel, MARGIN_X, row.baselineY);
+        } else {
+          this.pdf.text(pageLabel, MARGIN_X + CONTENT_WIDTH, row.baselineY, { align: 'right' });
+        }
 
-        this.pdf.link(MARGIN_X + row.indent, row.rowTopY, CONTENT_WIDTH - row.indent, row.rowHeight, {
-          pageNumber: pageNum,
-        });
+        this.pdf.link(
+          MARGIN_X + (isRtlDoc ? 0 : row.indent),
+          row.rowTopY,
+          CONTENT_WIDTH - row.indent,
+          row.rowHeight,
+          { pageNumber: pageNum }
+        );
       }
     }
   }
@@ -1434,29 +1899,95 @@ class PdfLayoutContext {
       this.renderSourceLinks(section.sources);
     }
 
-    for (let blockIdx = 0; blockIdx < section.blocks.length; blockIdx++) {
-      const block = section.blocks[blockIdx];
-      const blockToc = this.toc.blockHeadingEntryMap.get(`${section.id}::block-${blockIdx}`);
-      if (block.type === 'heading') {
-        const headingText = inlinesToPlainText(block.children, this.refUrlMap);
-        if (headingText) {
-          this.renderHeading(headingText, block.level, blockToc);
-        }
-      } else {
-        this.renderBlock(block, MARGIN_X, CONTENT_WIDTH);
-      }
-    }
+    this.renderBlockSequence(section.blocks, MARGIN_X, CONTENT_WIDTH, section.id);
 
     for (const sub of section.subsections) {
       this.renderSection(sub);
     }
   }
 
+  /**
+   * Renders a sequence of BlockNodes while grouping consecutive preserved images
+   * into intelligent multi-column rows when space and aspect ratios permit.
+   */
+  private renderBlockSequence(
+    blocks: BlockNode[],
+    x: number,
+    width: number,
+    sectionId?: string
+  ): void {
+    const grouped = groupBlocksWithImageRuns(blocks);
+    for (let idx = 0; idx < grouped.length; idx++) {
+      const entry = grouped[idx];
+      if (entry.kind === 'imageRun') {
+        this.renderImageRun(entry.images, x, width);
+      } else {
+        const block = entry.block;
+        // Keep short introductory lead-in paragraphs attached to the image run immediately following them
+        const nextEntry = grouped[idx + 1];
+        if (block.type === 'paragraph' && nextEntry?.kind === 'imageRun') {
+          const introText = inlinesToPlainText(block.children, this.refUrlMap).trim();
+          if (introText.length > 0 && introText.length <= 150) {
+            const firstRowEstH = this.estimateFirstImageRowHeight(nextEntry.images, width);
+            const introEstH = introText.length > 75 ? 36 : 22;
+            if (
+              this.y + introEstH + firstRowEstH > MAX_Y &&
+              this.y > MARGIN_TOP + 2 &&
+              introEstH + firstRowEstH <= MAX_Y - MARGIN_TOP
+            ) {
+              this.addPage();
+            }
+          }
+        }
+        if (block.type === 'heading' && sectionId) {
+          const blockToc = this.toc.blockHeadingEntryMap.get(
+            `${sectionId}::block-${entry.originalIndex}`
+          );
+          const headingText = inlinesToPlainText(block.children, this.refUrlMap);
+          if (headingText) {
+            this.renderHeading(headingText, block.level, blockToc);
+          }
+        } else {
+          this.renderBlock(block, x, width);
+        }
+      }
+    }
+  }
+
+  private estimateFirstImageRowHeight(images: ImageBlockNode[], width: number): number {
+    if (images.length === 0) return 0;
+    const rows = planImageRows(
+      images.map((img, idx) => {
+        const prep = img.relativePath ? this.images.get(img.relativePath) : undefined;
+        const caption = img.caption && img.caption !== img.alt ? img.caption : undefined;
+        return {
+          index: idx,
+          width: prep?.width ?? img.width ?? img.displayWidth ?? 640,
+          height: prep?.height ?? img.height ?? img.displayHeight ?? 420,
+          displayWidth: img.displayWidth,
+          displayHeight: img.displayHeight,
+          caption,
+        };
+      }),
+      {
+        ...PDF_IMAGE_LAYOUT_DEFAULTS,
+        availableWidth: width,
+      }
+    );
+    const first = rows[0];
+    if (!first) return 0;
+    const hasCap = first.items.some((c) => {
+      const img = images[c.index];
+      return Boolean(img.caption && img.caption !== img.alt);
+    });
+    return first.rowHeight + (hasCap ? 20 : 0) + 12;
+  }
+
   private renderHeading(text: string, level: number, tocEntry?: TocEntry): void {
     const clamped = Math.max(2, Math.min(4, level));
-    const fontSize = clamped === 2 ? 14.5 : clamped === 3 ? 12 : 10.8;
+    const fontSize = clamped === 2 ? 14 : clamped === 3 ? 11.8 : 10.6;
     const spaceBefore = clamped === 2 ? 16 : clamped === 3 ? 12 : 9;
-    const lineHeight = fontSize * 1.32;
+    const lineHeight = fontSize * 1.35;
 
     this.ensureSpace(spaceBefore + lineHeight * 2 + 28);
     if (this.y > MARGIN_TOP + 2) {
@@ -1471,8 +2002,8 @@ class PdfLayoutContext {
     const prefix = tocEntry && this.includeToc ? `${tocEntry.number}. ` : '';
     const fullTitle = `${prefix}${text}`;
 
-    if (needsCanvasTextFallback(fullTitle)) {
-      const slices = renderUnicodeBlockToImages(fullTitle, CONTENT_WIDTH, {
+    if (requiresCanvasRasterFallback(fullTitle, this.unicodeFontReady)) {
+      const slices = renderRareScriptBlockToImages(fullTitle, CONTENT_WIDTH, {
         fontSizePt: fontSize,
         fontWeight: 'bold',
         colorCss: clamped === 2 ? '#0f172a' : '#1e293b',
@@ -1490,11 +2021,26 @@ class PdfLayoutContext {
           img.width,
           img.height,
           undefined,
-          'FAST'
+          'MEDIUM'
         );
         this.y += img.height + 4;
       }
       if (slices.length > 0) this.y += 1;
+    } else if (this.shouldUseUnicodeVector(fullTitle)) {
+      const headingColor = clamped === 2 ? COLORS.ink : COLORS.body;
+      const cleaned = sanitizeUnicodeVectorText(fullTitle);
+      const lines = this.wrapUnicodeLines(cleaned, CONTENT_WIDTH, fontSize, true, dir);
+      for (const line of lines) {
+        this.ensureSpace(lineHeight + 8);
+        this.drawUnicodeVectorLine(line, MARGIN_X, this.y + fontSize, CONTENT_WIDTH, {
+          fontSize,
+          bold: true,
+          color: headingColor,
+          direction: dir,
+          align: dir === 'rtl' ? 'right' : 'left',
+        });
+        this.y += lineHeight;
+      }
     } else {
       const headingColor = clamped === 2 ? COLORS.ink : COLORS.body;
       this.applyTextStyle('helvetica', 'bold', fontSize, headingColor);
@@ -1552,9 +2098,21 @@ class PdfLayoutContext {
     const pillH = 15;
 
     for (const item of links) {
-      this.applyTextStyle('helvetica', 'normal', 8);
-      const sanitized = sanitizePdfText(item.label).trim() || 'Original source';
-      const pillW = Math.min(CONTENT_WIDTH, this.pdf.getTextWidth(sanitized) + 14);
+      const useUni = this.shouldUseUnicodeVector(item.label);
+      const displayLabel = useUni
+        ? sanitizeUnicodeVectorText(item.label).trim() || 'Original source'
+        : sanitizePdfText(item.label).trim() || 'Original source';
+
+      let pillW: number;
+      if (useUni) {
+        const dir = detectTextDirection(displayLabel);
+        const { width: w } = this.truncateUnicodeToWidth(displayLabel, CONTENT_WIDTH - 14, 8, false, dir);
+        pillW = Math.min(CONTENT_WIDTH, w + 14);
+      } else {
+        this.applyTextStyle('helvetica', 'normal', 8);
+        pillW = Math.min(CONTENT_WIDTH, this.pdf.getTextWidth(displayLabel) + 14);
+      }
+
       if (cursorX + pillW > MARGIN_X + CONTENT_WIDTH) {
         this.y += pillH + 4;
         this.ensureSpace(pillH + 4);
@@ -1566,8 +2124,20 @@ class PdfLayoutContext {
       this.pdf.setLineWidth(0.5);
       this.pdf.roundedRect(cursorX, this.y, pillW, pillH, 3, 3, 'FD');
 
-      this.setTextColorCached(COLORS.accent);
-      this.pdf.text(this.truncateToWidth(sanitized, pillW - 10), cursorX + 7, this.y + 10.5);
+      if (useUni) {
+        const dir = detectTextDirection(displayLabel);
+        const { fitted } = this.truncateUnicodeToWidth(displayLabel, pillW - 10, 8, false, dir);
+        this.drawUnicodeVectorLine(fitted, cursorX + 5, this.y + 10.5, pillW - 10, {
+          fontSize: 8,
+          bold: false,
+          color: COLORS.accent,
+          direction: dir,
+          align: 'center',
+        });
+      } else {
+        this.setTextColorCached(COLORS.accent);
+        this.pdf.text(this.truncateToWidth(displayLabel, pillW - 10), cursorX + 7, this.y + 10.5);
+      }
       this.pdf.link(cursorX, this.y, pillW, pillH, { url: item.url });
 
       cursorX += pillW + 6;
@@ -1584,7 +2154,7 @@ class PdfLayoutContext {
         return;
       }
       case 'paragraph': {
-        this.renderRichInlines(block.children, x, width, 10, 15, COLORS.body);
+        this.renderRichInlines(block.children, x, width, 10, 15.2, COLORS.body);
         this.y += 7;
         return;
       }
@@ -1625,14 +2195,14 @@ class PdfLayoutContext {
           const contentX = isRtlItem ? x : x + markerW;
           const contentW = Math.max(40, width - markerW);
 
-          for (let cIdx = 0; cIdx < item.blocks.length; cIdx++) {
-            const child = item.blocks[cIdx];
-            if (cIdx === 0 && child.type === 'paragraph') {
-              this.renderRichInlines(child.children, contentX, contentW, 10, 14.5, COLORS.body);
-              this.y += 3;
-            } else {
-              this.renderBlock(child, contentX, contentW);
+          if (item.blocks.length > 0 && item.blocks[0].type === 'paragraph') {
+            this.renderRichInlines(item.blocks[0].children, contentX, contentW, 10, 14.8, COLORS.body);
+            this.y += 3;
+            if (item.blocks.length > 1) {
+              this.renderBlockSequence(item.blocks.slice(1), contentX, contentW);
             }
+          } else {
+            this.renderBlockSequence(item.blocks, contentX, contentW);
           }
         }
         this.y += 5;
@@ -1654,7 +2224,9 @@ class PdfLayoutContext {
         this.renderEmbeddedMedia(
           block.relativePath,
           block.caption && block.caption !== block.alt ? block.caption : undefined,
-          block.status === 'unavailable' ? block.warningMessage || `Image unavailable: ${block.alt}` : undefined,
+          block.status === 'unavailable'
+            ? block.warningMessage || `Image unavailable: ${block.alt}`
+            : undefined,
           x,
           width,
           {
@@ -1717,12 +2289,483 @@ class PdfLayoutContext {
   }
 
   /**
-   * High-performance rich-inline renderer:
-   * 1. Genuine non-Latin scripts render via paginated 192 DPI JPEG slices (raw DCT passthrough)
-   *    with UAX #9 BiDi RTL isolation AND clickable `pdf.link()` annotations preserved!
-   * 2. Uniform plain-text paragraphs use `splitTextToSize` + 1 `pdf.text()` per line (~15x faster).
-   * 3. Mixed-style paragraphs buffer contiguous runs of matching style per line, preserving
-   *    clickable links across plain text, inline code, badges, and citations.
+   * Lays out a contiguous run of preserved images using the context-aware multi-column planner.
+   * Balances readability, aspect-ratio compatibility, caption clarity, and atomic page breaks.
+   */
+  private renderImageRun(images: ImageBlockNode[], x: number, width: number): void {
+    if (images.length === 0) return;
+
+    if (images.length === 1) {
+      this.renderBlock(images[0], x, width);
+      return;
+    }
+
+    const layoutInputs: ImageLayoutInput[] = images.map((img, idx) => {
+      const prep = img.relativePath ? this.images.get(img.relativePath) : undefined;
+      const caption = img.caption && img.caption !== img.alt ? img.caption : undefined;
+      return {
+        index: idx,
+        width: prep?.width ?? img.width ?? img.displayWidth ?? 640,
+        height: prep?.height ?? img.height ?? img.displayHeight ?? 420,
+        displayWidth: img.displayWidth,
+        displayHeight: img.displayHeight,
+        caption,
+      };
+    });
+
+    const rows = planImageRows(layoutInputs, {
+      ...PDF_IMAGE_LAYOUT_DEFAULTS,
+      availableWidth: width,
+    });
+
+    for (const row of rows) {
+      if (row.columns === 1) {
+        const imgBlock = images[row.items[0].index];
+        this.renderBlock(imgBlock, x, width);
+        continue;
+      }
+
+      // Multi-column (2 or 3 across) equal-height row
+      const captionFontSize = 8.2;
+      const captionLineHeight = 11.5;
+
+      // Check if all images in this row have prepared binary payloads; fallback individually if not
+      const resolvedCells = row.items.map((cell) => {
+        const block = images[cell.index];
+        const prepared = block.relativePath ? this.images.get(block.relativePath) : undefined;
+        const caption = block.caption && block.caption !== block.alt ? block.caption : undefined;
+        return { cell, block, prepared, caption };
+      });
+
+      if (resolvedCells.some((c) => !c.prepared)) {
+        for (const c of resolvedCells) {
+          this.renderBlock(c.block, x, width);
+        }
+        continue;
+      }
+
+      // Compute exact max caption height across columns so the entire row + captions break atomically
+      let maxCaptionH = 0;
+      for (const c of resolvedCells) {
+        if (c.caption) {
+          const capH = this.measurePlainOrUnicodeHeight(
+            c.caption,
+            c.cell.drawWidth,
+            captionFontSize,
+            captionLineHeight,
+            false
+          );
+          if (capH > maxCaptionH) maxCaptionH = capH;
+        }
+      }
+
+      const captionBlockH = maxCaptionH > 0 ? 5 + maxCaptionH : 0;
+      const totalRowH = row.rowHeight + captionBlockH + 10;
+      this.ensureSpace(totalRowH);
+
+      const rowStartY = this.y;
+      const rowStartX = x + Math.max(0, (width - row.totalWidth) / 2);
+
+      // In RTL documents, flow row columns right-to-left (1st image on right, 2nd on left)
+      const orderedCells =
+        this.docDirection === 'rtl' ? [...resolvedCells].reverse() : resolvedCells;
+
+      let cursorX = rowStartX;
+      let deepestCaptionY = rowStartY + row.rowHeight;
+
+      for (const entry of orderedCells) {
+        const { cell, block, prepared, caption } = entry;
+        if (!prepared) continue;
+
+        this.pdf.addImage(
+          prepared.dataUrl,
+          prepared.format,
+          cursorX,
+          rowStartY,
+          cell.drawWidth,
+          cell.drawHeight,
+          block.relativePath,
+          prepared.format === 'PNG' ? 'MEDIUM' : 'FAST'
+        );
+        this.pdf.setDrawColor(...COLORS.border);
+        this.pdf.setLineWidth(0.5);
+        this.pdf.rect(cursorX, rowStartY, cell.drawWidth, cell.drawHeight, 'S');
+
+        if (caption) {
+          const savedY = this.y;
+          this.y = rowStartY + row.rowHeight + 4;
+          const capDir = detectTextDirection(caption);
+          this.renderPlainOrUnicodeText(caption, cursorX, cell.drawWidth, {
+            fontSize: captionFontSize,
+            lineHeight: captionLineHeight,
+            italic: true,
+            color: COLORS.muted,
+            colorCss: '#64748b',
+            align: capDir === 'rtl' ? 'right' : 'center',
+          });
+          if (this.y > deepestCaptionY) deepestCaptionY = this.y;
+          this.y = savedY;
+        }
+
+        cursorX += cell.drawWidth + row.gap;
+      }
+
+      this.y = Math.max(rowStartY + row.rowHeight, deepestCaptionY) + 9;
+    }
+  }
+
+  /**
+   * Builds wrapped lines of styled vector units for Unicode/Persian/mixed RTL+LTR rich paragraphs
+   * and table cells — preserving bold, inline code pills, badges, and exact clickable links!
+   */
+  private buildUnicodeRichLines(
+    segments: InlineSegment[],
+    maxWidth: number,
+    fontSize: number,
+    baseDir: TextDirection,
+    forceBold = false
+  ): StyledRichUnit[][] {
+    const safeWidth = Math.max(22, maxWidth);
+    const allUnits: Array<StyledRichUnit | { lineBreak: true }> = [];
+
+    for (const seg of segments) {
+      if (seg.lineBreak) {
+        allUnits.push({ lineBreak: true });
+        continue;
+      }
+
+      if (seg.badgeTone) {
+        const badgeText = sanitizeUnicodeVectorText(seg.text) || seg.href || '';
+        if (!badgeText.trim()) continue;
+        const badgeDir = detectTextDirection(badgeText);
+        const toks = tokenizeLineForPdfBidi(badgeText.trim(), badgeDir);
+        const vis = toks.map((t) => t.visual).join('');
+        this.applyTextStyle(UNICODE_PDF_FONT_FAMILY, 'bold', fontSize - 1.5);
+        const w = Math.min(safeWidth, this.pdf.getTextWidth(vis) + 12);
+        allUnits.push({
+          logical: badgeText.trim(),
+          visual: vis,
+          width: w,
+          dir: badgeDir,
+          isSpace: false,
+          needsActualText: hasRtlCharacters(badgeText),
+          bold: true,
+          italic: false,
+          code: false,
+          href: seg.href,
+          badgeTone: seg.badgeTone,
+        });
+        continue;
+      }
+
+      let raw = sanitizeUnicodeVectorText(seg.text);
+      if (!raw.trim() && seg.href) {
+        raw = sanitizeUnicodeVectorText(seg.href);
+      }
+      if (!raw) continue;
+
+      const bold = forceBold || Boolean(seg.bold);
+      const italic = Boolean(seg.italic);
+      const code = Boolean(seg.code);
+
+      if (code) {
+        // Keep inline code tokens intact as LTR monospace/unicode pills
+        const trimmedCode = raw.trim();
+        if (!trimmedCode) continue;
+        const isAsciiCode = PURE_ASCII_RE.test(trimmedCode);
+        const codeFamily: FontFamily = isAsciiCode ? 'courier' : UNICODE_PDF_FONT_FAMILY;
+        const codeSize = fontSize - 0.8;
+        this.applyTextStyle(codeFamily, bold ? 'bold' : 'normal', codeSize);
+        const vis = isAsciiCode
+          ? trimmedCode
+          : tokenizeLineForPdfBidi(trimmedCode, 'ltr')
+              .map((t) => t.visual)
+              .join('');
+        const w = Math.min(safeWidth, this.pdf.getTextWidth(vis) + 6);
+        allUnits.push({
+          logical: trimmedCode,
+          visual: vis,
+          width: w,
+          dir: 'ltr',
+          isSpace: false,
+          needsActualText: !isAsciiCode && hasRtlCharacters(trimmedCode),
+          bold,
+          italic,
+          code: true,
+          href: seg.href,
+        });
+        continue;
+      }
+
+      const bidiTokens = tokenizeLineForPdfBidi(raw, baseDir);
+      this.applyTextStyle(UNICODE_PDF_FONT_FAMILY, bold ? 'bold' : 'normal', fontSize);
+
+      for (const tok of bidiTokens) {
+        if (tok.isSpace) {
+          const sw = this.pdf.getTextWidth(' ');
+          allUnits.push({
+            logical: ' ',
+            visual: ' ',
+            width: sw,
+            dir: tok.dir,
+            isSpace: true,
+            needsActualText: false,
+            bold,
+            italic,
+            code: false,
+            href: seg.href,
+          });
+          continue;
+        }
+
+        const w = this.pdf.getTextWidth(tok.visual);
+        if (w <= safeWidth) {
+          allUnits.push({
+            logical: tok.logical,
+            visual: tok.visual,
+            width: w,
+            dir: tok.dir,
+            isSpace: false,
+            needsActualText: tok.needsActualText,
+            bold,
+            italic,
+            code: false,
+            href: seg.href,
+          });
+        } else {
+          // Break oversized single token (e.g. long URL in a narrow table cell)
+          const chars = Array.from(tok.logical);
+          let piece = '';
+          for (const ch of chars) {
+            const candVis =
+              tok.dir === 'rtl' ? shapeRtlWordToVisual(piece + ch) : piece + ch;
+            if (piece && this.pdf.getTextWidth(candVis) > safeWidth) {
+              const pVis = tok.dir === 'rtl' ? shapeRtlWordToVisual(piece) : piece;
+              allUnits.push({
+                logical: piece,
+                visual: pVis,
+                width: this.pdf.getTextWidth(pVis),
+                dir: tok.dir,
+                isSpace: false,
+                needsActualText: tok.needsActualText,
+                bold,
+                italic,
+                code: false,
+                href: seg.href,
+              });
+              piece = ch;
+            } else {
+              piece += ch;
+            }
+          }
+          if (piece) {
+            const pVis = tok.dir === 'rtl' ? shapeRtlWordToVisual(piece) : piece;
+            allUnits.push({
+              logical: piece,
+              visual: pVis,
+              width: this.pdf.getTextWidth(pVis),
+              dir: tok.dir,
+              isSpace: false,
+              needsActualText: tok.needsActualText,
+              bold,
+              italic,
+              code: false,
+              href: seg.href,
+            });
+          }
+        }
+      }
+    }
+
+    // Wrap styled units into lines fitting `safeWidth`
+    const lines: StyledRichUnit[][] = [[]];
+    let currentW = 0;
+
+    for (const item of allUnits) {
+      if ('lineBreak' in item) {
+        lines.push([]);
+        currentW = 0;
+        continue;
+      }
+
+      const curLine = lines[lines.length - 1];
+      if (item.isSpace && curLine.length === 0) continue;
+
+      const extraGap = item.code || item.badgeTone ? 2 : 0;
+      if (!item.isSpace && curLine.length > 0 && currentW + item.width + extraGap > safeWidth) {
+        while (curLine.length > 0 && curLine[curLine.length - 1].isSpace) {
+          curLine.pop();
+        }
+        lines.push([item]);
+        currentW = item.width + extraGap;
+      } else {
+        curLine.push(item);
+        currentW += item.width + extraGap;
+      }
+    }
+
+    for (const ln of lines) {
+      while (ln.length > 0 && ln[ln.length - 1].isSpace) {
+        ln.pop();
+      }
+    }
+
+    return lines;
+  }
+
+  /**
+   * Draws a single wrapped line of `StyledRichUnit`s in exact logical stream order with
+   * accurate visual BiDi coordinates, bold styles, code pills, badges, and clickable links.
+   */
+  private drawUnicodeRichLine(
+    units: StyledRichUnit[],
+    x: number,
+    lineTopY: number,
+    width: number,
+    fontSize: number,
+    lineHeight: number,
+    defaultColor: Rgb,
+    baseDir: TextDirection,
+    align: 'left' | 'center' | 'right'
+  ): void {
+    if (units.length === 0) return;
+
+    const unitWidthWithGap = (u: StyledRichUnit) => u.width + (u.code || u.badgeTone ? 2 : 0);
+    const totalW = units.reduce((sum, u) => sum + unitWidthWithGap(u), 0);
+
+    let lineLeftX = x;
+    if (align === 'right') {
+      lineLeftX = x + Math.max(0, width - totalW);
+    } else if (align === 'center') {
+      lineLeftX = x + Math.max(0, (width - totalW) / 2);
+    }
+
+    // Position each unit visually while keeping exact logical stream order
+    const positioned: Array<{ unit: StyledRichUnit; x: number }> = [];
+
+    if (baseDir === 'rtl') {
+      let cursorRight = lineLeftX + totalW;
+      let i = 0;
+      while (i < units.length) {
+        if (units[i].dir === 'ltr' && !units[i].isSpace) {
+          let end = i + 1;
+          while (end < units.length && units[end].dir === 'ltr') end += 1;
+          while (end > i + 1 && units[end - 1].isSpace) end -= 1;
+          let groupW = 0;
+          for (let k = i; k < end; k++) groupW += unitWidthWithGap(units[k]);
+          let lx = cursorRight - groupW;
+          for (let k = i; k < end; k++) {
+            positioned.push({ unit: units[k], x: lx });
+            lx += unitWidthWithGap(units[k]);
+          }
+          cursorRight -= groupW;
+          i = end;
+        } else {
+          const uw = unitWidthWithGap(units[i]);
+          cursorRight -= uw;
+          positioned.push({ unit: units[i], x: cursorRight });
+          i += 1;
+        }
+      }
+    } else {
+      let cursorLeft = lineLeftX;
+      let i = 0;
+      while (i < units.length) {
+        if (units[i].dir === 'rtl' && !units[i].isSpace) {
+          let end = i + 1;
+          while (end < units.length && units[end].dir === 'rtl') end += 1;
+          while (end > i + 1 && units[end - 1].isSpace) end -= 1;
+          let groupW = 0;
+          for (let k = i; k < end; k++) groupW += unitWidthWithGap(units[k]);
+          let rx = cursorLeft + groupW;
+          for (let k = i; k < end; k++) {
+            const uw = unitWidthWithGap(units[k]);
+            rx -= uw;
+            positioned.push({ unit: units[k], x: rx });
+          }
+          cursorLeft += groupW;
+          i = end;
+        } else {
+          positioned.push({ unit: units[i], x: cursorLeft });
+          cursorLeft += unitWidthWithGap(units[i]);
+          i += 1;
+        }
+      }
+    }
+
+    const baselineY = lineTopY + fontSize;
+
+    for (const { unit, x: ux } of positioned) {
+      if (unit.badgeTone) {
+        const tone = BADGE_STYLES[unit.badgeTone] ?? BADGE_STYLES.neutral;
+        const pillH = fontSize + 3.5;
+        this.pdf.setFillColor(...tone.bg);
+        this.pdf.setDrawColor(...tone.border);
+        this.pdf.setLineWidth(0.5);
+        this.pdf.roundedRect(ux, lineTopY + 0.8, unit.width, pillH, 3, 3, 'FD');
+        this.applyTextStyle(
+          UNICODE_PDF_FONT_FAMILY,
+          'bold',
+          fontSize - 1.5,
+          unit.href ? COLORS.accent : tone.ink
+        );
+        this.emitVisualToken(
+          unit.visual,
+          unit.logical,
+          unit.needsActualText,
+          ux + 6,
+          baselineY + 0.3
+        );
+        if (unit.href) {
+          this.pdf.link(ux, lineTopY + 0.8, unit.width, pillH, { url: unit.href });
+        }
+        continue;
+      }
+
+      if (unit.code) {
+        const isAsciiCode = PURE_ASCII_RE.test(unit.logical);
+        const pillH = fontSize + 3;
+        this.pdf.setFillColor(...COLORS.codeInlineBg);
+        this.pdf.setDrawColor(...(unit.href ? COLORS.accent : COLORS.border));
+        this.pdf.setLineWidth(0.35);
+        this.pdf.roundedRect(ux, lineTopY + 1, unit.width, pillH, 2, 2, 'FD');
+        this.applyTextStyle(
+          isAsciiCode ? 'courier' : UNICODE_PDF_FONT_FAMILY,
+          unit.bold ? 'bold' : 'normal',
+          fontSize - 0.8,
+          unit.href ? COLORS.accent : COLORS.ink
+        );
+        this.emitVisualToken(unit.visual, unit.logical, unit.needsActualText, ux + 3, baselineY);
+        if (unit.href) {
+          this.pdf.link(ux, lineTopY + 1, unit.width, pillH, { url: unit.href });
+        }
+        continue;
+      }
+
+      this.applyTextStyle(
+        UNICODE_PDF_FONT_FAMILY,
+        unit.bold ? 'bold' : 'normal',
+        fontSize,
+        unit.href ? COLORS.accent : defaultColor
+      );
+      this.emitVisualToken(unit.visual, unit.logical, unit.needsActualText, ux, baselineY);
+
+      if (unit.href && !unit.isSpace) {
+        this.pdf.setDrawColor(...COLORS.accent);
+        this.pdf.setLineWidth(0.35);
+        this.pdf.line(ux, baselineY + 1.5, ux + unit.width, baselineY + 1.5);
+        this.pdf.link(ux, lineTopY, unit.width, lineHeight, { url: unit.href });
+      }
+    }
+  }
+
+  /**
+   * High-performance rich-inline vector renderer:
+   * 1. Persian, Arabic, Hebrew, Cyrillic, Greek & mixed RTL/LTR render as REAL SELECTABLE
+   *    vector TrueType text (`DejaVuSans` Regular & Bold) with BiDi layout, `/ActualText`,
+   *    inline code pills, status badges, and exact clickable links!
+   * 2. Rare CJK/Thai/Indic scripts fall back to compact raster slices with preserved links.
+   * 3. Pure Latin/ASCII uses ultra-fast built-in `helvetica` & `courier` vector text.
    */
   private renderRichInlines(
     nodes: InlineNode[],
@@ -1744,10 +2787,10 @@ class PdfLayoutContext {
       .trim();
     if (!plain) return;
 
-    if (needsCanvasTextFallback(plain)) {
+    if (requiresCanvasRasterFallback(plain, this.unicodeFontReady)) {
       const dir = detectTextDirection(plain);
       const linkHints = collectSegmentLinkHints(segments);
-      const slices = renderUnicodeBlockToImages(plain, width, {
+      const slices = renderRareScriptBlockToImages(plain, width, {
         fontSizePt: fontSize,
         colorCss: '#1e293b',
         bgColorCss,
@@ -1768,7 +2811,7 @@ class PdfLayoutContext {
             img.width,
             img.height,
             undefined,
-            'FAST'
+            'MEDIUM'
           );
           if (img.links) {
             for (const lk of img.links) {
@@ -1781,7 +2824,29 @@ class PdfLayoutContext {
       }
     }
 
-    // Fast path: uniform plain text (no badges, inline code, links, line breaks, or style switches)
+    if (this.shouldUseUnicodeVector(plain)) {
+      const dir = detectTextDirection(plain);
+      const align = explicitAlign ?? (dir === 'rtl' ? 'right' : 'left');
+      const lines = this.buildUnicodeRichLines(segments, width, fontSize, dir, false);
+      for (const lineUnits of lines) {
+        this.ensureSpace(lineHeight + 2);
+        this.drawUnicodeRichLine(
+          lineUnits,
+          x,
+          this.y,
+          width,
+          fontSize,
+          lineHeight,
+          defaultColor,
+          dir,
+          align
+        );
+        this.y += lineHeight;
+      }
+      return;
+    }
+
+    // Fast path: uniform plain Latin text
     const first = segments[0];
     let isUniformPlain = !first.code && !first.badgeTone && !first.href && !first.lineBreak;
     if (isUniformPlain) {
@@ -1829,7 +2894,7 @@ class PdfLayoutContext {
       return;
     }
 
-    // Mixed-style line-buffered path
+    // Mixed-style Latin line-buffered path
     let cursorX = x;
     this.ensureSpace(lineHeight + 2);
 
@@ -1907,7 +2972,6 @@ class PdfLayoutContext {
       }
 
       let text = sanitizePdfText(seg.text);
-      // Never silently drop a link whose display text sanitized to empty (e.g. emoji/symbol link)
       if (!text.trim() && seg.href) {
         text = sanitizePdfText(seg.href);
       }
@@ -2014,19 +3078,20 @@ class PdfLayoutContext {
 
   private renderBlockquote(children: BlockNode[], x: number, width: number): void {
     const isRtl = detectTextDirection(extractBlockPlainText(children)) === 'rtl';
+    this.ensureSpace(32);
     const startPage = this.getCurrentPage();
-    this.ensureSpace(26);
     const startY = this.y;
     this.y += 4;
     const innerX = isRtl ? x + 2 : x + 14;
-    for (const child of children) {
-      this.renderBlock(child, innerX, width - 16);
-    }
+    this.renderBlockSequence(children, innerX, width - 16);
     const endY = this.y;
+    const barX = isRtl ? x + width - 3 : x;
+    this.pdf.setFillColor(...COLORS.borderStrong);
     if (this.getCurrentPage() === startPage) {
-      this.pdf.setFillColor(...COLORS.borderStrong);
-      const barX = isRtl ? x + width - 3 : x;
       this.pdf.rect(barX, startY, 3, Math.max(14, endY - startY - 2), 'F');
+    } else {
+      // Draw accent bar on the ending page so multi-page blockquotes remain visually framed
+      this.pdf.rect(barX, MARGIN_TOP, 3, Math.max(14, endY - MARGIN_TOP - 2), 'F');
     }
     this.y += 4;
   }
@@ -2041,10 +3106,14 @@ class PdfLayoutContext {
     const style = CALLOUT_STYLES[variant] ?? CALLOUT_STYLES.note;
     const sample = `${title ?? ''} ${extractBlockPlainText(children)}`;
     const isRtl = detectTextDirection(sample) === 'rtl';
-    this.ensureSpace(44);
+
+    // Keep compact callouts intact on one page instead of splitting them awkwardly near the footer
+    const estTextH = this.measurePlainOrUnicodeHeight(sample, Math.max(40, width - 24), 10, 15, false);
+    const estBoxH = Math.min(180, estTextH + (title ? 26 : 16) + 20);
+    this.ensureSpace(Math.max(48, estBoxH));
+
     const startPage = this.getCurrentPage();
     const startY = this.y;
-
     const innerX = isRtl ? x + 10 : x + 14;
     const innerW = width - 24;
 
@@ -2061,19 +3130,25 @@ class PdfLayoutContext {
       this.y += 2;
     }
 
-    for (const child of children) {
-      this.renderBlock(child, innerX, innerW);
-    }
+    this.renderBlockSequence(children, innerX, innerW);
 
     const endY = this.y + 4;
+    const barX = isRtl ? x + width - 3.5 : x;
     if (this.getCurrentPage() === startPage) {
       const boxH = Math.max(26, endY - startY);
       this.pdf.setDrawColor(...style.border);
       this.pdf.setLineWidth(0.7);
       this.pdf.roundedRect(x, startY, width, boxH, 5, 5, 'S');
       this.pdf.setFillColor(...style.accent);
-      const barX = isRtl ? x + width - 3.5 : x;
       this.pdf.rect(barX, startY + 2, 3.5, boxH - 4, 'F');
+    } else {
+      // Frame the continuation fragment on the current page cleanly
+      const contH = Math.max(20, endY - MARGIN_TOP);
+      this.pdf.setDrawColor(...style.border);
+      this.pdf.setLineWidth(0.7);
+      this.pdf.rect(x, MARGIN_TOP, width, contH, 'S');
+      this.pdf.setFillColor(...style.accent);
+      this.pdf.rect(barX, MARGIN_TOP, 3.5, contH, 'F');
     }
     this.y = endY + 8;
   }
@@ -2083,18 +3158,35 @@ class PdfLayoutContext {
     const lineHeight = 12;
     const padX = 10;
     const headerH = language ? 18 : 0;
-
-    this.applyTextStyle('courier', 'normal', fontSize);
+    const maxCodeW = Math.max(40, width - padX * 2);
 
     const rawLines = code.replace(/\r\n/g, '\n').split('\n');
-    const wrappedLines: string[] = [];
+    const wrappedLines: Array<{ text: string; isUnicode: boolean }> = [];
+
     for (const rawLine of rawLines) {
-      const safe = sanitizePdfText(rawLine.replace(/\t/g, '  '));
-      if (!safe) {
-        wrappedLines.push('');
+      const expanded = rawLine.replace(/\t/g, '  ');
+      if (!expanded) {
+        wrappedLines.push({ text: '', isUnicode: false });
+        continue;
+      }
+
+      if (this.shouldUseUnicodeVector(expanded)) {
+        const cleaned = sanitizeUnicodeVectorText(expanded);
+        const split = this.wrapUnicodeLines(cleaned, maxCodeW, fontSize, false, 'ltr');
+        for (const s of split) {
+          wrappedLines.push({ text: s, isUnicode: true });
+        }
       } else {
-        const split = this.pdf.splitTextToSize(safe, width - padX * 2) as string[];
-        wrappedLines.push(...split);
+        this.applyTextStyle('courier', 'normal', fontSize);
+        const safe = sanitizePdfText(expanded);
+        if (!safe) {
+          wrappedLines.push({ text: '', isUnicode: false });
+        } else {
+          const split = this.pdf.splitTextToSize(safe, maxCodeW) as string[];
+          for (const s of split) {
+            wrappedLines.push({ text: s, isUnicode: false });
+          }
+        }
       }
     }
 
@@ -2125,12 +3217,21 @@ class PdfLayoutContext {
         this.pdf.text(sanitizePdfText(language.toUpperCase()), x + padX, boxY + 12);
       }
 
-      this.applyTextStyle('courier', 'normal', fontSize, COLORS.codeInk);
-
       let textY = boxY + topBarH + 16;
       for (const line of chunk) {
-        if (line) {
-          this.pdf.text(line, x + padX, textY);
+        if (line.text) {
+          if (line.isUnicode) {
+            this.drawUnicodeVectorLine(line.text, x + padX, textY, maxCodeW, {
+              fontSize,
+              bold: false,
+              color: COLORS.codeInk,
+              direction: 'ltr',
+              align: 'left',
+            });
+          } else {
+            this.applyTextStyle('courier', 'normal', fontSize, COLORS.codeInk);
+            this.pdf.text(line.text, x + padX, textY);
+          }
         }
         textY += lineHeight;
       }
@@ -2163,7 +3264,11 @@ class PdfLayoutContext {
    * Computes balanced proportional column widths so short key/status columns stay compact
    * while rich text/link columns get comfortable horizontal room without clipping.
    */
-  private computeTableColumnWidths(table: TableBlockNode, colCount: number, totalWidth: number): number[] {
+  private computeTableColumnWidths(
+    table: TableBlockNode,
+    colCount: number,
+    totalWidth: number
+  ): number[] {
     if (colCount <= 1) return [totalWidth];
 
     const weights = new Array<number>(colCount).fill(8);
@@ -2178,7 +3283,6 @@ class PdfLayoutContext {
         const cell = row[c];
         if (!cell) continue;
         const len = inlinesToPlainText(cell.children, this.refUrlMap).length;
-        // Sub-linear weighting so one massive cell doesn't crush sibling columns
         weights[c] = Math.max(weights[c], Math.min(48, Math.max(6, Math.sqrt(len) * 4.5)));
       }
     }
@@ -2191,10 +3295,10 @@ class PdfLayoutContext {
   }
 
   /**
-   * Full-fidelity table renderer supporting:
-   * - Persian/Arabic/CJK/non-Latin cells rendered via BiDi-aware canvas slices with exact row fills
-   * - Clickable links (`pdf.link` + teal underline) in BOTH Latin and non-Latin table cells
-   * - Preserved bold/italic/code/link/status-symbol content with zero blank cells
+   * Full-fidelity vector table renderer supporting:
+   * - Real selectable, searchable Persian/Arabic/Hebrew/mixed RTL+LTR cells via `DejaVuSans`
+   * - Clickable links (`pdf.link` + teal underline), bold, inline code & badges in ALL cells
+   * - Automatic header repetition on page breaks
    */
   private renderTable(table: TableBlockNode, x: number, width: number): void {
     const colCount = Math.max(
@@ -2213,7 +3317,7 @@ class PdfLayoutContext {
     const cellPadX = 6;
     const cellPadY = 5;
     const fontSize = 8.6;
-    const lineHeight = 12;
+    const lineHeight = 12.2;
 
     type PreparedCell =
       | {
@@ -2223,8 +3327,24 @@ class PdfLayoutContext {
           align: 'left' | 'center' | 'right';
         }
       | {
+          mode: 'unicodeVector';
+          lines: StyledRichUnit[][];
+          heightPt: number;
+          dir: TextDirection;
+          align: 'left' | 'center' | 'right';
+        }
+      | {
           mode: 'vector';
-          lines: Array<Array<{ text: string; width: number; bold: boolean; italic: boolean; code: boolean; href?: string }>>;
+          lines: Array<
+            Array<{
+              text: string;
+              width: number;
+              bold: boolean;
+              italic: boolean;
+              code: boolean;
+              href?: string;
+            }>
+          >;
           heightPt: number;
           align: 'left' | 'center' | 'right';
         };
@@ -2258,10 +3378,10 @@ class PdfLayoutContext {
       const resolvedAlign: 'left' | 'center' | 'right' =
         explicitAlign ?? (dir === 'rtl' ? 'right' : 'left');
 
-      // Non-Latin / Persian / Arabic / CJK cell: render crisp BiDi canvas slice with link hitboxes
-      if (needsCanvasTextFallback(rawPlain)) {
+      // Rare CJK/Thai/Indic scripts absent from DejaVuSans -> compact raster fallback
+      if (requiresCanvasRasterFallback(rawPlain, this.unicodeFontReady)) {
         const linkHints = collectSegmentLinkHints(segments);
-        const slices = renderUnicodeBlockToImages(rawPlain, innerW, {
+        const slices = renderRareScriptBlockToImages(rawPlain, innerW, {
           fontSizePt: fontSize,
           fontWeight: isHeader ? 'bold' : 'normal',
           colorCss: isHeader ? '#0f172a' : '#1e293b',
@@ -2282,7 +3402,19 @@ class PdfLayoutContext {
         }
       }
 
-      // Vector rich cell layout: preserves clickable links, bold, italic, code, and line breaks
+      // Real selectable vector Unicode cell (Persian, Arabic, Hebrew, Cyrillic, Greek, mixed RTL/LTR)
+      if (this.shouldUseUnicodeVector(rawPlain)) {
+        const richLines = this.buildUnicodeRichLines(segments, innerW, fontSize, dir, isHeader);
+        return {
+          mode: 'unicodeVector',
+          lines: richLines,
+          heightPt: Math.max(1, richLines.length) * lineHeight,
+          dir,
+          align: resolvedAlign,
+        };
+      }
+
+      // Fast Latin vector rich cell layout
       type CellToken = {
         text: string;
         width: number;
@@ -2329,7 +3461,6 @@ class PdfLayoutContext {
           const partW = this.pdf.getTextWidth(norm);
 
           if (!isSpace && partW > innerW) {
-            // Hard-wrap ultra-long URL or unbroken identifier cleanly inside cell
             if (lines[lines.length - 1].length > 0) pushNewLine();
             const chunks = this.pdf.splitTextToSize(norm, innerW) as string[];
             for (let ci = 0; ci < chunks.length; ci++) {
@@ -2365,14 +3496,12 @@ class PdfLayoutContext {
         }
       }
 
-      // Trim trailing whitespace-only tokens on each line for crisp center/right alignment
       for (const ln of lines) {
         while (ln.length > 0 && /^\s+$/.test(ln[ln.length - 1].text)) {
           ln.pop();
         }
       }
 
-      // Defensive non-empty fallback if rawPlain had unmapped symbols
       const hasAnyToken = lines.some((ln) => ln.length > 0);
       if (!hasAnyToken && rawPlain) {
         const fallbackStr = sanitizePdfText(rawPlain).trim() || '*';
@@ -2445,7 +3574,7 @@ class PdfLayoutContext {
             prep.slice.width,
             prep.slice.height,
             undefined,
-            'FAST'
+            'MEDIUM'
           );
           if (prep.slice.links) {
             for (const lk of prep.slice.links) {
@@ -2456,6 +3585,26 @@ class PdfLayoutContext {
         }
 
         const innerW = Math.max(22, colW - cellPadX * 2);
+
+        if (prep.mode === 'unicodeVector') {
+          const defaultColor = isHeader ? COLORS.ink : COLORS.body;
+          for (let lIdx = 0; lIdx < prep.lines.length; lIdx++) {
+            const lineTopY = rowY + cellPadY + lIdx * lineHeight;
+            this.drawUnicodeRichLine(
+              prep.lines[lIdx],
+              cellX + cellPadX,
+              lineTopY,
+              innerW,
+              fontSize,
+              lineHeight,
+              defaultColor,
+              prep.dir,
+              prep.align
+            );
+          }
+          continue;
+        }
+
         for (let lIdx = 0; lIdx < prep.lines.length; lIdx++) {
           const lineTokens = prep.lines[lIdx];
           if (lineTokens.length === 0) continue;
@@ -2471,7 +3620,6 @@ class PdfLayoutContext {
           const lineTopY = rowY + cellPadY + lIdx * lineHeight;
           const baselineY = lineTopY + fontSize;
 
-          // Merge contiguous tokens with identical style/href into a single pdf.text() call
           let tIdx = 0;
           while (tIdx < lineTokens.length) {
             const first = lineTokens[tIdx];
@@ -2554,9 +3702,11 @@ class PdfLayoutContext {
     }
 
     const { drawW, drawH } = computePdfMediaDimensions(prepared, width, mediaOpts);
-    const captionReserve = caption ? 20 : 0;
+    const captionW = Math.max(drawW, Math.min(width, 240));
+    const captionH = caption ? this.measurePlainOrUnicodeHeight(caption, captionW, 8.5, 12, false) + 5 : 0;
 
-    this.ensureSpace(drawH + captionReserve + 12);
+    // Atomic page break: keep image and its caption together on the same page
+    this.ensureSpace(drawH + captionH + 12);
 
     const isWideOrDiagram =
       mediaOpts.kind === 'diagram' ||
@@ -2585,7 +3735,7 @@ class PdfLayoutContext {
       drawW,
       drawH,
       relativePath,
-      'FAST'
+      prepared.format === 'PNG' ? 'MEDIUM' : 'FAST'
     );
     this.pdf.setDrawColor(...COLORS.border);
     this.pdf.setLineWidth(0.5);
@@ -2593,7 +3743,13 @@ class PdfLayoutContext {
     this.y += drawH + 5;
 
     if (caption) {
-      this.renderPlainOrUnicodeText(caption, drawX, Math.max(drawW, Math.min(width, 220)), {
+      const capX =
+        captionAlign === 'center'
+          ? x + (width - captionW) / 2
+          : captionAlign === 'right'
+            ? x + width - captionW
+            : drawX;
+      this.renderPlainOrUnicodeText(caption, capX, captionW, {
         fontSize: 8.5,
         lineHeight: 12,
         italic: true,
@@ -2647,9 +3803,7 @@ class PdfLayoutContext {
         });
       }
 
-      for (const child of stage.blocks) {
-        this.renderBlock(child, x + 12, width - 24);
-      }
+      this.renderBlockSequence(stage.blocks, x + 12, width - 24);
 
       const cardEndY = this.y + 4;
       if (this.getCurrentPage() === cardStartPage) {
@@ -2671,8 +3825,9 @@ class PdfLayoutContext {
           this.pdf.triangle(midX - 3.5, this.y + 12, midX + 3.5, this.y + 12, midX, this.y + 18, 'F');
         }
         if (stage.connectorLabel) {
-          if (needsCanvasTextFallback(stage.connectorLabel)) {
-            const slices = renderUnicodeBlockToImages(stage.connectorLabel, Math.max(80, width / 2 - 12), {
+          const labelW = Math.max(80, width / 2 - 12);
+          if (requiresCanvasRasterFallback(stage.connectorLabel, this.unicodeFontReady)) {
+            const slices = renderRareScriptBlockToImages(stage.connectorLabel, labelW, {
               fontSizePt: 8,
               fontWeight: 'bold',
               colorCss: '#0f766e',
@@ -2688,9 +3843,19 @@ class PdfLayoutContext {
                 slices[0].width,
                 Math.min(14, slices[0].height),
                 undefined,
-                'FAST'
+                'MEDIUM'
               );
             }
+          } else if (this.shouldUseUnicodeVector(stage.connectorLabel)) {
+            const cleanLbl = sanitizeUnicodeVectorText(stage.connectorLabel);
+            const dir = detectTextDirection(cleanLbl);
+            this.drawUnicodeVectorLine(cleanLbl, midX + 8, this.y + 12, labelW, {
+              fontSize: 8,
+              bold: true,
+              color: COLORS.accent,
+              direction: dir,
+              align: 'left',
+            });
           } else {
             this.applyTextStyle('helvetica', 'bold', 8, COLORS.accent);
             this.pdf.text(sanitizePdfText(stage.connectorLabel), midX + 8, this.y + 12);
@@ -2765,9 +3930,7 @@ class PdfLayoutContext {
         });
       }
 
-      for (const child of item.blocks) {
-        this.renderBlock(child, contentX, contentW);
-      }
+      this.renderBlockSequence(item.blocks, contentX, contentW);
 
       const itemEndY = this.y + 4;
       const isLast = idx === block.items.length - 1;
@@ -2795,9 +3958,7 @@ class PdfLayoutContext {
       this.pdf.setLineWidth(0.5);
       this.pdf.line(x + 8, this.y, x + width - 8, this.y);
       this.y += 8;
-      for (const fb of block.footerBlocks) {
-        this.renderBlock(fb, x + 8, width - 16);
-      }
+      this.renderBlockSequence(block.footerBlocks, x + 8, width - 16);
     }
     this.y += 6;
   }
@@ -2830,13 +3991,14 @@ class PdfLayoutContext {
   private stampRunningHeadersAndFooters(): void {
     const totalPages = this.pdf.getNumberOfPages();
     const rawTitle = this.doc.title || 'Exported Document';
-    const isNonLatinHeader = needsCanvasTextFallback(rawTitle);
     const headerDir = detectTextDirection(rawTitle);
+    const useRareCanvas = requiresCanvasRasterFallback(rawTitle, this.unicodeFontReady);
+    const useUniVector = !useRareCanvas && this.shouldUseUnicodeVector(rawTitle);
 
     let headerCanvasSlice: PreparedPdfImage | null = null;
     let fittedHeader = '';
-    if (isNonLatinHeader) {
-      const slices = renderUnicodeBlockToImages(rawTitle, CONTENT_WIDTH - 40, {
+    if (useRareCanvas) {
+      const slices = renderRareScriptBlockToImages(rawTitle, CONTENT_WIDTH - 40, {
         fontSizePt: 8,
         colorCss: '#94a3b8',
         lineHeight: 1.25,
@@ -2845,6 +4007,15 @@ class PdfLayoutContext {
         align: headerDir === 'rtl' ? 'right' : 'left',
       });
       headerCanvasSlice = slices[0] ?? null;
+    } else if (useUniVector) {
+      const cleaned = sanitizeUnicodeVectorText(rawTitle).trim();
+      fittedHeader = this.truncateUnicodeToWidth(
+        cleaned,
+        CONTENT_WIDTH - 40,
+        8,
+        false,
+        headerDir
+      ).fitted;
     } else {
       const headerTitle = sanitizePdfText(rawTitle).trim();
       this.applyTextStyle('helvetica', 'normal', 8);
@@ -2857,7 +4028,10 @@ class PdfLayoutContext {
       if (page > 1 && (headerCanvasSlice || fittedHeader)) {
         if (headerCanvasSlice) {
           const drawH = Math.min(13, headerCanvasSlice.height);
-          const drawW = Math.min(CONTENT_WIDTH - 40, (headerCanvasSlice.width / headerCanvasSlice.height) * drawH);
+          const drawW = Math.min(
+            CONTENT_WIDTH - 40,
+            (headerCanvasSlice.width / headerCanvasSlice.height) * drawH
+          );
           const drawX = headerDir === 'rtl' ? MARGIN_X + CONTENT_WIDTH - drawW : MARGIN_X;
           this.pdf.addImage(
             headerCanvasSlice.dataUrl,
@@ -2867,8 +4041,16 @@ class PdfLayoutContext {
             drawW,
             drawH,
             'running-header',
-            'FAST'
+            'MEDIUM'
           );
+        } else if (useUniVector) {
+          this.drawUnicodeVectorLine(fittedHeader, MARGIN_X, 32, CONTENT_WIDTH, {
+            fontSize: 8,
+            bold: false,
+            color: COLORS.subtleText,
+            direction: headerDir,
+            align: headerDir === 'rtl' ? 'right' : 'left',
+          });
         } else {
           this.applyTextStyle('helvetica', 'normal', 8, COLORS.subtleText);
           this.pdf.text(fittedHeader, MARGIN_X, 32);
@@ -2905,8 +4087,9 @@ class PdfLayoutContext {
     for (const entry of this.toc.entries) {
       const pos = this.tocPositions.get(entry.id);
       if (!pos) continue;
-      // PDF outline supports UTF-16BE natively via jsPDF; fall back gracefully only for control chars
-      const label = `${entry.number} ${entry.title}`.replace(/[\u200B-\u200F\u2066-\u2069]/g, '').trim();
+      const label = `${entry.number} ${entry.title}`
+        .replace(/[\u200B-\u200F\u2066-\u2069]/g, '')
+        .trim();
       if (entry.depth === 0) {
         currentTopNode = outlineApi.add(null, label, { pageNumber: pos.pageNumber });
         currentSubNode = null;
@@ -2920,10 +4103,13 @@ class PdfLayoutContext {
 }
 
 /**
- * Generates a real, selectable vector PDF in a single pass with deferred exact Table of Contents
- * page-number stamping, clickable internal jump links, native PDF sidebar bookmarks (Outline),
- * full BiDi/RTL support, full-fidelity tables and links, proportional image sizing,
- * running headers/footers, and parallelized fast image embedding.
+ * Generates a compact, selectable, searchable vector PDF in a single pass with:
+ * - Real subsetted TrueType Unicode fonts (`DejaVuSans` Regular & Bold) for Persian, Arabic,
+ *   Hebrew, Cyrillic, Greek & mixed RTL/LTR with BiDi logical-order `/ActualText` & canonical
+ *   `/ToUnicode` CMaps (zero flattened paragraph images!).
+ * - Adaptive image resizing & JPEG compression keeping visuals sharp and file sizes compact.
+ * - Context-aware multi-column image layout (1-, 2-, or 3-across rows) with atomic page breaks.
+ * - Deferred exact Table of Contents page-number stamping, clickable links, and PDF Outline.
  */
 export async function generatePdfDocument(
   doc: SemanticDocument,
@@ -2936,21 +4122,37 @@ export async function generatePdfDocument(
   const toc = buildDocumentToc(doc);
 
   const allAssets = assetManager ? assetManager.getAllAssets() : [];
-  if (allAssets.length > 0) {
+  const needsUnicode = documentNeedsUnicodeFont(doc);
+
+  if (allAssets.length > 0 || needsUnicode) {
     options.onProgress?.({
       stage: 'resolving_assets',
       percent: 82,
-      detail: `Preparing ${allAssets.length} visual asset${allAssets.length === 1 ? '' : 's'} for PDF`,
+      detail:
+        allAssets.length > 0
+          ? `Optimizing ${allAssets.length} visual asset${allAssets.length === 1 ? '' : 's'} for PDF`
+          : 'Loading Unicode vector fonts for PDF',
     });
   }
 
-  const images =
+  const [images, unicodeFontBundle] = await Promise.all([
     allAssets.length > 0
-      ? await preparePdfImagesFromAssets(allAssets)
-      : new Map<string, PreparedPdfImage>();
+      ? preparePdfImagesFromAssets(allAssets)
+      : Promise.resolve(new Map<string, PreparedPdfImage>()),
+    needsUnicode ? loadUnicodePdfFonts() : Promise.resolve(null),
+  ]);
 
-  const ctx = new PdfLayoutContext(doc, toc, images, includeSourceLinks, includeToc, isMultiConv);
+  const ctx = new PdfLayoutContext(
+    doc,
+    toc,
+    images,
+    includeSourceLinks,
+    includeToc,
+    isMultiConv,
+    unicodeFontBundle
+  );
   await ctx.renderDocumentAsync(options.onProgress);
+  ctx.finalizeForOutput();
 
   const finalTocEntries: TocEntry[] = toc.entries.map((entry) => ({
     ...entry,
@@ -2994,7 +4196,7 @@ export async function generatePdfDocument(
 
 /**
  * Synchronous DocumentRenderer adapter for registry completeness & lightweight inspection.
- * Full binary PDF generation with embedded images runs via `generatePdfDocument(...)`.
+ * Full binary PDF generation with embedded images & lazy Unicode font loading runs via `generatePdfDocument(...)`.
  */
 export class PdfDocumentRenderer implements DocumentRenderer {
   public readonly format = 'pdf' as const;
@@ -3007,6 +4209,7 @@ export class PdfDocumentRenderer implements DocumentRenderer {
     const isMultiConv = countDistinctSourceConversations(doc.sections) > 1;
     const toc = buildDocumentToc(doc);
     const emptyImages = new Map<string, PreparedPdfImage>();
+    const cachedFonts = documentNeedsUnicodeFont(doc) ? getCachedUnicodePdfFonts() : null;
 
     const ctx = new PdfLayoutContext(
       doc,
@@ -3014,9 +4217,11 @@ export class PdfDocumentRenderer implements DocumentRenderer {
       emptyImages,
       includeSourceLinks,
       includeToc,
-      isMultiConv
+      isMultiConv,
+      cachedFonts
     );
     ctx.renderDocumentSync();
+    ctx.finalizeForOutput();
 
     const bytes = new Uint8Array(ctx.pdf.output('arraybuffer'));
     const pageCount = ctx.getCurrentPage();

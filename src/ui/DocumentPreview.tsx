@@ -3,6 +3,7 @@ import { useMemo } from 'react';
 import type {
   BlockNode,
   DocumentSection,
+  ImageBlockNode,
   InlineNode,
   SemanticDocument,
   SourceLinkRef,
@@ -10,6 +11,11 @@ import type {
 } from '../core/model/documentModel';
 import { isSafeHttpUrl } from '../core/navigation/sourceLinks';
 import { detectTextDirection } from '../core/renderers/bidiUtils';
+import {
+  groupBlocksWithImageRuns,
+  planImageRows,
+  WEB_IMAGE_LAYOUT_DEFAULTS,
+} from '../core/renderers/imageLayoutPlanner';
 import { buildDocumentToc, type DocumentToc, type TocEntry } from '../core/renderers/tocBuilder';
 
 interface DocumentPreviewProps {
@@ -259,20 +265,14 @@ function SectionView({
           </div>
         )}
       </div>
-      <div className="space-y-3.5">
-        {section.blocks.map((block, idx) => {
-          const blockToc = toc?.blockHeadingEntryMap.get(`${section.id}::block-${idx}`);
-          return (
-            <div
-              key={idx}
-              id={blockToc ? `preview-${blockToc.id}` : undefined}
-              className={blockToc ? 'scroll-mt-4' : undefined}
-            >
-              <BlockView block={block} assetUrls={assetUrls} />
-            </div>
-          );
-        })}
-      </div>
+      <BlockSequenceView
+        blocks={section.blocks}
+        assetUrls={assetUrls}
+        availableWidth={680}
+        className="space-y-3.5"
+        sectionId={section.id}
+        toc={toc}
+      />
       {section.subsections.length > 0 && (
         <div className="space-y-6 pt-2">
           {section.subsections.map((sub) => (
@@ -289,6 +289,157 @@ function SectionView({
         </div>
       )}
     </section>
+  );
+}
+
+function BlockSequenceView({
+  blocks,
+  assetUrls,
+  availableWidth = 640,
+  className = 'space-y-2',
+  sectionId,
+  toc,
+}: {
+  blocks: BlockNode[];
+  assetUrls: Record<string, string>;
+  availableWidth?: number;
+  className?: string;
+  sectionId?: string;
+  toc?: DocumentToc | null;
+}) {
+  const grouped = useMemo(() => groupBlocksWithImageRuns(blocks), [blocks]);
+
+  return (
+    <div className={className}>
+      {grouped.map((item) => {
+        if (item.kind === 'imageRun') {
+          return (
+            <ImageRunView
+              key={`img-run-${item.startIndex}`}
+              images={item.images}
+              assetUrls={assetUrls}
+              availableWidth={availableWidth}
+            />
+          );
+        }
+
+        const blockToc =
+          sectionId && toc
+            ? toc.blockHeadingEntryMap.get(`${sectionId}::block-${item.originalIndex}`)
+            : undefined;
+
+        return (
+          <div
+            key={`blk-${item.originalIndex}`}
+            id={blockToc ? `preview-${blockToc.id}` : undefined}
+            className={blockToc ? 'scroll-mt-4' : undefined}
+          >
+            <BlockView block={item.block} assetUrls={assetUrls} />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function ImageRunView({
+  images,
+  assetUrls,
+  availableWidth,
+}: {
+  images: ImageBlockNode[];
+  assetUrls: Record<string, string>;
+  availableWidth: number;
+}) {
+  if (images.length === 1) {
+    return <BlockView block={images[0]} assetUrls={assetUrls} />;
+  }
+
+  const rows = planImageRows(
+    images.map((img, index) => ({
+      index,
+      width: img.width ?? img.displayWidth ?? 640,
+      height: img.height ?? img.displayHeight ?? 420,
+      displayWidth: img.displayWidth,
+      displayHeight: img.displayHeight,
+      caption: img.caption && img.caption !== img.alt ? img.caption : undefined,
+    })),
+    {
+      ...WEB_IMAGE_LAYOUT_DEFAULTS,
+      availableWidth,
+    }
+  );
+
+  const hasMultiCol = rows.some((r) => r.columns >= 2);
+  if (!hasMultiCol) {
+    return (
+      <div className="space-y-3">
+        {images.map((img, idx) => (
+          <BlockView key={idx} block={img} assetUrls={assetUrls} />
+        ))}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      {rows.map((row, rIdx) => {
+        if (row.columns === 1) {
+          return (
+            <BlockView
+              key={`row-${rIdx}`}
+              block={images[row.items[0].index]}
+              assetUrls={assetUrls}
+            />
+          );
+        }
+
+        return (
+          <div
+            key={`row-${rIdx}`}
+            className="flex flex-col sm:flex-row items-start gap-3 w-full"
+          >
+            {row.items.map((cell) => {
+              const img = images[cell.index];
+              const src = img.relativePath ? assetUrls[img.relativePath] : undefined;
+              const caption = img.caption || img.alt;
+              return (
+                <figure
+                  key={cell.index}
+                  style={{ flex: `${cell.flexWeight.toFixed(3)} 1 0%` }}
+                  className="min-w-0 w-full space-y-1.5"
+                >
+                  <div className="p-1.5 rounded-md border border-slate-200 bg-slate-50 w-full">
+                    {src ? (
+                      <img
+                        src={src}
+                        alt={img.alt}
+                        referrerPolicy="no-referrer"
+                        className={`w-full h-auto object-contain rounded ${
+                          row.columns === 3 ? 'max-h-[240px]' : 'max-h-[300px]'
+                        }`}
+                      />
+                    ) : (
+                      <div className="px-3 py-5 text-xs font-sans text-slate-500">
+                        Asset packaged at {img.relativePath}
+                      </div>
+                    )}
+                  </div>
+                  {caption && (
+                    <figcaption
+                      dir={detectTextDirection(caption)}
+                      className="font-sans text-[11px] leading-snug text-slate-500"
+                    >
+                      {caption}
+                    </figcaption>
+                  )}
+                </figure>
+              );
+            })}
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -324,11 +475,14 @@ function BlockView({
       return (
         <blockquote
           dir={dir}
-          className="px-4 py-3 rounded-md bg-slate-50 border border-slate-200 text-slate-700 italic space-y-2"
+          className="px-4 py-3 rounded-md bg-slate-50 border border-slate-200 text-slate-700 italic"
         >
-          {block.children.map((child, idx) => (
-            <BlockView key={idx} block={child} assetUrls={assetUrls} />
-          ))}
+          <BlockSequenceView
+            blocks={block.children}
+            assetUrls={assetUrls}
+            availableWidth={600}
+            className="space-y-2"
+          />
         </blockquote>
       );
     }
@@ -348,9 +502,12 @@ function BlockView({
               dir={detectTextDirection(extractPreviewBlocksPlain(item.blocks))}
               className="space-y-1.5"
             >
-              {item.blocks.map((child, cIdx) => (
-                <BlockView key={cIdx} block={child} assetUrls={assetUrls} />
-              ))}
+              <BlockSequenceView
+                blocks={item.blocks}
+                assetUrls={assetUrls}
+                availableWidth={610}
+                className="space-y-1.5"
+              />
             </li>
           ))}
         </ListTag>
@@ -483,11 +640,12 @@ function BlockView({
               {block.title}
             </div>
           )}
-          <div className="space-y-2">
-            {block.children.map((child, idx) => (
-              <BlockView key={idx} block={child} assetUrls={assetUrls} />
-            ))}
-          </div>
+          <BlockSequenceView
+            blocks={block.children}
+            assetUrls={assetUrls}
+            availableWidth={590}
+            className="space-y-2"
+          />
         </aside>
       );
     }
@@ -543,11 +701,12 @@ function BlockView({
                       <div className="text-xs italic text-slate-500 mt-0.5">{stage.subtitle}</div>
                     )}
                     {stage.blocks.length > 0 && (
-                      <div className="mt-2 space-y-1.5 font-serif text-slate-700">
-                        {stage.blocks.map((child, cIdx) => (
-                          <BlockView key={cIdx} block={child} assetUrls={assetUrls} />
-                        ))}
-                      </div>
+                      <BlockSequenceView
+                        blocks={stage.blocks}
+                        assetUrls={assetUrls}
+                        availableWidth={isHorizontal ? 300 : 580}
+                        className="mt-2 space-y-1.5 font-serif text-slate-700"
+                      />
                     )}
                   </div>
 
@@ -656,21 +815,25 @@ function BlockView({
                         {item.title}
                       </div>
                     )}
-                    <div className="space-y-1.5">
-                      {item.blocks.map((child, cIdx) => (
-                        <BlockView key={cIdx} block={child} assetUrls={assetUrls} />
-                      ))}
-                    </div>
+                    <BlockSequenceView
+                      blocks={item.blocks}
+                      assetUrls={assetUrls}
+                      availableWidth={580}
+                      className="space-y-1.5"
+                    />
                   </div>
                 </li>
               );
             })}
           </ol>
           {block.footerBlocks && block.footerBlocks.length > 0 && (
-            <div className="pt-2.5 border-t border-slate-100 font-sans text-xs text-slate-500 space-y-1">
-              {block.footerBlocks.map((child, idx) => (
-                <BlockView key={idx} block={child} assetUrls={assetUrls} />
-              ))}
+            <div className="pt-2.5 border-t border-slate-100 font-sans text-xs text-slate-500">
+              <BlockSequenceView
+                blocks={block.footerBlocks}
+                assetUrls={assetUrls}
+                availableWidth={580}
+                className="space-y-1"
+              />
             </div>
           )}
         </section>
