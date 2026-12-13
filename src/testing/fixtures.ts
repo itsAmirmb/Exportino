@@ -678,6 +678,8 @@ def scaled_dot_product_attention(q, k, v):
           <div class="markdown" dir="rtl">
             <h2>معماری مدرن و پردازش داده‌ها</h2>
             <p>سلام! در <strong>نسخه ۱۴۰۴</strong> فریم‌ورک <code>React Native</code> ارتباط بین لایه جاوااسکریپت و کد بومی سریع‌تر می‌شود و اطلاعات از طریق <a href="https://reactnative.dev">مستندات رسمی React Native</a> قابل بررسی است.</p>
+            <h3>۳. Vosoughi, Roy و Aral (2018)</h3>
+            <p>در پژوهش مهم <strong>Vosoughi, Roy</strong> و Aral (2018) بررسی شده است که اخبار نادرست در شبکه‌های اجتماعی سریع‌تر از خبرهای معتبر (بر پایه داده‌های ۲۰۱۸) منتشر می‌شوند.</p>
             <table>
               <thead><tr><th>بخش</th><th>فناوری</th><th>سال</th></tr></thead>
               <tbody>

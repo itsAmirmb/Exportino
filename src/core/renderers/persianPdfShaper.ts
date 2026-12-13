@@ -1,18 +1,23 @@
 /**
- * Persian, Arabic, Hebrew, and mixed RTL/LTR shaping & BiDi layout engine for vector PDF rendering.
+ * Spec-compliant Persian, Arabic, Hebrew, and mixed RTL/LTR shaping & Unicode UAX #9 BiDi
+ * layout engine for selectable vector PDF rendering.
  *
- * Responsibilities:
- * 1. Contextual Arabic/Persian letter shaping (isolated, final, initial, medial) including all
- *    Persian-specific letters (پ چ ژ گ ک ی ۀ), Lam-Alef ligatures, ZWNJ (نیم‌فاصله), and diacritics.
- * 2. Exact Presentation-Form -> canonical Unicode mapping table so embedded PDF `/ToUnicode` CMaps
- *    map shaped glyphs back to canonical `U+0600–U+06FF` characters instead of Presentation Forms.
- * 3. UAX #9 BiDi run segmentation & visual-position calculation while allowing PDF content streams
- *    to emit logical-order tokens with per-word `/Span << /ActualText <FEFF...> >> BDC ... EMC`
- *    tags so text selection, copying, and Ctrl+F searching work accurately in Chrome PDFium,
- *    Firefox PDF.js, macOS Preview, and Adobe Acrobat.
+ * Architecture:
+ * 1. Full Unicode UAX #9 BiDi Algorithm + Paired Bracket Algorithm (N0) via `bidi-js`:
+ *    Accurately orders complex mixed RTL/LTR sentences, academic citations like
+ *    `۳. Vosoughi, Roy و Aral (2018)`, nested parentheses, Persian/English numbers,
+ *    and inline code/badge islands without misplaced brackets or scrambled words.
+ * 2. Contextual Arabic/Persian letter shaping (isolated, final, initial, medial) covering all
+ *    Persian letters (پ چ ژ گ ک ی ۀ), Lam-Alef ligatures, ZWNJ (نیم‌فاصله), and diacritics.
+ * 3. Canonical `/ToUnicode` mapping table + per-RTL-word `/Span << /ActualText <FEFF...> >> BDC`
+ *    emission in **logical reading order** at UAX #9 visual coordinates so text selection,
+ *    copying, and Ctrl+F searching work accurately in Chrome, Firefox, Preview, and Acrobat.
  */
 
+import bidiFactory from 'bidi-js';
 import type { TextDirection } from './bidiUtils';
+
+const bidi = bidiFactory();
 
 /**
  * Tuple of [isolated, final, initial, medial] presentation-form codepoints.
@@ -48,7 +53,6 @@ const ARABIC_FORMS: Record<number, ArabicFormTuple> = {
   0x0638: [0xfec5, 0xfec6, 0xfec7, 0xfec8], // ZAH ظ
   0x0639: [0xfec9, 0xfeca, 0xfecb, 0xfecc], // AIN ع
   0x063a: [0xfecd, 0xfece, 0xfecf, 0xfed0], // GHAIN غ
-  0x0640: [0x0640, 0x0640, 0x0640, 0x0640], // TATWEEL (KASHIDA) ـ
   0x0641: [0xfed1, 0xfed2, 0xfed3, 0xfed4], // FEH ف
   0x0642: [0xfed5, 0xfed6, 0xfed7, 0xfed8], // QAF ق
   0x0643: [0xfed9, 0xfeda, 0xfedb, 0xfedc], // ARABIC KAF ك
@@ -60,19 +64,18 @@ const ARABIC_FORMS: Record<number, ArabicFormTuple> = {
   0x0649: [0xfeef, 0xfef0, null, null], // ALEF MAKSURA ى
   0x064a: [0xfef1, 0xfef2, 0xfef3, 0xfef4], // ARABIC YEH ي
 
-  // Persian & Extended Arabic letters
+  // Persian & extended Arabic letters (Presentation Forms-A)
   0x067e: [0xfb56, 0xfb57, 0xfb58, 0xfb59], // PEH پ
   0x0686: [0xfb7a, 0xfb7b, 0xfb7c, 0xfb7d], // TCHEH چ
   0x0698: [0xfb8a, 0xfb8b, null, null], // JEH ژ
   0x06a9: [0xfb8e, 0xfb8f, 0xfb90, 0xfb91], // KEHEH (Persian Kaf) ک
   0x06af: [0xfb92, 0xfb93, 0xfb94, 0xfb95], // GAF گ
   0x06cc: [0xfbfc, 0xfbfd, 0xfbfe, 0xfbff], // FARSI YEH ی
-  0x06c1: [0xfba6, 0xfba7, 0xfba8, 0xfba9], // HEH GOAL ہ
-  0x06be: [0xfbaa, 0xfbab, 0xfbac, 0xfbad], // HEH DOACHASHMEE ھ
-  0x06d2: [0xfbae, 0xfbaf, null, null], // YEH BARREE ے
+  0x06c1: [0xfee9, 0xfeea, 0xfeeb, 0xfeec], // HEH GOAL ہ -> standard Heh forms (supported in Vazirmatn & DejaVuSans)
+  0x06c0: [0x06c0, 0xfba5, null, null], // HEH WITH YEH ABOVE ۀ (native in Vazirmatn!)
 };
 
-/** Lam + Alef variants -> [isolated, final] ligature codepoints */
+/** Lam (0x0644) + Alef variants -> [isolated, final] ligature codepoints */
 const LAM_ALEF_LIGATURES: Record<number, [number, number]> = {
   0x0622: [0xfef5, 0xfef6], // لآ
   0x0623: [0xfef7, 0xfef8], // لأ
@@ -80,46 +83,26 @@ const LAM_ALEF_LIGATURES: Record<number, [number, number]> = {
   0x0627: [0xfefb, 0xfefc], // لا
 };
 
-/** Reverse lookup: Presentation Form codepoint -> canonical Unicode base codepoint */
+/**
+ * Reverse lookup mapping every Arabic/Persian Presentation Form codepoint back to its
+ * canonical Unicode codepoint (`U+0600-U+06FF`). Used to normalize PDF `/ToUnicode` CMaps.
+ */
 export const PRESENTATION_TO_CANONICAL_CODEPOINT: Record<number, number> = (() => {
   const map: Record<number, number> = {};
-  for (const [baseStr, forms] of Object.entries(ARABIC_FORMS)) {
-    const base = Number(baseStr);
+  for (const [canonicalStr, forms] of Object.entries(ARABIC_FORMS)) {
+    const canonical = Number(canonicalStr);
     for (const formCp of forms) {
-      if (formCp !== null && formCp !== base) {
-        map[formCp] = base;
+      if (formCp !== null && formCp !== canonical && !(formCp in map)) {
+        map[formCp] = canonical;
       }
     }
-  }
-  // Lam-Alef ligatures fall back to Lam in single-codepoint ToUnicode entries
-  // (full logical string is also preserved via /ActualText)
-  for (const [iso, fin] of Object.values(LAM_ALEF_LIGATURES)) {
-    map[iso] = 0x0644;
-    map[fin] = 0x0644;
   }
   return map;
 })();
 
-const MIRRORED_PUNCTUATION: Record<string, string> = {
-  '(': ')',
-  ')': '(',
-  '[': ']',
-  ']': '[',
-  '{': '}',
-  '}': '{',
-  '<': '>',
-  '>': '<',
-  '\u00AB': '\u00BB', // « <-> »
-  '\u00BB': '\u00AB',
-};
-
 const ARABIC_DIACRITIC_RE = /[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED]/;
-const ARABIC_PUNCT_RE = /[\u060C\u061B\u061F\u066A-\u066D\u06D4]/;
 const ARABIC_PERSIAN_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/;
-const STRONG_RTL_CHAR_RE =
-  /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
-const STRONG_LTR_CHAR_RE = /[A-Za-z\u00C0-\u024F\u0370-\u052F]/;
-const DIGIT_CHAR_RE = /[0-9\u0660-\u0669\u06F0-\u06F9]/;
+const INVISIBLE_BIDI_CTRL_RE = /[\u200B\u200D\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
 
 function isTransparentCombining(cp: number): boolean {
   return (
@@ -144,7 +127,7 @@ function canJoinPrev(cp: number): boolean {
 
 /**
  * Shapes an Arabic/Persian logical string into contextual presentation forms (in LOGICAL order).
- * Handles Persian letters (پ چ ژ گ ک ی ۀ), Lam-Alef ligatures, ZWNJ (\u200C), and diacritics.
+ * Handles all Persian letters (پ چ ژ گ ک ی ۀ), Lam-Alef ligatures, ZWNJ (\u200C), and diacritics.
  */
 export function shapeArabicPersianLogical(input: string): string {
   if (!input || !ARABIC_PERSIAN_CHAR_RE.test(input)) return input;
@@ -176,34 +159,18 @@ export function shapeArabicPersianLogical(input: string): string {
   for (let i = 0; i < len; i++) {
     const cp = codes[i];
 
-    // ZWNJ breaks cursive joining cleanly; keep it in stream (zero-width in DejaVuSans)
+    // ZWNJ breaks cursive joining cleanly; keep in stream (zero-width in Vazirmatn & DejaVuSans)
     if (cp === 0x200c) {
       out += '\u200C';
       continue;
     }
-    // Strip invisible BiDi control marks from glyph stream (they are unnecessary once shaped)
-    if (
-      cp === 0x200b ||
-      cp === 0x200d ||
-      cp === 0x200e ||
-      cp === 0x200f ||
-      (cp >= 0x2066 && cp <= 0x2069) ||
-      cp === 0xfeff
-    ) {
+
+    if (cp === 0x0640 || isTransparentCombining(cp)) {
+      out += chars[i];
       continue;
     }
 
-    // Special Persian Heh with Yeh above (ۀ U+06C0): DejaVuSans lacks precomposed U+06C0/FBA4,
-    // so visually render shaped Heh (isolated/final) + combining hamza above (U+0654) while
-    // /ActualText retains canonical U+06C0!
-    if (cp === 0x06c0) {
-      const prevCp = findPrevSignificant(i);
-      const joinsPrev = prevCp !== 0 && canJoinNext(prevCp);
-      out += String.fromCodePoint(joinsPrev ? 0xfeea : 0xfee9, 0x0654);
-      continue;
-    }
-
-    // Lam-Alef ligature check
+    // Lam + Alef ligature check (also handles optional combining mark between Lam and Alef)
     if (cp === 0x0644) {
       const nextIdx = findNextSignificantIndex(i);
       if (nextIdx !== -1 && codes[nextIdx] in LAM_ALEF_LIGATURES) {
@@ -211,9 +178,9 @@ export function shapeArabicPersianLogical(input: string): string {
         const joinsPrev = prevCp !== 0 && canJoinNext(prevCp);
         const [iso, fin] = LAM_ALEF_LIGATURES[codes[nextIdx]];
         out += String.fromCodePoint(joinsPrev ? fin : iso);
-        // Carry over any diacritics between Lam and Alef
-        for (let k = i + 1; k < nextIdx; k++) {
-          out += chars[k];
+        // Preserve any combining diacritics between Lam and Alef
+        for (let d = i + 1; d < nextIdx; d++) {
+          out += chars[d];
         }
         i = nextIdx;
         continue;
@@ -230,13 +197,13 @@ export function shapeArabicPersianLogical(input: string): string {
     const nextIdx = findNextSignificantIndex(i);
     const nextCp = nextIdx !== -1 ? codes[nextIdx] : 0;
 
-    const joinsPrev = prevCp !== 0 && canJoinPrev(cp) && canJoinNext(prevCp);
+    const joinsPrev = prevCp !== 0 && canJoinNext(prevCp) && canJoinPrev(cp);
     const joinsNext = nextCp !== 0 && canJoinNext(cp) && canJoinPrev(nextCp);
 
     let shapedCp: number;
     if (joinsPrev && joinsNext && forms[3] !== null) {
       shapedCp = forms[3]; // medial
-    } else if (joinsPrev) {
+    } else if (joinsPrev && forms[1] !== null) {
       shapedCp = forms[1]; // final
     } else if (joinsNext && forms[2] !== null) {
       shapedCp = forms[2]; // initial
@@ -297,275 +264,234 @@ export interface BidiVisualToken {
   needsActualText: boolean;
   /** Direction of this atomic token */
   dir: TextDirection;
+  /** UAX #9 BiDi embedding level (even = LTR, odd = RTL) */
+  level: number;
   /** True if whitespace-only */
   isSpace: boolean;
 }
 
-type CharClass = 'R' | 'L' | 'N' | 'S' | 'P';
+/**
+ * Standard Unicode UAX #9 Rule L2: given an array of logical runs with embedding `level`s,
+ * returns an array of indices `[i0, i1, ...]` specifying the exact visual left-to-right order.
+ */
+function reorderRunIndicesL2(levels: number[]): number[] {
+  const n = levels.length;
+  const order = Array.from({ length: n }, (_, i) => i);
+  if (n <= 1) return order;
 
-function classifyChar(ch: string): CharClass {
-  if (ch === ' ' || ch === '\t' || ch === '\u00A0') return 'S';
-  // Digits (including Persian ۰-۹ and Arabic-Indic ٠-٩) must be checked BEFORE STRONG_RTL_CHAR_RE
-  // because U+0660–U+0669 and U+06F0–U+06F9 lie inside U+0600–U+06FF yet render left-to-right!
-  if (DIGIT_CHAR_RE.test(ch)) return 'N';
-  if (ARABIC_PUNCT_RE.test(ch)) return 'P';
-  if (STRONG_RTL_CHAR_RE.test(ch)) return 'R';
-  if (STRONG_LTR_CHAR_RE.test(ch)) return 'L';
-  return 'P';
+  let maxLevel = 0;
+  let minOddLevel = Infinity;
+  for (let i = 0; i < n; i++) {
+    const lv = levels[i];
+    if (lv > maxLevel) maxLevel = lv;
+    if ((lv & 1) === 1 && lv < minOddLevel) minOddLevel = lv;
+  }
+  if (minOddLevel > maxLevel) return order;
+
+  for (let lv = maxLevel; lv >= minOddLevel; lv--) {
+    let i = 0;
+    while (i < n) {
+      if (levels[order[i]] >= lv) {
+        let j = i;
+        while (j + 1 < n && levels[order[j + 1]] >= lv) {
+          j += 1;
+        }
+        let l = i;
+        let r = j;
+        while (l < r) {
+          const tmp = order[l];
+          order[l] = order[r];
+          order[r] = tmp;
+          l += 1;
+          r -= 1;
+        }
+        i = j + 1;
+      } else {
+        i += 1;
+      }
+    }
+  }
+
+  return order;
+}
+
+function isSpaceChar(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\u00A0';
+}
+
+function isInvisibleBidiControl(ch: string): boolean {
+  const cp = ch.charCodeAt(0);
+  return (
+    cp === 0x200b ||
+    cp === 0x200d ||
+    cp === 0x200e ||
+    cp === 0x200f ||
+    (cp >= 0x202a && cp <= 0x202e) ||
+    (cp >= 0x2066 && cp <= 0x2069) ||
+    cp === 0xfeff
+  );
+}
+
+function isWordBoundaryPunct(ch: string): boolean {
+  const cp = ch.charCodeAt(0);
+  if (cp === 0x200c) return false; // ZWNJ stays inside Persian words!
+  if (ARABIC_DIACRITIC_RE.test(ch)) return false;
+  // Standard ASCII & Persian/Arabic punctuation
+  return (
+    (cp >= 0x21 && cp <= 0x2f) ||
+    (cp >= 0x3a && cp <= 0x40) ||
+    (cp >= 0x5b && cp <= 0x60) ||
+    (cp >= 0x7b && cp <= 0x7e) ||
+    cp === 0x060c ||
+    cp === 0x061b ||
+    cp === 0x061f ||
+    cp === 0x00ab ||
+    cp === 0x00bb ||
+    cp === 0x2013 ||
+    cp === 0x2014 ||
+    cp === 0x2026
+  );
 }
 
 /**
- * Segments a single line of text (pure RTL, pure LTR, or mixed Persian+English+numbers)
- * into logical-order BiDi runs where:
- * - Contiguous English/technical phrases (e.g. "React Native", "Node.js 22", "API-v2.0")
- *   stay together as a single LTR run (reading left-to-right).
- * - Numeric expressions (e.g. "2026", "1404/09/21", "95.4%", "۱۴۰۴") stay LTR (never reversed).
- * - Each Persian/Arabic/Hebrew word is an RTL token with shaped visual glyphs AND exact logical text.
- * - Punctuation resolves directionally per UAX #9 N1/N2 rules and mirrors paired brackets in RTL.
+ * Segments a single line of text into logical-order UAX #9 BiDi runs using `bidi-js`.
+ *
+ * - Runs full Unicode UAX #9 embedding levels + Paired Bracket Algorithm (N0) + mirroring.
+ * - Splits odd-level RTL runs into word/space/punctuation tokens so each Persian/Arabic word
+ *   gets its own crisp `/Span << /ActualText <FEFF...> >>` span while keeping LTR runs
+ *   (like `Vosoughi, Roy`, `Aral (2018)`, `React Native`, `34.3`, `۲۰۲۶`) completely intact.
  */
 export function tokenizeLineForPdfBidi(
   line: string,
   baseDir: TextDirection
 ): BidiVisualToken[] {
-  // Strip invisible BiDi isolate/mark characters before tokenizing (preserve ZWNJ U+200C!)
-  const cleaned = line.replace(/[\u200B\u200D\u200E\u200F\u2066-\u2069\uFEFF]/g, '');
-  if (!cleaned) return [];
+  if (!line) return [];
 
-  // Step 1: Split into fine-grained atomic chunks (RTL words, LTR/numeric tokens, spaces, punctuation)
-  interface RawChunk {
-    text: string;
-    kind: 'R' | 'L' | 'S' | 'P';
-  }
-  const chunks: RawChunk[] = [];
-  const chars = Array.from(cleaned);
+  // Keep explicit BiDi control chars (RLM/LRM/LRI/RLI/PDI) during UAX #9 analysis, strip only ZWSP/BOM
+  const analysisStr = line.replace(/[\u200B\uFEFF]/g, '');
+  if (!analysisStr) return [];
+
+  const embed = bidi.getEmbeddingLevels(analysisStr, baseDir);
+  const mirrors = bidi.getMirroredCharactersMap(analysisStr, embed.levels);
+  const levels = embed.levels;
+  const len = analysisStr.length;
+
+  const tokens: BidiVisualToken[] = [];
   let i = 0;
 
-  while (i < chars.length) {
-    const ch = chars[i];
-    const cls = classifyChar(ch);
-
-    if (cls === 'S') {
-      let s = ch;
+  while (i < len) {
+    const ch = analysisStr[i];
+    if (isInvisibleBidiControl(ch)) {
       i += 1;
-      while (i < chars.length && classifyChar(chars[i]) === 'S') {
-        s += chars[i];
+      continue;
+    }
+
+    const lv = levels[i];
+    const isRtl = (lv & 1) === 1;
+
+    // 1. Whitespace run at uniform level
+    if (isSpaceChar(ch)) {
+      let raw = '';
+      while (
+        i < len &&
+        levels[i] === lv &&
+        (isSpaceChar(analysisStr[i]) || isInvisibleBidiControl(analysisStr[i]))
+      ) {
+        if (!isInvisibleBidiControl(analysisStr[i])) raw += analysisStr[i];
         i += 1;
       }
-      chunks.push({ text: s, kind: 'S' });
-      continue;
-    }
-
-    if (cls === 'R') {
-      let word = ch;
-      i += 1;
-      while (i < chars.length) {
-        const next = chars[i];
-        const nextCls = classifyChar(next);
-        if (nextCls === 'R' || next === '\u200C' || ARABIC_DIACRITIC_RE.test(next)) {
-          word += next;
-          i += 1;
-        } else {
-          break;
-        }
+      if (raw) {
+        tokens.push({
+          logical: raw,
+          visual: raw,
+          needsActualText: false,
+          dir: isRtl ? 'rtl' : 'ltr',
+          level: lv,
+          isSpace: true,
+        });
       }
-      chunks.push({ text: word, kind: 'R' });
       continue;
     }
 
-    if (cls === 'L' || cls === 'N') {
-      // Capture full technical/numeric token: e.g., React, Node.js, C++, v2.4.1, 1404/09/21, 99.5%, https://...
-      let tok = ch;
-      i += 1;
-      while (i < chars.length) {
-        const next = chars[i];
-        const nextCls = classifyChar(next);
-        if (nextCls === 'L' || nextCls === 'N') {
-          tok += next;
-          i += 1;
-        } else if (
-          (next === '.' ||
-            next === '/' ||
-            next === ':' ||
-            next === '-' ||
-            next === '_' ||
-            next === '+' ||
-            next === '#' ||
-            next === '@' ||
-            next === ',' ||
-            next === '%' ||
-            next === '?' ||
-            next === '=' ||
-            next === '&' ||
-            next === '~') &&
-          i + 1 < chars.length &&
-          (classifyChar(chars[i + 1]) === 'L' ||
-            classifyChar(chars[i + 1]) === 'N' ||
-            (next === '+' && chars[i + 1] === '+') ||
-            (next === ':' && chars[i + 1] === '/'))
-        ) {
-          tok += next;
-          i += 1;
-        } else if (
-          (next === '+' || next === '#' || next === '%') &&
-          (cls === 'L' || cls === 'N')
-        ) {
-          tok += next;
-          i += 1;
-        } else {
-          break;
-        }
-      }
-      chunks.push({ text: tok, kind: 'L' });
-      continue;
-    }
-
-    // Punctuation / symbols
-    chunks.push({ text: ch, kind: 'P' });
-    i += 1;
-  }
-
-  // Step 2: Merge multi-word LTR phrases separated by single spaces (e.g. "React Native", "Cloud Computing")
-  // so they stay grouped as a single LTR span inside RTL sentences!
-  const merged: RawChunk[] = [];
-  let idx = 0;
-  while (idx < chunks.length) {
-    const cur = chunks[idx];
-    if (cur.kind === 'L') {
-      let combined = cur.text;
-      let look = idx + 1;
-      while (look + 1 < chunks.length) {
-        const mid = chunks[look];
-        const after = chunks[look + 1];
-        if (mid.kind === 'S' && after.kind === 'L') {
-          combined += mid.text + after.text;
-          look += 2;
-        } else if (
-          mid.kind === 'P' &&
-          (mid.text === '-' || mid.text === '/' || mid.text === ':') &&
-          after.kind === 'L'
-        ) {
-          combined += mid.text + after.text;
-          look += 2;
-        } else if (
-          mid.kind === 'P' &&
-          (mid.text === '(' || mid.text === '[') &&
-          after.kind === 'L'
-        ) {
-          // Check if matching closing bracket immediately follows the LTR span
-          let closeIdx = look + 2;
-          let inner = mid.text + after.text;
-          while (
-            closeIdx + 1 < chunks.length &&
-            chunks[closeIdx].kind === 'S' &&
-            chunks[closeIdx + 1].kind === 'L'
-          ) {
-            inner += chunks[closeIdx].text + chunks[closeIdx + 1].text;
-            closeIdx += 2;
+    // 2. Even-level (LTR) run: keep entire contiguous LTR segment (including spaces/brackets/numbers)
+    //    intact at uniform level `lv` (e.g., "Vosoughi, Roy", "Aral (2018)", "React Native", "۲۰۲۶")!
+    if (!isRtl) {
+      let raw = '';
+      let drawn = '';
+      let hasMirrored = false;
+      while (i < len && levels[i] === lv) {
+        const c = analysisStr[i];
+        if (!isInvisibleBidiControl(c)) {
+          // Stop before a trailing space ONLY if the next non-control char has a different level
+          if (isSpaceChar(c)) {
+            let look = i + 1;
+            while (look < len && isInvisibleBidiControl(analysisStr[look])) look += 1;
+            if (look >= len || levels[look] !== lv) {
+              break;
+            }
           }
-          const expectedClose = mid.text === '(' ? ')' : ']';
-          if (closeIdx < chunks.length && chunks[closeIdx].text === expectedClose) {
-            combined += inner + expectedClose;
-            look = closeIdx + 1;
-          } else {
-            break;
-          }
-        } else {
-          break;
+          const m = mirrors.get(i);
+          if (m) hasMirrored = true;
+          raw += c;
+          drawn += m ?? c;
         }
+        i += 1;
       }
-      merged.push({ text: combined, kind: 'L' });
-      idx = look;
-    } else {
-      merged.push(cur);
-      idx += 1;
+      if (raw) {
+        tokens.push({
+          logical: raw,
+          visual: drawn,
+          needsActualText: hasMirrored,
+          dir: 'ltr',
+          level: lv,
+          isSpace: false,
+        });
+      }
+      continue;
     }
-  }
 
-  // Step 3: Resolve neutral punctuation & space direction using UAX #9 N1/N2 rules
-  const resolvedDirs: TextDirection[] = merged.map((c) =>
-    c.kind === 'R' ? 'rtl' : c.kind === 'L' ? 'ltr' : baseDir
-  );
-
-  for (let m = 0; m < merged.length; m++) {
-    if (merged[m].kind !== 'P' && merged[m].kind !== 'S') continue;
-    let prevDir: TextDirection | null = null;
-    for (let p = m - 1; p >= 0; p--) {
-      if (merged[p].kind === 'R') {
-        prevDir = 'rtl';
-        break;
-      }
-      if (merged[p].kind === 'L') {
-        prevDir = 'ltr';
-        break;
-      }
-    }
-    let nextDir: TextDirection | null = null;
-    for (let n = m + 1; n < merged.length; n++) {
-      if (merged[n].kind === 'R') {
-        nextDir = 'rtl';
-        break;
-      }
-      if (merged[n].kind === 'L') {
-        nextDir = 'ltr';
-        break;
-      }
-    }
-    if (prevDir && nextDir && prevDir === nextDir) {
-      resolvedDirs[m] = prevDir;
-    } else {
-      resolvedDirs[m] = baseDir;
-    }
-  }
-
-  // Step 4: Build final BidiVisualToken list in exact LOGICAL order
-  const tokens: BidiVisualToken[] = [];
-  for (let m = 0; m < merged.length; m++) {
-    const chunk = merged[m];
-    const dir = resolvedDirs[m];
-
-    if (chunk.kind === 'S') {
+    // 3. Odd-level (RTL) punctuation token (keeps mirrored brackets & sentence punctuation crisp)
+    if (isWordBoundaryPunct(ch)) {
+      const m = mirrors.get(i);
+      const visual = m ?? ch;
       tokens.push({
-        logical: chunk.text,
-        visual: chunk.text,
-        needsActualText: false,
-        dir,
-        isSpace: true,
+        logical: ch,
+        visual,
+        needsActualText: Boolean(m),
+        dir: 'rtl',
+        level: lv,
+        isSpace: false,
       });
+      i += 1;
       continue;
     }
 
-    if (chunk.kind === 'R') {
-      const visual = shapeRtlWordToVisual(chunk.text);
+    // 4. Odd-level (RTL) word token: capture full Persian/Arabic/Hebrew word (with ZWNJ & diacritics)
+    let rawWord = '';
+    while (i < len && levels[i] === lv) {
+      const c = analysisStr[i];
+      if (isInvisibleBidiControl(c)) {
+        i += 1;
+        continue;
+      }
+      if (isSpaceChar(c) || isWordBoundaryPunct(c)) {
+        break;
+      }
+      rawWord += c;
+      i += 1;
+    }
+
+    if (rawWord) {
+      const visual = shapeRtlWordToVisual(rawWord);
       tokens.push({
-        logical: chunk.text,
+        logical: rawWord,
         visual,
         needsActualText: true,
         dir: 'rtl',
+        level: lv,
         isSpace: false,
       });
-      continue;
     }
-
-    if (chunk.kind === 'L') {
-      tokens.push({
-        logical: chunk.text,
-        visual: chunk.text,
-        needsActualText: false,
-        dir: 'ltr',
-        isSpace: false,
-      });
-      continue;
-    }
-
-    // Punctuation
-    const mirrored = dir === 'rtl' ? MIRRORED_PUNCTUATION[chunk.text] : undefined;
-    tokens.push({
-      logical: chunk.text,
-      visual: mirrored ?? chunk.text,
-      needsActualText: Boolean(mirrored),
-      dir,
-      isSpace: false,
-    });
   }
 
   return tokens;
@@ -578,18 +504,8 @@ export interface PositionedPdfToken {
 }
 
 /**
- * Computes exact visual X coordinates for every token on a line while returning the tokens
- * in **LOGICAL READING ORDER**!
- *
- * - For an RTL line (`baseDir === 'rtl'`), logical tokens start from the right edge and step
- *   leftward; multi-word LTR spans (`React Native`) occupy a single LTR box so they read L-to-R.
- * - For an LTR line (`baseDir === 'ltr'`), logical tokens start from the left edge and step
- *   rightward; embedded multi-word RTL phrases (`سلام دنیا`) reserve their combined width and
- *   place logical RTL words right-to-left inside that box!
- *
- * Result:
- * - Visual appearance is 100% UAX #9 BiDi compliant.
- * - PDF content stream order is 100% logical reading order (with per-RTL-word `/ActualText`).
+ * Computes exact visual X coordinates for every token on a line using full UAX #9 Rule L2,
+ * while returning the tokens in **LOGICAL READING ORDER** for PDF stream emission.
  */
 export function layoutBidiLineLogical(
   line: string,
@@ -614,71 +530,307 @@ export function layoutBidiLineLogical(
     lineLeftX = boxX + Math.max(0, (boxWidth - totalWidth) / 2);
   }
 
-  const positioned: PositionedPdfToken[] = [];
+  // Exact UAX #9 Rule L2 visual ordering across tokens
+  const visualOrder = reorderRunIndicesL2(tokens.map((t) => t.level));
+  const xPositions = new Array<number>(tokens.length).fill(lineLeftX);
 
-  if (baseDir === 'rtl') {
-    // Walk logical tokens right-to-left starting from lineRightX.
-    // Group any consecutive LTR-directed tokens (e.g. LTR phrase + punctuation + LTR phrase)
-    // so they flow left-to-right within their reserved horizontal slot.
-    let cursorRight = lineLeftX + totalWidth;
-    let i = 0;
-    while (i < tokens.length) {
-      if (tokens[i].dir === 'ltr' && !tokens[i].isSpace) {
-        let end = i + 1;
-        // Extend over contiguous non-RTL tokens that end on an LTR token
-        while (end < tokens.length && tokens[end].dir === 'ltr') {
-          end += 1;
+  let cursorX = lineLeftX;
+  for (const logicalIdx of visualOrder) {
+    xPositions[logicalIdx] = cursorX;
+    cursorX += widths[logicalIdx];
+  }
+
+  // Return in ORIGINAL LOGICAL ORDER so PDF stream selection/copy matches exact logical reading order!
+  const positioned: PositionedPdfToken[] = tokens.map((token, idx) => ({
+    token,
+    x: xPositions[idx],
+    width: widths[idx],
+  }));
+
+  return { positioned, totalWidth };
+}
+
+export interface RichLineBidiInputUnit<TMeta = unknown> {
+  /** Logical text of this unit */
+  logical: string;
+  /** True for atomic pills (inline code or status badges) that must stay isolated as one box */
+  isAtomic: boolean;
+  /** Direction of atomic pill ('ltr' for inline code, detected dir for badge) */
+  atomicDir?: TextDirection;
+  /** Caller-owned style metadata (bold, italic, code, href, badgeTone, etc.) */
+  meta: TMeta;
+}
+
+export interface PositionedRichBidiSlice<TMeta = unknown> {
+  logical: string;
+  visual: string;
+  needsActualText: boolean;
+  isSpace: boolean;
+  isAtomic: boolean;
+  dir: TextDirection;
+  x: number;
+  width: number;
+  meta: TMeta;
+}
+
+/**
+ * Full UAX #9 BiDi + Paired Bracket Algorithm layout for **rich styled lines** containing
+ * mixed bold, links, inline code pills, and status badges!
+ *
+ * Runs `bidi-js` across the ENTIRE line simultaneously (wrapping atomic code/badge pills in
+ * Unicode LRI/RLI...PDI isolates) so parentheses and punctuation adjacent to styled spans
+ * like `**Aral** (2018)` or `(` + `<code>React</code>` + `)` NEVER misplace or invert!
+ *
+ * Returns positioned slices in **LOGICAL READING ORDER** at exact UAX #9 visual X coordinates.
+ */
+export function layoutBidiRichLine<TMeta>(
+  units: Array<RichLineBidiInputUnit<TMeta>>,
+  baseDir: TextDirection,
+  align: 'left' | 'center' | 'right',
+  boxX: number,
+  boxWidth: number,
+  measureSlice: (visualText: string, isAtomic: boolean, meta: TMeta) => number,
+  atomicGapPt = 2.2
+): { positioned: Array<PositionedRichBidiSlice<TMeta>>; totalWidth: number } {
+  if (units.length === 0) {
+    return { positioned: [], totalWidth: 0 };
+  }
+
+  // Build unified analysis string + character-to-unit mapping
+  // Atomic pills are represented by a single isolated placeholder inside LRI/RLI...PDI
+  // (using 'A' for LTR pill or 'ا' for RTL pill) so UAX #9 resolves surrounding brackets/spaces accurately!
+  let analysisStr = '';
+  const unitRanges: Array<{
+    unitIdx: number;
+    start: number;
+    end: number;
+    isAtomic: boolean;
+  }> = [];
+
+  for (let uIdx = 0; uIdx < units.length; uIdx++) {
+    const unit = units[uIdx];
+    const start = analysisStr.length;
+    if (unit.isAtomic) {
+      const isoOpen = unit.atomicDir === 'rtl' ? '\u2067' : '\u2066';
+      const strongChar = unit.atomicDir === 'rtl' ? '\u0627' : 'A';
+      analysisStr += `${isoOpen}${strongChar}\u2069`;
+      unitRanges.push({ unitIdx: uIdx, start, end: analysisStr.length, isAtomic: true });
+    } else {
+      const cleaned = unit.logical.replace(/[\u200B\uFEFF]/g, '');
+      analysisStr += cleaned;
+      unitRanges.push({ unitIdx: uIdx, start, end: analysisStr.length, isAtomic: false });
+    }
+  }
+
+  if (!analysisStr) {
+    return { positioned: [], totalWidth: 0 };
+  }
+
+  const embed = bidi.getEmbeddingLevels(analysisStr, baseDir);
+  const mirrors = bidi.getMirroredCharactersMap(analysisStr, embed.levels);
+  const levels = embed.levels;
+
+  interface LogicalSlice {
+    logical: string;
+    visual: string;
+    needsActualText: boolean;
+    isSpace: boolean;
+    isAtomic: boolean;
+    dir: TextDirection;
+    level: number;
+    width: number;
+    meta: TMeta;
+  }
+
+  const slices: LogicalSlice[] = [];
+
+  for (const range of unitRanges) {
+    const unit = units[range.unitIdx];
+    if (range.isAtomic) {
+      // Embedding level of the isolated pill's strong char (index range.start + 1)
+      const lv = levels[range.start + 1] ?? (baseDir === 'rtl' ? 1 : 0);
+      const pillDir = unit.atomicDir ?? 'ltr';
+      const cleanLogical = unit.logical.replace(INVISIBLE_BIDI_CTRL_RE, '');
+      const hasArabicPersian = ARABIC_PERSIAN_CHAR_RE.test(cleanLogical);
+      const visual =
+        pillDir === 'rtl' || hasArabicPersian
+          ? buildVisualStringForAtomicPill(cleanLogical, pillDir)
+          : cleanLogical;
+      const baseW = measureSlice(visual, true, unit.meta);
+      slices.push({
+        logical: cleanLogical,
+        visual,
+        needsActualText: hasArabicPersian,
+        isSpace: false,
+        isAtomic: true,
+        dir: pillDir,
+        level: lv,
+        width: baseW,
+        meta: unit.meta,
+      });
+      continue;
+    }
+
+    // Slice non-atomic unit by uniform BiDi level (splitting odd RTL runs on word/punct boundaries)
+    let i = range.start;
+    while (i < range.end) {
+      const ch = analysisStr[i];
+      if (isInvisibleBidiControl(ch)) {
+        i += 1;
+        continue;
+      }
+
+      const lv = levels[i];
+      const isRtl = (lv & 1) === 1;
+
+      if (isSpaceChar(ch)) {
+        let raw = '';
+        while (
+          i < range.end &&
+          levels[i] === lv &&
+          (isSpaceChar(analysisStr[i]) || isInvisibleBidiControl(analysisStr[i]))
+        ) {
+          if (!isInvisibleBidiControl(analysisStr[i])) raw += analysisStr[i];
+          i += 1;
         }
-        // Don't swallow a trailing space into the LTR box if the next token is RTL
-        while (end > i + 1 && tokens[end - 1].isSpace) {
-          end -= 1;
+        if (raw) {
+          slices.push({
+            logical: raw,
+            visual: raw,
+            needsActualText: false,
+            isSpace: true,
+            isAtomic: false,
+            dir: isRtl ? 'rtl' : 'ltr',
+            level: lv,
+            width: measureSlice(raw, false, unit.meta),
+            meta: unit.meta,
+          });
         }
-        let groupW = 0;
-        for (let k = i; k < end; k++) groupW += widths[k];
-        let lx = cursorRight - groupW;
-        for (let k = i; k < end; k++) {
-          positioned.push({ token: tokens[k], x: lx, width: widths[k] });
-          lx += widths[k];
+        continue;
+      }
+
+      if (!isRtl) {
+        let raw = '';
+        let drawn = '';
+        let hasMirrored = false;
+        while (i < range.end && levels[i] === lv) {
+          const c = analysisStr[i];
+          if (!isInvisibleBidiControl(c)) {
+            if (isSpaceChar(c)) {
+              let look = i + 1;
+              while (look < range.end && isInvisibleBidiControl(analysisStr[look])) look += 1;
+              if (look >= range.end || levels[look] !== lv) break;
+            }
+            const m = mirrors.get(i);
+            if (m) hasMirrored = true;
+            raw += c;
+            drawn += m ?? c;
+          }
+          i += 1;
         }
-        cursorRight -= groupW;
-        i = end;
-      } else {
-        cursorRight -= widths[i];
-        positioned.push({ token: tokens[i], x: cursorRight, width: widths[i] });
+        if (raw) {
+          slices.push({
+            logical: raw,
+            visual: drawn,
+            needsActualText: hasMirrored,
+            isSpace: false,
+            isAtomic: false,
+            dir: 'ltr',
+            level: lv,
+            width: measureSlice(drawn, false, unit.meta),
+            meta: unit.meta,
+          });
+        }
+        continue;
+      }
+
+      if (isWordBoundaryPunct(ch)) {
+        const m = mirrors.get(i);
+        const visual = m ?? ch;
+        slices.push({
+          logical: ch,
+          visual,
+          needsActualText: Boolean(m),
+          isSpace: false,
+          isAtomic: false,
+          dir: 'rtl',
+          level: lv,
+          width: measureSlice(visual, false, unit.meta),
+          meta: unit.meta,
+        });
+        i += 1;
+        continue;
+      }
+
+      let rawWord = '';
+      while (i < range.end && levels[i] === lv) {
+        const c = analysisStr[i];
+        if (isInvisibleBidiControl(c)) {
+          i += 1;
+          continue;
+        }
+        if (isSpaceChar(c) || isWordBoundaryPunct(c)) break;
+        rawWord += c;
         i += 1;
       }
-    }
-  } else {
-    // Base LTR line: walk logical tokens left-to-right starting from lineLeftX.
-    // Group any contiguous RTL-directed phrase so its logical words flow right-to-left
-    // inside their reserved horizontal slot!
-    let cursorLeft = lineLeftX;
-    let i = 0;
-    while (i < tokens.length) {
-      if (tokens[i].dir === 'rtl' && !tokens[i].isSpace) {
-        let end = i + 1;
-        while (end < tokens.length && tokens[end].dir === 'rtl') {
-          end += 1;
-        }
-        while (end > i + 1 && tokens[end - 1].isSpace) {
-          end -= 1;
-        }
-        let groupW = 0;
-        for (let k = i; k < end; k++) groupW += widths[k];
-        let rx = cursorLeft + groupW;
-        for (let k = i; k < end; k++) {
-          rx -= widths[k];
-          positioned.push({ token: tokens[k], x: rx, width: widths[k] });
-        }
-        cursorLeft += groupW;
-        i = end;
-      } else {
-        positioned.push({ token: tokens[i], x: cursorLeft, width: widths[i] });
-        cursorLeft += widths[i];
-        i += 1;
+      if (rawWord) {
+        const visual = shapeRtlWordToVisual(rawWord);
+        slices.push({
+          logical: rawWord,
+          visual,
+          needsActualText: true,
+          isSpace: false,
+          isAtomic: false,
+          dir: 'rtl',
+          level: lv,
+          width: measureSlice(visual, false, unit.meta),
+          meta: unit.meta,
+        });
       }
     }
   }
 
+  if (slices.length === 0) {
+    return { positioned: [], totalWidth: 0 };
+  }
+
+  const slotWidths = slices.map((s) => s.width + (s.isAtomic ? atomicGapPt : 0));
+  const totalWidth = slotWidths.reduce((sum, w) => sum + w, 0);
+
+  let lineLeftX = boxX;
+  if (align === 'right') {
+    lineLeftX = boxX + Math.max(0, boxWidth - totalWidth);
+  } else if (align === 'center') {
+    lineLeftX = boxX + Math.max(0, (boxWidth - totalWidth) / 2);
+  }
+
+  const visualOrder = reorderRunIndicesL2(slices.map((s) => s.level));
+  const xPositions = new Array<number>(slices.length).fill(lineLeftX);
+
+  let cursorX = lineLeftX;
+  for (const logicalIdx of visualOrder) {
+    const s = slices[logicalIdx];
+    xPositions[logicalIdx] = cursorX + (s.isAtomic ? atomicGapPt / 2 : 0);
+    cursorX += slotWidths[logicalIdx];
+  }
+
+  const positioned: Array<PositionedRichBidiSlice<TMeta>> = slices.map((s, idx) => ({
+    logical: s.logical,
+    visual: s.visual,
+    needsActualText: s.needsActualText,
+    isSpace: s.isSpace,
+    isAtomic: s.isAtomic,
+    dir: s.dir,
+    x: xPositions[idx],
+    width: s.width,
+    meta: s.meta,
+  }));
+
   return { positioned, totalWidth };
+}
+
+function buildVisualStringForAtomicPill(text: string, dir: TextDirection): string {
+  const toks = tokenizeLineForPdfBidi(text, dir);
+  const order = reorderRunIndicesL2(toks.map((t) => t.level));
+  return order.map((idx) => toks[idx].visual).join('');
 }

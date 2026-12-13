@@ -452,8 +452,8 @@ export async function runFixtureTest(fixture: ConversationFixture): Promise<Fixt
         const pdfBytes = pdfPipeline.rendered.binaryBytes ?? new Uint8Array();
         const pdfLatin1 = new TextDecoder('latin1').decode(pdfBytes);
         const hasSubsetFont =
-          pdfLatin1.includes('/BaseFont /DejaVuSans') ||
-          pdfLatin1.includes('/FontName /DejaVuSans');
+          pdfLatin1.includes('/BaseFont /Vazirmatn') ||
+          pdfLatin1.includes('/FontName /Vazirmatn');
         const imageXObjCount = (pdfLatin1.match(/\/Subtype\s*\/Image/g) ?? []).length;
         // 3 consecutive images share 2 distinct binary assets; zero flattened text-block images!
         const noTextFlattening = imageXObjCount <= 3;
@@ -462,7 +462,7 @@ export async function runFixtureTest(fixture: ConversationFixture): Promise<Fixt
         assertions.push({
           name: 'Selectable Persian/RTL vector PDF & compact file size',
           passed: hasSubsetFont && noTextFlattening && compactSize,
-          detail: `PDF ${(pdfBytes.byteLength / 1024).toFixed(1)} KB, ${pdfPipeline.rendered.pageCount} page(s), DejaVuSans embedded=${hasSubsetFont}, image XObjects=${imageXObjCount}.`,
+          detail: `PDF ${(pdfBytes.byteLength / 1024).toFixed(1)} KB, ${pdfPipeline.rendered.pageCount} page(s), Vazirmatn embedded=${hasSubsetFont}, image XObjects=${imageXObjCount}.`,
         });
 
         const html = htmlPipeline.rendered.content;
