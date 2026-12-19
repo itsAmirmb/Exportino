@@ -1,8 +1,20 @@
-import { AlertTriangle, Check, Copy, FileArchive, FileText, Info } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  FileArchive,
+  FileText,
+  Info,
+  Pencil,
+  Redo2,
+  RotateCcw,
+  Undo2,
+} from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { SourceLinkRef } from '../core/model/documentModel';
 import type { PipelineRunResult } from '../core/packaging/exportManager';
 import { DocumentPreview } from './DocumentPreview';
+import type { EditableDocumentController } from './useEditableDocument';
 
 type InspectorTab = 'document' | 'source' | 'ast' | 'package';
 
@@ -12,6 +24,7 @@ interface OutputInspectorProps {
   includeSourceLinks?: boolean;
   includeTableOfContents?: boolean;
   fullBleed?: boolean;
+  editable?: EditableDocumentController;
   onNavigateToSource?: (source: SourceLinkRef) => void;
 }
 
@@ -27,9 +40,11 @@ export function OutputInspector({
   includeSourceLinks = false,
   includeTableOfContents = false,
   fullBleed = false,
+  editable,
   onNavigateToSource,
 }: OutputInspectorProps) {
   const [tab, setTab] = useState<InspectorTab>('document');
+  const [isEditing, setIsEditing] = useState(false);
   const [copied, setCopied] = useState(false);
   const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null);
   const bodyScrollRef = useRef<HTMLDivElement | null>(null);
@@ -41,6 +56,46 @@ export function OutputInspector({
   });
 
   const isPdf = result?.rendered.format === 'pdf';
+  const canEdit = Boolean(result?.document && editable);
+  const hasEdits = Boolean(editable?.hasEdits);
+  const editCount = editable?.editCount ?? 0;
+
+  useEffect(() => {
+    if (!result) {
+      setIsEditing(false);
+    }
+  }, [result]);
+
+  useEffect(() => {
+    if (!editable || (!isEditing && !editable.hasEdits)) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        if (editable.canUndo) {
+          e.preventDefault();
+          editable.undo();
+        }
+      } else if ((key === 'z' && e.shiftKey) || key === 'y') {
+        if (editable.canRedo) {
+          e.preventDefault();
+          editable.redo();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [editable, isEditing]);
 
   useEffect(() => {
     if (!result || result.rendered.format !== 'pdf') {
@@ -69,6 +124,16 @@ export function OutputInspector({
     await navigator.clipboard.writeText(text);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
+  };
+
+  const handleToggleEdit = () => {
+    if (!canEdit) return;
+    if (isEditing) {
+      setIsEditing(false);
+    } else {
+      setTab('document');
+      setIsEditing(true);
+    }
   };
 
   const doc = result?.document ?? null;
@@ -115,7 +180,7 @@ export function OutputInspector({
           ))}
         </div>
 
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           {result && (
             <span className="hidden xl:inline text-xs text-slate-500 tabular-nums whitespace-nowrap">
               {isPdf && result.rendered.pageCount
@@ -135,8 +200,74 @@ export function OutputInspector({
               <span>{copied ? 'Copied' : isPdf && tab === 'source' ? 'Copy TOC' : 'Copy'}</span>
             </button>
           )}
+          {canEdit && (
+            <button
+              type="button"
+              onClick={handleToggleEdit}
+              className={`px-2.5 py-1 rounded border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                isEditing
+                  ? 'border-teal-700 bg-teal-700 text-white hover:bg-teal-800'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+              title={isEditing ? 'Finish editing preview' : 'Edit document before export'}
+            >
+              {isEditing ? <Check className="w-3.5 h-3.5" /> : <Pencil className="w-3.5 h-3.5" />}
+              <span>{isEditing ? 'Done' : 'Edit'}</span>
+            </button>
+          )}
         </div>
       </div>
+
+      {/* Slim Edit History Strip (shown only when editing or after making edits) */}
+      {editable && (isEditing || hasEdits) && (
+        <div className="px-3 py-1.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 min-w-0 text-slate-600 tabular-nums whitespace-nowrap">
+            {editable.isRebuilding ? (
+              <span className="text-teal-700">Updating preview…</span>
+            ) : hasEdits ? (
+              <span>
+                Edited · {editCount} {editCount === 1 ? 'change' : 'changes'}
+              </span>
+            ) : (
+              <span>Editing mode</span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={editable.undo}
+              disabled={!editable.canUndo}
+              title="Undo (Ctrl+Z)"
+              aria-label="Undo"
+              className="p-1 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={editable.redo}
+              disabled={!editable.canRedo}
+              title="Redo (Ctrl+Shift+Z)"
+              aria-label="Redo"
+              className="p-1 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+            {hasEdits && (
+              <button
+                type="button"
+                onClick={editable.resetEdits}
+                title="Reset all edits to original extracted content"
+                className="ml-1 px-2 py-1 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap shrink-0"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Reset</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Inspector Body */}
       <div
@@ -153,6 +284,16 @@ export function OutputInspector({
             includeSourceLinks={includeSourceLinks}
             showTableOfContents={includeTableOfContents}
             tocEntries={result?.rendered.tocEntries}
+            isEditing={isEditing && canEdit}
+            onChangeDocument={editable?.applyEdit}
+            onRequestEditMode={
+              canEdit
+                ? () => {
+                    setTab('document');
+                    setIsEditing(true);
+                  }
+                : undefined
+            }
             onNavigateToSource={onNavigateToSource}
           />
         )}

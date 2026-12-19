@@ -174,6 +174,39 @@ export class ExportManager {
     );
   }
 
+  /**
+   * Re-renders and packages a user-edited SemanticDocument while reusing all preserved
+   * binary assets so Markdown, HTML, PDF, and Table of Contents stay 100% in sync.
+   */
+  public async renderEditedDocument(
+    editedDoc: SemanticDocument,
+    assetManager: AssetManager,
+    options: {
+      format: OutputFormatId;
+      zipFilename?: string;
+      includeSourceLinks?: boolean;
+      includeTableOfContents?: boolean;
+      onProgress?: (event: ExtractionProgressEvent) => void;
+    }
+  ): Promise<PipelineRunResult> {
+    const renderOptions: RenderOptions = {
+      includeSourceLinks: options.includeSourceLinks === true,
+      includeTableOfContents:
+        options.includeTableOfContents !== undefined
+          ? options.includeTableOfContents
+          : options.format === 'pdf',
+    };
+
+    return this.renderAndPackage(
+      editedDoc,
+      assetManager,
+      options.format,
+      renderOptions,
+      options.zipFilename ?? (options.format === 'pdf' ? 'exportino-export.pdf' : 'exportino-export.zip'),
+      options.onProgress
+    );
+  }
+
   private async renderAndPackage(
     semanticDoc: SemanticDocument,
     assetManager: AssetManager,

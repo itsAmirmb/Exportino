@@ -1,5 +1,18 @@
-import { AlertTriangle, ArrowUpRight } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, Plus } from 'lucide-react';
 import { useMemo } from 'react';
+import {
+  addSection,
+  createEditableParagraph,
+  deleteBlockInSection,
+  deleteSection,
+  insertBlockInSection,
+  moveBlockInSection,
+  moveSection,
+  parseEditableTextToInlines,
+  updateBlockInSection,
+  updateDocumentTitle,
+  updateSectionHeading,
+} from '../core/editing/documentEditor';
 import type {
   BlockNode,
   DocumentSection,
@@ -17,6 +30,13 @@ import {
   WEB_IMAGE_LAYOUT_DEFAULTS,
 } from '../core/renderers/imageLayoutPlanner';
 import { buildDocumentToc, type DocumentToc, type TocEntry } from '../core/renderers/tocBuilder';
+import {
+  EditableCaptionField,
+  EditableCodeBlockView,
+  EditableInlineText,
+  EditableTableView,
+  InlineEditActionBar,
+} from './InlineEditableControls';
 
 interface DocumentPreviewProps {
   document: SemanticDocument | null;
@@ -24,6 +44,9 @@ interface DocumentPreviewProps {
   includeSourceLinks?: boolean;
   showTableOfContents?: boolean;
   tocEntries?: TocEntry[];
+  isEditing?: boolean;
+  onChangeDocument?: (nextDoc: SemanticDocument) => void;
+  onRequestEditMode?: () => void;
   onNavigateToSource?: (source: SourceLinkRef) => void;
 }
 
@@ -52,6 +75,9 @@ export function DocumentPreview({
   includeSourceLinks = false,
   showTableOfContents = false,
   tocEntries,
+  isEditing = false,
+  onChangeDocument,
+  onRequestEditMode,
   onNavigateToSource,
 }: DocumentPreviewProps) {
   const computedToc = useMemo(() => (doc ? buildDocumentToc(doc) : null), [doc]);
@@ -64,6 +90,7 @@ export function DocumentPreview({
     );
   }
 
+  const editActive = Boolean(isEditing && onChangeDocument);
   const isMultiConv = countDistinctSourceConversations(doc.sections) > 1;
   const displayTocEntries: TocEntry[] =
     tocEntries && tocEntries.length > 0 ? tocEntries : (computedToc?.entries ?? []);
@@ -74,15 +101,53 @@ export function DocumentPreview({
   };
 
   return (
-    <article className="max-w-[68ch] mx-auto py-8 px-6 text-slate-900 font-serif">
-      {doc.title && (
+    <article
+      className="max-w-[68ch] mx-auto py-8 px-6 text-slate-900 font-serif"
+      onDoubleClick={() => {
+        if (!editActive && onRequestEditMode) {
+          onRequestEditMode();
+        }
+      }}
+    >
+      {editActive && (
+        <div className="mb-5 px-3.5 py-2.5 rounded-md border border-teal-200 bg-teal-50/70 font-sans text-xs text-teal-950 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Click any title, heading, text, table cell, code block, or caption to edit before exporting.
+          </span>
+          <span className="text-[11px] text-teal-800 whitespace-nowrap">
+            Ctrl+Enter to apply · Esc to cancel
+          </span>
+        </div>
+      )}
+
+      {(doc.title || editActive) && (
         <header className="mb-8 pb-5 border-b border-slate-200">
-          <h1
-            dir={detectTextDirection(doc.title)}
-            className="font-sans text-2xl font-bold tracking-tight text-slate-950 leading-tight"
-          >
-            {doc.title}
-          </h1>
+          {editActive ? (
+            <EditableInlineText
+              nodes={[{ type: 'text', value: doc.title ?? '' }]}
+              singleLine
+              placeholder="Document title..."
+              className="font-sans text-xl font-bold tracking-tight"
+              onSave={(nodes) => {
+                const nextTitle = extractPreviewInlinesPlain(nodes);
+                onChangeDocument?.(updateDocumentTitle(doc, nextTitle));
+              }}
+            >
+              <h1
+                dir={detectTextDirection(doc.title ?? '')}
+                className="font-sans text-2xl font-bold tracking-tight text-slate-950 leading-tight"
+              >
+                {doc.title || <span className="italic text-slate-400">Untitled document (click to name)</span>}
+              </h1>
+            </EditableInlineText>
+          ) : (
+            <h1
+              dir={detectTextDirection(doc.title ?? '')}
+              className="font-sans text-2xl font-bold tracking-tight text-slate-950 leading-tight"
+            >
+              {doc.title}
+            </h1>
+          )}
         </header>
       )}
 
@@ -133,18 +198,36 @@ export function DocumentPreview({
       )}
 
       <div className="space-y-8">
-        {doc.sections.map((section) => (
+        {doc.sections.map((section, secIdx) => (
           <SectionView
             key={section.id}
             section={section}
+            sectionIndex={secIdx}
+            siblingCount={doc.sections.length}
             assetUrls={previewAssetUrls}
             isMultiConv={isMultiConv}
             includeSourceLinks={includeSourceLinks}
             toc={computedToc}
+            isEditing={editActive}
+            rootDocument={doc}
+            onChangeDocument={onChangeDocument}
             onNavigateToSource={onNavigateToSource}
           />
         ))}
       </div>
+
+      {editActive && (
+        <div className="mt-8 pt-4 border-t border-dashed border-slate-200 font-sans">
+          <button
+            type="button"
+            onClick={() => onChangeDocument?.(addSection(doc, 'New Section', 'Add your note here...'))}
+            className="w-full py-2.5 px-4 rounded-md border border-dashed border-slate-300 hover:border-teal-700 hover:bg-teal-50/50 text-xs font-medium text-slate-600 hover:text-teal-800 flex items-center justify-center gap-1.5 transition-colors"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add section</span>
+          </button>
+        </div>
+      )}
 
       {doc.references.length > 0 && (
         <section
@@ -174,17 +257,27 @@ export function DocumentPreview({
 
 function SectionView({
   section,
+  sectionIndex,
+  siblingCount,
   assetUrls,
   isMultiConv,
   includeSourceLinks,
   toc,
+  isEditing = false,
+  rootDocument,
+  onChangeDocument,
   onNavigateToSource,
 }: {
   section: DocumentSection;
+  sectionIndex: number;
+  siblingCount: number;
   assetUrls: Record<string, string>;
   isMultiConv: boolean;
   includeSourceLinks: boolean;
   toc: DocumentToc | null;
+  isEditing?: boolean;
+  rootDocument?: SemanticDocument;
+  onChangeDocument?: (nextDoc: SemanticDocument) => void;
   onNavigateToSource?: (source: SourceLinkRef) => void;
 }) {
   const HeadingTag =
@@ -197,6 +290,7 @@ function SectionView({
         : 'font-sans text-sm font-semibold text-slate-800 mb-1.5';
 
   const sectionToc = toc?.sectionEntryMap.get(section.id);
+  const canEdit = Boolean(isEditing && rootDocument && onChangeDocument);
 
   const validSources = includeSourceLinks
     ? (section.sources ?? []).filter(
@@ -209,13 +303,87 @@ function SectionView({
   return (
     <section
       id={sectionToc ? `preview-${sectionToc.id}` : undefined}
-      className="space-y-4 scroll-mt-4"
+      className={`space-y-4 scroll-mt-4 ${
+        canEdit ? 'p-3.5 -mx-3.5 rounded-lg border border-slate-200/80 bg-slate-50/30' : ''
+      }`}
     >
       <div>
-        {section.heading && (
-          <HeadingTag dir={detectTextDirection(section.heading)} className={headingClass}>
-            {section.heading}
-          </HeadingTag>
+        {canEdit ? (
+          <div className="flex items-start justify-between gap-2 mb-2">
+            <div className="flex-1 min-w-0">
+              <EditableInlineText
+                nodes={[{ type: 'text', value: section.heading ?? '' }]}
+                singleLine
+                placeholder="Section heading..."
+                className="font-sans text-sm font-semibold"
+                onSave={(nodes) => {
+                  if (!rootDocument || !onChangeDocument) return;
+                  const nextHeading = extractPreviewInlinesPlain(nodes);
+                  onChangeDocument(updateSectionHeading(rootDocument, section.id, nextHeading));
+                }}
+              >
+                <HeadingTag
+                  dir={detectTextDirection(section.heading ?? '')}
+                  className={`${headingClass} mb-0`}
+                >
+                  {section.heading || (
+                    <span className="italic text-slate-400 font-normal text-sm">
+                      Untitled section (click to add heading)
+                    </span>
+                  )}
+                </HeadingTag>
+              </EditableInlineText>
+            </div>
+            <InlineEditActionBar
+              label="section"
+              disableUp={sectionIndex === 0}
+              disableDown={sectionIndex >= siblingCount - 1}
+              onMoveUp={() =>
+                rootDocument && onChangeDocument?.(moveSection(rootDocument, section.id, -1))
+              }
+              onMoveDown={() =>
+                rootDocument && onChangeDocument?.(moveSection(rootDocument, section.id, 1))
+              }
+              onAddBelow={() =>
+                rootDocument &&
+                onChangeDocument?.(
+                  insertBlockInSection(
+                    rootDocument,
+                    section.id,
+                    -1,
+                    createEditableParagraph('New paragraph...')
+                  )
+                )
+              }
+              onDelete={() =>
+                rootDocument && onChangeDocument?.(deleteSection(rootDocument, section.id))
+              }
+              extra={
+                <select
+                  aria-label="Heading level"
+                  value={section.level}
+                  onChange={(e) => {
+                    if (!rootDocument || !onChangeDocument) return;
+                    const lvl = Number(e.target.value) as 2 | 3 | 4;
+                    onChangeDocument(
+                      updateSectionHeading(rootDocument, section.id, section.heading ?? '', lvl)
+                    );
+                  }}
+                  className="px-1 py-0.5 text-[10px] font-mono text-slate-600 bg-transparent rounded hover:bg-slate-100 focus:outline-none cursor-pointer"
+                >
+                  <option value={2}>H2</option>
+                  <option value={3}>H3</option>
+                  <option value={4}>H4</option>
+                </select>
+              }
+            />
+          </div>
+        ) : (
+          section.heading && (
+            <HeadingTag dir={detectTextDirection(section.heading)} className={headingClass}>
+              {section.heading}
+            </HeadingTag>
+          )
         )}
         {validSources.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 font-sans">
@@ -272,17 +440,55 @@ function SectionView({
         className="space-y-3.5"
         sectionId={section.id}
         toc={toc}
+        isEditing={canEdit}
+        onUpdateBlock={
+          canEdit && rootDocument && onChangeDocument
+            ? (idx, nextBlock) =>
+                onChangeDocument(
+                  updateBlockInSection(rootDocument, section.id, idx, () => nextBlock)
+                )
+            : undefined
+        }
+        onDeleteBlock={
+          canEdit && rootDocument && onChangeDocument
+            ? (idx) => onChangeDocument(deleteBlockInSection(rootDocument, section.id, idx))
+            : undefined
+        }
+        onMoveBlock={
+          canEdit && rootDocument && onChangeDocument
+            ? (idx, delta) =>
+                onChangeDocument(moveBlockInSection(rootDocument, section.id, idx, delta))
+            : undefined
+        }
+        onInsertBlockAfter={
+          canEdit && rootDocument && onChangeDocument
+            ? (idx) =>
+                onChangeDocument(
+                  insertBlockInSection(
+                    rootDocument,
+                    section.id,
+                    idx,
+                    createEditableParagraph('New paragraph...')
+                  )
+                )
+            : undefined
+        }
       />
       {section.subsections.length > 0 && (
         <div className="space-y-6 pt-2">
-          {section.subsections.map((sub) => (
+          {section.subsections.map((sub, subIdx) => (
             <SectionView
               key={sub.id}
               section={sub}
+              sectionIndex={subIdx}
+              siblingCount={section.subsections.length}
               assetUrls={assetUrls}
               isMultiConv={isMultiConv}
               includeSourceLinks={includeSourceLinks}
               toc={toc}
+              isEditing={canEdit}
+              rootDocument={rootDocument}
+              onChangeDocument={onChangeDocument}
               onNavigateToSource={onNavigateToSource}
             />
           ))}
@@ -299,6 +505,11 @@ function BlockSequenceView({
   className = 'space-y-2',
   sectionId,
   toc,
+  isEditing = false,
+  onUpdateBlock,
+  onDeleteBlock,
+  onMoveBlock,
+  onInsertBlockAfter,
 }: {
   blocks: BlockNode[];
   assetUrls: Record<string, string>;
@@ -306,6 +517,11 @@ function BlockSequenceView({
   className?: string;
   sectionId?: string;
   toc?: DocumentToc | null;
+  isEditing?: boolean;
+  onUpdateBlock?: (index: number, nextBlock: BlockNode) => void;
+  onDeleteBlock?: (index: number) => void;
+  onMoveBlock?: (index: number, delta: -1 | 1) => void;
+  onInsertBlockAfter?: (index: number) => void;
 }) {
   const grouped = useMemo(() => groupBlocksWithImageRuns(blocks), [blocks]);
 
@@ -313,6 +529,43 @@ function BlockSequenceView({
     <div className={className}>
       {grouped.map((item) => {
         if (item.kind === 'imageRun') {
+          if (isEditing && onUpdateBlock && onDeleteBlock && onMoveBlock) {
+            return (
+              <div key={`img-run-${item.startIndex}`} className="space-y-3">
+                {item.images.map((img, offset) => {
+                  const origIdx = item.startIndex + offset;
+                  return (
+                    <div
+                      key={`img-edit-${origIdx}`}
+                      className="rounded-md border border-slate-200 bg-white p-2.5 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-sans text-[11px] font-medium text-slate-500">
+                          Image {offset + 1}
+                        </span>
+                        <InlineEditActionBar
+                          label="image"
+                          disableUp={origIdx === 0}
+                          disableDown={origIdx >= blocks.length - 1}
+                          onMoveUp={() => onMoveBlock(origIdx, -1)}
+                          onMoveDown={() => onMoveBlock(origIdx, 1)}
+                          onAddBelow={onInsertBlockAfter ? () => onInsertBlockAfter(origIdx) : undefined}
+                          onDelete={() => onDeleteBlock(origIdx)}
+                        />
+                      </div>
+                      <BlockView
+                        block={img}
+                        assetUrls={assetUrls}
+                        isEditing
+                        onUpdate={(next) => onUpdateBlock(origIdx, next)}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          }
+
           return (
             <ImageRunView
               key={`img-run-${item.startIndex}`}
@@ -323,14 +576,43 @@ function BlockSequenceView({
           );
         }
 
+        const origIdx = item.originalIndex;
         const blockToc =
           sectionId && toc
-            ? toc.blockHeadingEntryMap.get(`${sectionId}::block-${item.originalIndex}`)
+            ? toc.blockHeadingEntryMap.get(`${sectionId}::block-${origIdx}`)
             : undefined;
+
+        if (isEditing && onUpdateBlock && onDeleteBlock && onMoveBlock) {
+          return (
+            <div
+              key={`blk-${origIdx}`}
+              id={blockToc ? `preview-${blockToc.id}` : undefined}
+              className="group relative rounded-md border border-transparent hover:border-slate-200 bg-white/80 hover:bg-white p-2 -mx-2 transition-colors scroll-mt-4"
+            >
+              <div className="flex justify-end mb-1 opacity-70 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                <InlineEditActionBar
+                  label={item.block.type}
+                  disableUp={origIdx === 0}
+                  disableDown={origIdx >= blocks.length - 1}
+                  onMoveUp={() => onMoveBlock(origIdx, -1)}
+                  onMoveDown={() => onMoveBlock(origIdx, 1)}
+                  onAddBelow={onInsertBlockAfter ? () => onInsertBlockAfter(origIdx) : undefined}
+                  onDelete={() => onDeleteBlock(origIdx)}
+                />
+              </div>
+              <BlockView
+                block={item.block}
+                assetUrls={assetUrls}
+                isEditing
+                onUpdate={(next) => onUpdateBlock(origIdx, next)}
+              />
+            </div>
+          );
+        }
 
         return (
           <div
-            key={`blk-${item.originalIndex}`}
+            key={`blk-${origIdx}`}
             id={blockToc ? `preview-${blockToc.id}` : undefined}
             className={blockToc ? 'scroll-mt-4' : undefined}
           >
@@ -446,27 +728,58 @@ function ImageRunView({
 function BlockView({
   block,
   assetUrls,
+  isEditing = false,
+  onUpdate,
 }: {
   block: BlockNode;
   assetUrls: Record<string, string>;
+  isEditing?: boolean;
+  onUpdate?: (nextBlock: BlockNode) => void;
 }) {
+  const canEdit = Boolean(isEditing && onUpdate);
+
   switch (block.type) {
     case 'heading': {
       const Tag = block.level <= 2 ? 'h2' : block.level === 3 ? 'h3' : 'h4';
       const dir = detectTextDirection(extractPreviewInlinesPlain(block.children));
-      return (
-        <Tag dir={dir} className="font-sans text-base font-semibold text-slate-900 pt-2">
+      const inner = (
+        <Tag dir={dir} className="font-sans text-base font-semibold text-slate-900 pt-1">
           <InlineSequence nodes={block.children} />
         </Tag>
       );
+      if (canEdit && onUpdate) {
+        return (
+          <EditableInlineText
+            nodes={block.children}
+            singleLine
+            className="font-sans text-sm font-semibold"
+            onSave={(nextChildren) => onUpdate({ ...block, children: nextChildren })}
+          >
+            {inner}
+          </EditableInlineText>
+        );
+      }
+      return inner;
     }
     case 'paragraph': {
       const dir = detectTextDirection(extractPreviewInlinesPlain(block.children));
-      return (
+      const inner = (
         <p dir={dir} className="text-[15px] leading-relaxed text-slate-800">
           <InlineSequence nodes={block.children} />
         </p>
       );
+      if (canEdit && onUpdate) {
+        return (
+          <EditableInlineText
+            nodes={block.children}
+            className="text-sm font-serif"
+            onSave={(nextChildren) => onUpdate({ ...block, children: nextChildren })}
+          >
+            {inner}
+          </EditableInlineText>
+        );
+      }
+      return inner;
     }
     case 'horizontalRule':
       return <hr className="border-slate-200 my-5" />;
@@ -482,6 +795,37 @@ function BlockView({
             assetUrls={assetUrls}
             availableWidth={600}
             className="space-y-2"
+            isEditing={canEdit}
+            onUpdateBlock={
+              canEdit && onUpdate
+                ? (idx, next) =>
+                    onUpdate({
+                      ...block,
+                      children: block.children.map((c, i) => (i === idx ? next : c)),
+                    })
+                : undefined
+            }
+            onDeleteBlock={
+              canEdit && onUpdate
+                ? (idx) =>
+                    onUpdate({
+                      ...block,
+                      children: block.children.filter((_, i) => i !== idx),
+                    })
+                : undefined
+            }
+            onMoveBlock={
+              canEdit && onUpdate
+                ? (idx, delta) => {
+                    const dest = idx + delta;
+                    if (dest < 0 || dest >= block.children.length) return;
+                    const nextChildren = [...block.children];
+                    const [moved] = nextChildren.splice(idx, 1);
+                    nextChildren.splice(dest, 0, moved);
+                    onUpdate({ ...block, children: nextChildren });
+                  }
+                : undefined
+            }
           />
         </blockquote>
       );
@@ -495,25 +839,96 @@ function BlockView({
         ? 'list-decimal ps-5 space-y-1.5 text-[15px] text-slate-800'
         : 'list-disc ps-5 space-y-1.5 text-[15px] text-slate-800';
       return (
-        <ListTag dir={listDir} start={block.ordered ? block.start : undefined} className={listClass}>
-          {block.items.map((item, idx) => (
-            <li
-              key={idx}
-              dir={detectTextDirection(extractPreviewBlocksPlain(item.blocks))}
-              className="space-y-1.5"
-            >
-              <BlockSequenceView
-                blocks={item.blocks}
-                assetUrls={assetUrls}
-                availableWidth={610}
+        <div className="space-y-1.5">
+          <ListTag dir={listDir} start={block.ordered ? block.start : undefined} className={listClass}>
+            {block.items.map((item, idx) => (
+              <li
+                key={idx}
+                dir={detectTextDirection(extractPreviewBlocksPlain(item.blocks))}
                 className="space-y-1.5"
-              />
-            </li>
-          ))}
-        </ListTag>
+              >
+                <BlockSequenceView
+                  blocks={item.blocks}
+                  assetUrls={assetUrls}
+                  availableWidth={610}
+                  className="space-y-1.5"
+                  isEditing={canEdit}
+                  onUpdateBlock={
+                    canEdit && onUpdate
+                      ? (bIdx, nextBlock) =>
+                          onUpdate({
+                            ...block,
+                            items: block.items.map((it, i) =>
+                              i === idx
+                                ? {
+                                    ...it,
+                                    blocks: it.blocks.map((b, bi) => (bi === bIdx ? nextBlock : b)),
+                                  }
+                                : it
+                            ),
+                          })
+                      : undefined
+                  }
+                  onDeleteBlock={
+                    canEdit && onUpdate
+                      ? (bIdx) => {
+                          const nextBlocks = item.blocks.filter((_, bi) => bi !== bIdx);
+                          const nextItems =
+                            nextBlocks.length > 0
+                              ? block.items.map((it, i) =>
+                                  i === idx ? { ...it, blocks: nextBlocks } : it
+                                )
+                              : block.items.filter((_, i) => i !== idx);
+                          onUpdate({ ...block, items: nextItems });
+                        }
+                      : undefined
+                  }
+                  onMoveBlock={
+                    canEdit && onUpdate
+                      ? (bIdx, delta) => {
+                          const dest = bIdx + delta;
+                          if (dest < 0 || dest >= item.blocks.length) return;
+                          const nextBlocks = [...item.blocks];
+                          const [moved] = nextBlocks.splice(bIdx, 1);
+                          nextBlocks.splice(dest, 0, moved);
+                          onUpdate({
+                            ...block,
+                            items: block.items.map((it, i) =>
+                              i === idx ? { ...it, blocks: nextBlocks } : it
+                            ),
+                          });
+                        }
+                      : undefined
+                  }
+                />
+              </li>
+            ))}
+          </ListTag>
+          {canEdit && onUpdate && (
+            <button
+              type="button"
+              onClick={() =>
+                onUpdate({
+                  ...block,
+                  items: [
+                    ...block.items,
+                    { blocks: [{ type: 'paragraph', children: parseEditableTextToInlines('New item...') }] },
+                  ],
+                })
+              }
+              className="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 font-sans text-[11px] font-medium text-slate-600 hover:text-teal-700 inline-flex items-center gap-1 transition-colors"
+            >
+              <Plus className="w-3 h-3" />
+              <span>Add item</span>
+            </button>
+          )}
+        </div>
       );
     }
     case 'codeBlock':
+      if (canEdit && onUpdate) {
+        return <EditableCodeBlockView block={block} onUpdate={onUpdate} />;
+      }
       return (
         <div className="rounded-md border border-slate-200 overflow-hidden font-sans">
           {block.language && (
@@ -528,6 +943,26 @@ function BlockView({
         </div>
       );
     case 'mathBlock':
+      if (canEdit && onUpdate) {
+        return (
+          <EditableInlineText
+            nodes={[{ type: 'text', value: block.latex }]}
+            className="font-mono text-xs"
+            placeholder="LaTeX expression..."
+            onSave={(nodes) =>
+              onUpdate({
+                ...block,
+                latex: extractPreviewInlinesPlain(nodes),
+                degraded: false,
+              })
+            }
+          >
+            <div className="px-4 py-3 rounded-md border border-slate-200 bg-slate-50 text-center overflow-x-auto">
+              <code className="font-mono text-xs whitespace-pre-wrap">{block.latex}</code>
+            </div>
+          </EditableInlineText>
+        );
+      }
       return (
         <div
           className={`px-4 py-3 rounded-md border text-center overflow-x-auto ${
@@ -545,6 +980,15 @@ function BlockView({
         </div>
       );
     case 'table':
+      if (canEdit && onUpdate) {
+        return (
+          <EditableTableView
+            table={block}
+            onUpdate={onUpdate}
+            renderInlines={(nodes) => <InlineSequence nodes={nodes} />}
+          />
+        );
+      }
       return <TableView table={block} />;
     case 'image': {
       if (block.status === 'unavailable' || !block.relativePath) {
@@ -579,10 +1023,18 @@ function BlockView({
               </div>
             )}
           </div>
-          {(block.caption || block.alt) && (
-            <figcaption className="font-sans text-xs text-slate-500">
-              {block.caption || block.alt} · <span className="font-mono">{block.relativePath}</span>
-            </figcaption>
+          {canEdit && onUpdate ? (
+            <EditableCaptionField
+              value={block.caption ?? block.alt ?? ''}
+              fallbackLabel="Add image caption..."
+              onSave={(nextCaption) => onUpdate({ ...block, caption: nextCaption || undefined })}
+            />
+          ) : (
+            (block.caption || block.alt) && (
+              <figcaption className="font-sans text-xs text-slate-500">
+                {block.caption || block.alt} · <span className="font-mono">{block.relativePath}</span>
+              </figcaption>
+            )
           )}
         </figure>
       );
@@ -617,8 +1069,16 @@ function BlockView({
               Diagram unavailable: {block.caption || block.diagramType}
             </div>
           )}
-          {block.caption && (
-            <figcaption className="font-sans text-xs text-slate-500">{block.caption}</figcaption>
+          {canEdit && onUpdate ? (
+            <EditableCaptionField
+              value={block.caption ?? ''}
+              fallbackLabel="Add diagram caption..."
+              onSave={(nextCaption) => onUpdate({ ...block, caption: nextCaption || undefined })}
+            />
+          ) : (
+            block.caption && (
+              <figcaption className="font-sans text-xs text-slate-500">{block.caption}</figcaption>
+            )
           )}
         </figure>
       );
@@ -635,16 +1095,63 @@ function BlockView({
         <aside
           className={`px-4 py-3.5 rounded-lg border border-l-4 space-y-2 ${variantStyles[block.variant] ?? variantStyles.card}`}
         >
-          {block.title && (
-            <div className="font-sans text-sm font-bold text-slate-950 leading-snug">
-              {block.title}
-            </div>
+          {canEdit && onUpdate ? (
+            <EditableInlineText
+              nodes={[{ type: 'text', value: block.title ?? '' }]}
+              singleLine
+              placeholder="Callout title..."
+              className="font-sans text-xs font-bold"
+              onSave={(nodes) =>
+                onUpdate({ ...block, title: extractPreviewInlinesPlain(nodes).trim() || undefined })
+              }
+            >
+              <div className="font-sans text-sm font-bold text-slate-950 leading-snug">
+                {block.title || <span className="italic text-slate-400 font-normal">Add callout title...</span>}
+              </div>
+            </EditableInlineText>
+          ) : (
+            block.title && (
+              <div className="font-sans text-sm font-bold text-slate-950 leading-snug">
+                {block.title}
+              </div>
+            )
           )}
           <BlockSequenceView
             blocks={block.children}
             assetUrls={assetUrls}
             availableWidth={590}
             className="space-y-2"
+            isEditing={canEdit}
+            onUpdateBlock={
+              canEdit && onUpdate
+                ? (idx, next) =>
+                    onUpdate({
+                      ...block,
+                      children: block.children.map((c, i) => (i === idx ? next : c)),
+                    })
+                : undefined
+            }
+            onDeleteBlock={
+              canEdit && onUpdate
+                ? (idx) =>
+                    onUpdate({
+                      ...block,
+                      children: block.children.filter((_, i) => i !== idx),
+                    })
+                : undefined
+            }
+            onMoveBlock={
+              canEdit && onUpdate
+                ? (idx, delta) => {
+                    const dest = idx + delta;
+                    if (dest < 0 || dest >= block.children.length) return;
+                    const nextChildren = [...block.children];
+                    const [moved] = nextChildren.splice(idx, 1);
+                    nextChildren.splice(dest, 0, moved);
+                    onUpdate({ ...block, children: nextChildren });
+                  }
+                : undefined
+            }
           />
         </aside>
       );

@@ -27,6 +27,7 @@ import type { OutputFormatId } from '../core/renderers/rendererInterface';
 import '../index.css';
 import { OutputInspector } from '../ui/OutputInspector';
 import { SidePanelWorkspace, type SidePanelTab } from '../ui/SidePanelWorkspace';
+import { useEditableDocument } from '../ui/useEditableDocument';
 import {
   base64ToUint8Array,
   type ConversationChangedNotification,
@@ -313,6 +314,36 @@ function ChromeSidePanelApp() {
   const mergedPreviewUrlsRef = useRef<Record<string, string>>({});
   const currentPreviewSignatureRef = useRef<string | null>(null);
   const mergedPreviewSignatureRef = useRef<string | null>(null);
+
+  const currentSourceKey = useMemo(
+    () => `current::${conversationId}::${selectedIds.join('|')}`,
+    [conversationId, selectedIds]
+  );
+
+  const collectionSourceKey = useMemo(
+    () => `collection::${collectionItems.map((item) => `${item.itemId}:${item.order}`).join('|')}`,
+    [collectionItems]
+  );
+
+  const currentEditor = useEditableDocument({
+    sourceKey: currentSourceKey,
+    baseResult: currentPreviewResult,
+    exportManager,
+    format,
+    includeSourceLinks,
+    includeTableOfContents,
+    defaultFilename: format === 'pdf' ? 'exportino-export.pdf' : 'exportino-export.zip',
+  });
+
+  const collectionEditor = useEditableDocument({
+    sourceKey: collectionSourceKey,
+    baseResult: mergedPreviewResult,
+    exportManager,
+    format,
+    includeSourceLinks,
+    includeTableOfContents,
+    defaultFilename: format === 'pdf' ? 'exportino-merged.pdf' : 'exportino-merged.zip',
+  });
 
   const currentExportSignature = useMemo(() => {
     const msgMap = new Map(messages.map((m) => [m.id, m]));
@@ -1056,8 +1087,10 @@ function ChromeSidePanelApp() {
     setError(null);
     setIsWorking(true);
     try {
-      let result =
-        currentPreviewResult && currentPreviewSignatureRef.current === currentExportSignature
+      const filename = format === 'pdf' ? 'exportino-export.pdf' : 'exportino-export.zip';
+      let result = currentEditor.hasEdits
+        ? await currentEditor.buildExportResult(filename)
+        : currentPreviewResult && currentPreviewSignatureRef.current === currentExportSignature
           ? currentPreviewResult
           : null;
 
@@ -1127,8 +1160,10 @@ function ChromeSidePanelApp() {
     setError(null);
     setIsWorking(true);
     try {
-      let merged =
-        mergedPreviewResult && mergedPreviewSignatureRef.current === mergedExportSignature
+      const filename = format === 'pdf' ? 'exportino-merged.pdf' : 'exportino-merged.zip';
+      let merged = collectionEditor.hasEdits
+        ? await collectionEditor.buildExportResult(filename)
+        : mergedPreviewResult && mergedPreviewSignatureRef.current === mergedExportSignature
           ? mergedPreviewResult
           : null;
 
@@ -1166,8 +1201,9 @@ function ChromeSidePanelApp() {
     }
   };
 
-  const activePreviewResult =
-    previewScope === 'collection' ? mergedPreviewResult : currentPreviewResult;
+  const activeEditor =
+    previewScope === 'collection' ? collectionEditor : currentEditor;
+  const activePreviewResult = activeEditor.effectiveResult;
   const activePreviewAssetUrls =
     previewScope === 'collection' ? mergedPreviewUrls : currentPreviewUrls;
 
@@ -1273,6 +1309,7 @@ function ChromeSidePanelApp() {
             previewAssetUrls={activePreviewAssetUrls}
             includeSourceLinks={includeSourceLinks}
             includeTableOfContents={includeTableOfContents}
+            editable={activeEditor}
             onNavigateToSource={(src) => void handleNavigateToSource(src)}
             fullBleed
           />

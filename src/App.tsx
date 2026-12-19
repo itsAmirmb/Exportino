@@ -19,6 +19,7 @@ import { ExtensionPackageView } from './ui/ExtensionPackageView';
 import { OutputInspector } from './ui/OutputInspector';
 import { SidePanelWorkspace, type SidePanelTab } from './ui/SidePanelWorkspace';
 import { TestSuiteView } from './ui/TestSuiteView';
+import { useEditableDocument } from './ui/useEditableDocument';
 
 type AppView = 'workbench' | 'tests' | 'architecture' | 'extension';
 type OutputScope = 'current' | 'collection';
@@ -212,11 +213,43 @@ export default function App() {
     exportManager,
   ]);
 
-  const activePipelineResult = outputScope === 'collection' ? mergedResult : currentResult;
+  const currentSourceKey = useMemo(
+    () => `current::${activeConversationId}::${customHtml ? 'custom' : activeFixtureId}::${selectedIds.join('|')}`,
+    [activeConversationId, activeFixtureId, customHtml, selectedIds]
+  );
 
-  // Manage preview ObjectURLs cleanly for whichever output scope is visible
+  const collectionSourceKey = useMemo(
+    () => `collection::${collectionItems.map((i) => `${i.itemId}:${i.order}`).join('|')}`,
+    [collectionItems]
+  );
+
+  const currentEditor = useEditableDocument({
+    sourceKey: currentSourceKey,
+    baseResult: currentResult,
+    exportManager,
+    format,
+    includeSourceLinks,
+    includeTableOfContents,
+    defaultFilename: format === 'pdf' ? 'exportino-export.pdf' : 'exportino-export.zip',
+  });
+
+  const collectionEditor = useEditableDocument({
+    sourceKey: collectionSourceKey,
+    baseResult: mergedResult,
+    exportManager,
+    format,
+    includeSourceLinks,
+    includeTableOfContents,
+    defaultFilename: format === 'pdf' ? 'exportino-merged.pdf' : 'exportino-merged.zip',
+  });
+
+  const activeEditor = outputScope === 'collection' ? collectionEditor : currentEditor;
+  const activePipelineResult = activeEditor.effectiveResult;
+  const activeAssetManager = activePipelineResult?.assetManager ?? null;
+
+  // Manage preview ObjectURLs cleanly without churning blob URLs during text edits
   useEffect(() => {
-    if (!activePipelineResult) {
+    if (!activeAssetManager) {
       setPreviewAssetUrls((prev) => {
         Object.values(prev).forEach((u) => URL.revokeObjectURL(u));
         return {};
@@ -224,12 +257,12 @@ export default function App() {
       return;
     }
 
-    const nextUrls = activePipelineResult.assetManager.createObjectUrlMap();
+    const nextUrls = activeAssetManager.createObjectUrlMap();
     setPreviewAssetUrls((prev) => {
       Object.values(prev).forEach((u) => URL.revokeObjectURL(u));
       return nextUrls;
     });
-  }, [activePipelineResult]);
+  }, [activeAssetManager]);
 
   useEffect(() => {
     return () => {
@@ -295,6 +328,23 @@ export default function App() {
   };
 
   const handleExportCurrent = async () => {
+    const filename = format === 'pdf' ? 'exportino-export.pdf' : 'exportino-export.zip';
+    if (currentEditor.hasEdits) {
+      setIsWorking(true);
+      try {
+        const edited = await currentEditor.buildExportResult(filename);
+        if (edited) {
+          exportManager.triggerBrowserDownload(
+            edited.packageResult.blob,
+            edited.packageResult.filename
+          );
+        }
+      } finally {
+        setIsWorking(false);
+      }
+      return;
+    }
+
     const container = sandboxRef.current;
     if (!container || selectedIds.length === 0) return;
     setIsWorking(true);
@@ -305,7 +355,7 @@ export default function App() {
         format,
         includeSourceLinks,
         includeTableOfContents,
-        zipFilename: format === 'pdf' ? 'exportino-export.pdf' : 'exportino-export.zip',
+        zipFilename: filename,
         conversationUrl: activeConversationUrl,
         onProgress: (ev) => setProgress(ev),
       });
@@ -321,13 +371,31 @@ export default function App() {
 
   const handleMergeAndExport = async () => {
     if (collectionItems.length === 0) return;
+    const filename = format === 'pdf' ? 'exportino-merged.pdf' : 'exportino-merged.zip';
+    if (collectionEditor.hasEdits) {
+      setIsWorking(true);
+      try {
+        const edited = await collectionEditor.buildExportResult(filename);
+        if (edited) {
+          setOutputScope('collection');
+          exportManager.triggerBrowserDownload(
+            edited.packageResult.blob,
+            edited.packageResult.filename
+          );
+        }
+      } finally {
+        setIsWorking(false);
+      }
+      return;
+    }
+
     setIsWorking(true);
     try {
       const result = await exportManager.runCollectionPipeline(collectionItems, collectionStore, {
         format,
         includeSourceLinks,
         includeTableOfContents,
-        zipFilename: format === 'pdf' ? 'exportino-merged.pdf' : 'exportino-merged.zip',
+        zipFilename: filename,
         onProgress: (ev) => setProgress(ev),
       });
       setMergedResult(result);
@@ -660,6 +728,7 @@ export default function App() {
                   previewAssetUrls={previewAssetUrls}
                   includeSourceLinks={includeSourceLinks}
                   includeTableOfContents={includeTableOfContents}
+                  editable={activeEditor}
                   onNavigateToSource={handleNavigateToSource}
                 />
               </div>
