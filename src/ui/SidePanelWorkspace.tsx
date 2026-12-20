@@ -296,16 +296,11 @@ export function SidePanelWorkspace({
     tab === 'collection'
   );
 
-  const canResetCurrentList = Boolean(onResetCurrentList || onRefresh);
   const handleResetCurrentList = () => {
-    if (isRefreshing) return;
+    if (!onResetCurrentList || isRefreshing) return;
     setExpandedId(null);
     currentListScroll.resetScroll();
-    if (onResetCurrentList) {
-      void onResetCurrentList();
-    } else if (onRefresh) {
-      onRefresh();
-    }
+    void onResetCurrentList();
   };
 
   const toggleMessage = (id: string) => {
@@ -473,19 +468,16 @@ export function SidePanelWorkspace({
               </button>
             </div>
 
-            {canResetCurrentList && (
+            {onResetCurrentList && (
               <button
                 type="button"
                 onClick={handleResetCurrentList}
                 disabled={isRefreshing}
-                aria-busy={isRefreshing}
-                title="Reset and rescan blocks from the current page (saved collection stays intact)"
+                title="Reset cached block list for the current page (saved collection stays intact)"
                 className="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300 text-[11px] font-medium text-slate-700 disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-teal-700"
               >
-                <RotateCcw
-                  className={`w-3 h-3 shrink-0 ${isRefreshing ? 'animate-spin [animation-direction:reverse] text-teal-700' : 'text-slate-500'}`}
-                />
-                <span>{isRefreshing ? 'Resetting…' : 'Reset'}</span>
+                <RotateCcw className="w-3 h-3 shrink-0 text-slate-500" />
+                <span>Reset</span>
               </button>
             )}
           </div>
@@ -498,19 +490,19 @@ export function SidePanelWorkspace({
           >
             {messages.length === 0 ? (
               <div className="p-6 text-center space-y-2.5 text-xs text-slate-500">
-                <p>No messages detected in the active conversation.</p>
-                {canResetCurrentList && (
+                <p>No messages in the current block list.</p>
+                {onRefresh && (
                   <button
                     type="button"
-                    onClick={handleResetCurrentList}
+                    onClick={onRefresh}
                     disabled={isRefreshing}
                     aria-busy={isRefreshing}
                     className="px-3 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 disabled:opacity-60 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-teal-700"
                   >
-                    <RotateCcw
-                      className={`w-3.5 h-3.5 shrink-0 ${isRefreshing ? 'animate-spin [animation-direction:reverse] text-teal-700' : ''}`}
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 shrink-0 ${isRefreshing ? 'animate-spin text-teal-700' : ''}`}
                     />
-                    <span>{isRefreshing ? 'Resetting…' : 'Reset & Rescan Page'}</span>
+                    <span>{isRefreshing ? 'Rescanning…' : 'Rescan Page'}</span>
                   </button>
                 )}
               </div>

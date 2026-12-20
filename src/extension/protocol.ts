@@ -38,7 +38,8 @@ export interface SerializedCollectionEntry {
 }
 
 export type ExtensionRequest =
-  | { type: 'SCAN_CONVERSATION'; forceHydrate?: boolean; resetCache?: boolean }
+  | { type: 'SCAN_CONVERSATION'; forceHydrate?: boolean }
+  | { type: 'RESET_CACHE' }
   | {
       type: 'EXTRACT_AND_ORGANIZE';
       selectedMessageIds: string[];
@@ -75,6 +76,11 @@ export interface ScanConversationResponse {
   isTransitioning?: boolean;
   snapshotSeq?: number;
   runtimeInstanceId?: string;
+}
+
+export interface ResetCacheResponse {
+  ok: true;
+  cleared: true;
 }
 
 export interface ExtractAndOrganizeResponse {
@@ -126,6 +132,7 @@ export interface ExtensionErrorResponse {
 
 export type ExtensionResponse =
   | ScanConversationResponse
+  | ResetCacheResponse
   | ExtractAndOrganizeResponse
   | ExtractForCollectionResponse
   | FetchAssetBytesResponse

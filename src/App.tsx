@@ -60,7 +60,6 @@ export default function App() {
   const [mergedResult, setMergedResult] = useState<PipelineRunResult | null>(null);
   const [previewAssetUrls, setPreviewAssetUrls] = useState<Record<string, string>>({});
   const [isWorking, setIsWorking] = useState(false);
-  const [isRefreshing, setIsRefreshing] = useState(false);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
 
   const sandboxRef = useRef<HTMLDivElement | null>(null);
@@ -457,21 +456,14 @@ export default function App() {
   };
 
   const handleResetCurrentList = useCallback(() => {
-    setIsRefreshing(true);
+    setDetectedMessages([]);
+    setSelectedIds([]);
     setHighlightedMsgId(null);
     setProgress(null);
     setCurrentResult(null);
     currentEditor.resetEdits();
-    window.requestAnimationFrame(() => {
-      const count = scanSandboxDom(false);
-      setStatusNotice(
-        count > 0
-          ? `Block list reset — found ${count} ${count === 1 ? 'message' : 'messages'}.`
-          : 'Block list reset — no messages detected.'
-      );
-      setIsRefreshing(false);
-    });
-  }, [currentEditor, scanSandboxDom]);
+    setStatusNotice('Cache reset.');
+  }, [currentEditor]);
 
   const handleOpenFixtureFromTests = (fixtureId: string) => {
     const exists = CONVERSATION_FIXTURES.some((f) => f.id === fixtureId);
@@ -661,7 +653,10 @@ export default function App() {
                     }}
                     onExportCurrent={handleExportCurrent}
                     onMergeAndExport={handleMergeAndExport}
-                    onRefresh={() => scanSandboxDom(true)}
+                    onRefresh={() => {
+                      setStatusNotice(null);
+                      scanSandboxDom(true);
+                    }}
                     onResetCurrentList={handleResetCurrentList}
                     onFocusMessage={handleFocusMessage}
                     onNavigateToSource={handleNavigateToSource}
@@ -683,7 +678,6 @@ export default function App() {
                     diagnostics={activePipelineResult?.document.diagnostics ?? []}
                     statusNotice={statusNotice}
                     isWorking={isWorking}
-                    isRefreshing={isRefreshing}
                   />
                 </div>
               </section>

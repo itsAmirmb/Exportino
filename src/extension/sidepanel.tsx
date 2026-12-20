@@ -309,6 +309,7 @@ function ChromeSidePanelApp() {
   const scanGenerationRef = useRef<number>(0);
   const collectionLoadGenRef = useRef<number>(0);
   const isForceHydratingRef = useRef<boolean>(false);
+  const isManuallyResetRef = useRef<boolean>(false);
   const previewGenerationRef = useRef<number>(0);
   const currentPreviewUrlsRef = useRef<Record<string, string>>({});
   const mergedPreviewUrlsRef = useRef<Record<string, string>>({});
@@ -506,11 +507,7 @@ function ChromeSidePanelApp() {
   );
 
   const performSingleScan = useCallback(
-    async (
-      generation: number,
-      forceHydrate = false,
-      resetCache = false
-    ): Promise<number | null> => {
+    async (generation: number, forceHydrate = false): Promise<number | null> => {
       try {
         const tab = await getActiveBrowserTab();
         if (generation !== scanGenerationRef.current) return null;
@@ -538,7 +535,6 @@ function ChromeSidePanelApp() {
         const res = await sendMessageWithAutoInject(tab, {
           type: 'SCAN_CONVERSATION',
           forceHydrate,
-          resetCache,
         });
         if (generation !== scanGenerationRef.current) return null;
 
@@ -586,15 +582,11 @@ function ChromeSidePanelApp() {
   );
 
   const scanActiveTab = useCallback(
-    async (
-      allowHydrationRetry = true,
-      forceHydrate = false,
-      resetCache = false
-    ): Promise<number | null> => {
+    async (allowHydrationRetry = true, forceHydrate = false): Promise<number | null> => {
       clearPendingRetries();
       const generation = ++scanGenerationRef.current;
 
-      const count = await performSingleScan(generation, forceHydrate, resetCache);
+      const count = await performSingleScan(generation, forceHydrate);
 
       // ChatGPT SPA hydrates conversation turns asynchronously after tab/URL updates.
       // Schedule non-self-cancelling progressive retries until messages mount.
@@ -602,7 +594,7 @@ function ChromeSidePanelApp() {
         retryTimersRef.current = HYDRATION_RETRY_DELAYS_MS.map((delay) =>
           window.setTimeout(() => {
             if (generation === scanGenerationRef.current) {
-              void performSingleScan(generation, false, false);
+              void performSingleScan(generation, false);
             }
           }, delay)
         );
@@ -615,12 +607,13 @@ function ChromeSidePanelApp() {
 
   const handleRefresh = useCallback(async () => {
     if (isForceHydratingRef.current) return;
+    isManuallyResetRef.current = false;
     isForceHydratingRef.current = true;
     setIsRefreshing(true);
     setError(null);
     setStatusNotice('Rescanning & auto-scrolling conversation…');
     try {
-      const count = await scanActiveTab(true, true, false);
+      const count = await scanActiveTab(true, true);
       if (count !== null && count > 0) {
         setStatusNotice(`Detected ${count} ${count === 1 ? 'message' : 'messages'} in active chat.`);
       } else if (count === 0) {
@@ -635,35 +628,31 @@ function ChromeSidePanelApp() {
   }, [scanActiveTab]);
 
   const handleResetCurrentList = useCallback(async () => {
-    if (isForceHydratingRef.current) return;
-    isForceHydratingRef.current = true;
-    setIsRefreshing(true);
-    setError(null);
-    setStatusNotice('Resetting & rescanning current page…');
+    clearPendingRetries();
+    scanGenerationRef.current += 1;
     previewGenerationRef.current += 1;
     lastAppliedSeqRef.current = 0;
+    isManuallyResetRef.current = true;
+    setError(null);
+    setMessages([]);
     setSelectedIds([]);
     setCurrentPreviewResult(null);
     currentPreviewSignatureRef.current = null;
     replaceCurrentPreviewUrls({});
     currentEditor.resetEdits();
     setDiagnostics([]);
+
     try {
-      const count = await scanActiveTab(true, true, true);
-      if (count !== null && count > 0) {
-        setStatusNotice(
-          `Block list reset — found ${count} ${count === 1 ? 'message' : 'messages'}.`
-        );
-      } else if (count === 0) {
-        setStatusNotice('Block list reset — no messages detected on this page.');
-      } else {
-        setStatusNotice(null);
+      const tab = await getActiveBrowserTab();
+      if (tab?.id && (!tab.url || CHATGPT_URL_PATTERN.test(tab.url))) {
+        await sendToTopFrame(tab.id, { type: 'RESET_CACHE' });
       }
-    } finally {
-      isForceHydratingRef.current = false;
-      setIsRefreshing(false);
+    } catch {
+      // Local panel cache is already cleared even if the tab is unreachable
     }
-  }, [currentEditor, replaceCurrentPreviewUrls, scanActiveTab]);
+
+    setStatusNotice('Cache reset.');
+  }, [clearPendingRetries, currentEditor, replaceCurrentPreviewUrls]);
 
   const handleFocusMessage = useCallback(
     async (messageId: string) => {
@@ -767,6 +756,7 @@ function ChromeSidePanelApp() {
       if (panelWindowIdRef.current !== null && activeInfo.windowId !== panelWindowIdRef.current) {
         return;
       }
+      isManuallyResetRef.current = false;
       activeTabIdRef.current = activeInfo.tabId;
       lastRouteRef.current = null;
       lastAppliedSeqRef.current = 0;
@@ -788,6 +778,7 @@ function ChromeSidePanelApp() {
       activeTabIdRef.current = tabId;
 
       if (changeInfo.url) {
+        isManuallyResetRef.current = false;
         const nextRoute = getNormalizedRoute(changeInfo.url);
         const prevRoute = lastRouteRef.current;
         if (nextRoute && prevRoute && nextRoute !== prevRoute) {
@@ -809,8 +800,8 @@ function ChromeSidePanelApp() {
         return;
       }
       if (changeInfo.status === 'complete' || changeInfo.title) {
-        // Do not abort an active Refresh + auto-scroll hydration sweep due to status/title chatter
-        if (isForceHydratingRef.current) return;
+        // Do not abort an active Refresh + auto-scroll hydration sweep or override an explicit cache reset
+        if (isForceHydratingRef.current || isManuallyResetRef.current) return;
         void scanActiveTab(true);
       }
     };
@@ -818,12 +809,16 @@ function ChromeSidePanelApp() {
     const handleWindowFocusChanged = (windowId: number) => {
       if (windowId === chrome.windows.WINDOW_ID_NONE) return;
       if (panelWindowIdRef.current !== null && windowId !== panelWindowIdRef.current) return;
-      if (isForceHydratingRef.current) return;
+      if (isForceHydratingRef.current || isManuallyResetRef.current) return;
       void scanActiveTab(true);
     };
 
     const handleVisibilityOrFocus = () => {
-      if (document.visibilityState === 'visible' && !isForceHydratingRef.current) {
+      if (
+        document.visibilityState === 'visible' &&
+        !isForceHydratingRef.current &&
+        !isManuallyResetRef.current
+      ) {
         void scanActiveTab(true);
       }
     };
@@ -834,6 +829,7 @@ function ChromeSidePanelApp() {
     ) => {
       const maybeNotif = message as Partial<ConversationChangedNotification> | null;
       if (maybeNotif?.type !== 'CONVERSATION_CHANGED') return;
+      if (isManuallyResetRef.current) return;
       if (
         panelWindowIdRef.current !== null &&
         sender.tab?.windowId !== undefined &&
@@ -914,7 +910,13 @@ function ChromeSidePanelApp() {
   useEffect(() => {
     if (messages.length > 0 && !error) return;
     const timer = window.setInterval(() => {
-      if (document.visibilityState !== 'visible' || isForceHydratingRef.current) return;
+      if (
+        document.visibilityState !== 'visible' ||
+        isForceHydratingRef.current ||
+        isManuallyResetRef.current
+      ) {
+        return;
+      }
       void scanActiveTab(false);
     }, 2500);
     return () => window.clearInterval(timer);

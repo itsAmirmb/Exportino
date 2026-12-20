@@ -572,26 +572,37 @@ function initExportinoContentScript(): void {
         return true;
       }
 
+      if (request.type === 'RESET_CACHE') {
+        try {
+          clearTransitionTimers();
+          if (debounceTimer !== null) {
+            window.clearTimeout(debounceTimer);
+            debounceTimer = null;
+          }
+          if (maxWaitTimer !== null) {
+            window.clearTimeout(maxWaitTimer);
+            maxWaitTimer = null;
+          }
+          staleGuard = null;
+          hydrator.clearCache();
+          lastSnapshotSignature = '';
+          lastQuickDomProbe = computeQuickDomProbe();
+          sendResponse({ ok: true, cleared: true });
+        } catch (err) {
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return false;
+      }
+
       if (request.type === 'SCAN_CONVERSATION') {
         if (request.forceHydrate) {
           (async () => {
             try {
               handleRouteChangeIfNeeded();
               staleGuard = null;
-              if (request.resetCache) {
-                clearTransitionTimers();
-                if (debounceTimer !== null) {
-                  window.clearTimeout(debounceTimer);
-                  debounceTimer = null;
-                }
-                if (maxWaitTimer !== null) {
-                  window.clearTimeout(maxWaitTimer);
-                  maxWaitTimer = null;
-                }
-                hydrator.clearCache();
-                lastSnapshotSignature = '';
-                lastQuickDomProbe = '';
-              }
               const meta = getConversationMeta();
               await hydrator.hydrateFullConversation(document, meta.conversationKey, {
                 force: true,
