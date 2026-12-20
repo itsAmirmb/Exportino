@@ -1,6 +1,7 @@
 import type { DiagnosticsCollector } from '../model/diagnostics';
 import type { ImageBlockNode, ImageOrigin, MessageRole } from '../model/documentModel';
 import type { AssetManager } from '../packaging/assetManager';
+import { normalizeSvgForLightTheme, parseSvgDimensions } from '../utils/svgNormalizer';
 
 export class ImageExtractor {
   public async extract(
@@ -41,14 +42,28 @@ export class ImageExtractor {
 
     let lastErr: unknown = null;
 
+    const isSvgHint =
+      (imgEl.getAttribute('data-d-component') ?? '').toLowerCase() === 'svg' ||
+      primarySrc.toLowerCase().startsWith('data:image/svg+xml');
+
     for (const candidateUrl of candidateUrls) {
       try {
-        const { bytes, mimeType } = await assetManager.fetchBinary(candidateUrl);
-        if (bytes.byteLength === 0) {
+        const { bytes: rawBytes, mimeType } = await assetManager.fetchBinary(candidateUrl);
+        if (rawBytes.byteLength === 0) {
           throw new Error('Fetched image payload was empty (0 bytes)');
         }
-        if (this.looksLikeHtmlPayload(bytes, mimeType)) {
+        if (this.looksLikeHtmlPayload(rawBytes, mimeType)) {
           throw new Error('Remote host returned HTML page instead of image bytes');
+        }
+
+        const isSvgPayload = this.looksLikeSvgPayload(rawBytes, mimeType, candidateUrl);
+        let bytes = rawBytes;
+        let svgDims: { width: number; height: number } | null = null;
+        if (isSvgPayload) {
+          const decodedSvg = new TextDecoder('utf-8', { fatal: false }).decode(rawBytes);
+          const normalizedSvg = normalizeSvgForLightTheme(decodedSvg);
+          svgDims = parseSvgDimensions(normalizedSvg);
+          bytes = new TextEncoder().encode(normalizedSvg);
         }
 
         const prefix =
@@ -57,9 +72,10 @@ export class ImageExtractor {
         const stored = await assetManager.registerBytes({
           category: 'images',
           bytes,
-          declaredMime: mimeType,
+          declaredMime: isSvgPayload ? 'image/svg+xml' : mimeType,
           hintUrl: candidateUrl,
           preferredPrefix: prefix,
+          forceExt: isSvgPayload ? 'svg' : undefined,
           description: alt,
         });
 
@@ -71,10 +87,11 @@ export class ImageExtractor {
           caption,
           origin,
           originalUrl: candidateUrl.startsWith('data:') ? undefined : candidateUrl,
-          width: imgEl.naturalWidth || imgEl.width || undefined,
-          height: imgEl.naturalHeight || imgEl.height || undefined,
+          width: svgDims?.width || imgEl.naturalWidth || imgEl.width || undefined,
+          height: svgDims?.height || imgEl.naturalHeight || imgEl.height || undefined,
           displayWidth,
           displayHeight,
+          isSvg: isSvgPayload || isSvgHint || undefined,
           status: 'preserved',
         };
       } catch (err) {
@@ -211,6 +228,17 @@ export class ImageExtractor {
       .trimStart()
       .toLowerCase();
     return mime === 'text/html' || head.startsWith('<!doctype html') || head.startsWith('<html');
+  }
+
+  private looksLikeSvgPayload(bytes: Uint8Array, mimeType?: string, url?: string): boolean {
+    const mime = mimeType?.split(';')[0]?.trim().toLowerCase() ?? '';
+    if (mime === 'image/svg+xml') return true;
+    if (url?.toLowerCase().startsWith('data:image/svg+xml')) return true;
+    const head = new TextDecoder('utf-8', { fatal: false })
+      .decode(bytes.slice(0, 256))
+      .trimStart()
+      .toLowerCase();
+    return head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'));
   }
 
   private inferOrigin(imgEl: HTMLImageElement, role: MessageRole, src: string): ImageOrigin {

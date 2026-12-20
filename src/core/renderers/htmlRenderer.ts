@@ -388,11 +388,25 @@ export class HtmlDocumentRenderer implements DocumentRenderer {
     .visual-box > p:last-child,
     .visual-box > .visual-grid:last-child,
     .visual-box > .visual-row:last-child { margin-bottom: 0; }
+    .visual-box-swatch {
+      display: inline-block;
+      padding: 0;
+      margin: 0;
+      flex-shrink: 0;
+    }
+    .visual-box img {
+      max-width: 100%;
+      height: auto;
+      display: block;
+      margin: 0.35rem auto;
+      border: none;
+      border-radius: 0;
+    }
     .visual-row {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 0.5rem;
+      gap: 0.45rem 0.65rem;
       margin: 0.35rem 0;
     }
     .visual-row-between { justify-content: space-between; }
@@ -1000,6 +1014,19 @@ ${bodyParts.join('\n')}
         return `<figure class="${figureClasses}" dir="${figDir}">${titleHtml}<div class="${trackClasses}">${itemsHtml}</div></figure>`;
       }
       case 'visualBox': {
+        if (
+          block.children.length === 0 &&
+          !block.title &&
+          !block.badge &&
+          !block.icon &&
+          block.widthPx &&
+          block.heightPx &&
+          block.fillColorRgb
+        ) {
+          const [r, g, b] = block.fillColorRgb;
+          const radius = block.borderRadiusPx !== undefined ? `${block.borderRadiusPx}px` : '2px';
+          return `<span class="visual-box-swatch" aria-hidden="true" style="width:${block.widthPx}px;height:${block.heightPx}px;border-radius:${radius};background-color:rgb(${r}, ${g}, ${b});"></span>`;
+        }
         const boxClasses = ['visual-box'];
         if (block.surface === 'tinted') boxClasses.push('visual-box-tinted');
         else if (block.surface === 'card') boxClasses.push('visual-box-card');

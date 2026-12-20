@@ -20,6 +20,7 @@ import type {
 } from '../model/documentModel';
 import { isSafeHttpUrl } from '../navigation/sourceLinks';
 import type { AssetManager, StoredAsset } from '../packaging/assetManager';
+import { normalizeSvgForLightTheme, parseSvgDimensions } from '../utils/svgNormalizer';
 import {
   detectDocumentDirection,
   detectTextDirection,
@@ -141,6 +142,7 @@ export interface PreparedPdfImage {
   format: 'PNG' | 'JPEG';
   width: number;
   height: number;
+  isSvg?: boolean;
   links?: CanvasLinkHitbox[];
 }
 
@@ -184,6 +186,7 @@ interface MediaLayoutOptions {
   displayWidth?: number;
   displayHeight?: number;
   align?: 'left' | 'right' | 'center';
+  insideBox?: boolean;
 }
 
 // Fast-path check for pure printable ASCII (covers the majority of English text in O(1))
@@ -725,6 +728,57 @@ async function optimizeRasterToJpeg(
   }
 }
 
+/**
+ * Rasterizes vector SVGs onto a crisp white background as lossless supersampled PNG after
+ * normalizing dark-mode baked foreground colors and `width="100%"` / `viewBox` dimensions.
+ */
+async function renderSvgToCrispPng(
+  bytes: Uint8Array,
+  maxDimPx: number
+): Promise<PreparedPdfImage | null> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
+
+  const rawSvg = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  const normalizedSvg = normalizeSvgForLightTheme(rawSvg);
+  const vbDims = parseSvgDimensions(normalizedSvg);
+  const srcUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalizedSvg)}`;
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('SVG load failed'));
+      el.src = srcUrl;
+    });
+
+    const natW = vbDims?.width || img.naturalWidth || img.width || 640;
+    const natH = vbDims?.height || img.naturalHeight || img.height || 360;
+    const maxEdge = Math.max(natW, natH, 1);
+    const scale = Math.max(1, Math.min(4, maxDimPx / maxEdge));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(natW * scale));
+    canvas.height = Math.max(1, Math.round(natH * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+    return {
+      dataUrl: canvas.toDataURL('image/png'),
+      format: 'PNG',
+      width: natW,
+      height: natH,
+      isSvg: true,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function prepareSingleAsset(stored: StoredAsset): Promise<[string, PreparedPdfImage] | null> {
   const mime = stored.metadata.mimeType.toLowerCase();
   const rel = stored.metadata.relativePath;
@@ -787,7 +841,20 @@ async function prepareSingleAsset(stored: StoredAsset): Promise<[string, Prepare
     ];
   }
 
-  if (mime.includes('svg') || mime.includes('webp') || mime.includes('gif')) {
+  if (mime.includes('svg')) {
+    const crispPng = await renderSvgToCrispPng(stored.bytes, Math.max(maxDimPx, 1440));
+    if (crispPng) {
+      return [rel, crispPng];
+    }
+    const rawSvg = new TextDecoder('utf-8', { fatal: false }).decode(stored.bytes);
+    const normalizedBytes = new TextEncoder().encode(normalizeSvgForLightTheme(rawSvg));
+    const rasterized = await optimizeRasterToJpeg(normalizedBytes, mime, { maxDimPx, quality });
+    if (rasterized) {
+      return [rel, { ...rasterized, isSvg: true }];
+    }
+  }
+
+  if (mime.includes('webp') || mime.includes('gif')) {
     const rasterized = await optimizeRasterToJpeg(stored.bytes, mime, { maxDimPx, quality });
     if (rasterized) {
       return [rel, rasterized];
@@ -1221,7 +1288,7 @@ function collectSegmentLinkHints(segments: InlineSegment[]): Array<{ text: strin
  * so regular photos/screenshots stay compact alongside text while diagrams remain legible.
  */
 export function computePdfMediaDimensions(
-  prepared: { width: number; height: number },
+  prepared: { width: number; height: number; isSvg?: boolean },
   availableWidth: number,
   opts: MediaLayoutOptions
 ): { drawW: number; drawH: number } {
@@ -1229,16 +1296,20 @@ export function computePdfMediaDimensions(
   const natH = Math.max(1, prepared.height);
   const aspect = natW / natH;
 
-  const isDiagramOrChart = opts.kind === 'diagram' || opts.kind === 'chart';
+  const isVectorDiagram = Boolean(prepared.isSvg && Math.max(natW, natH) >= 80);
+  const isDiagramOrChart = opts.kind === 'diagram' || opts.kind === 'chart' || isVectorDiagram;
   const maxW = isDiagramOrChart
-    ? Math.min(availableWidth * 0.92, 445)
+    ? Math.min(availableWidth * (opts.insideBox ? 0.98 : 0.92), 445)
     : aspect >= 1.85
       ? Math.min(availableWidth * 0.94, 460)
       : Math.min(availableWidth * 0.72, 340);
-  const maxH = isDiagramOrChart ? 255 : 225;
+  const maxH = isDiagramOrChart ? 260 : 225;
 
   let desiredW: number;
-  if (opts.displayWidth && opts.displayWidth >= 24) {
+  if (isVectorDiagram) {
+    // Vector SVGs stay razor-sharp at larger widths; scale up gently so small SVG labels (9–11px) stay legible
+    desiredW = Math.min(maxW, Math.max(natW * 0.92, Math.min(availableWidth * (opts.insideBox ? 0.96 : 0.88), 430)));
+  } else if (opts.displayWidth && opts.displayWidth >= 24) {
     desiredW = opts.displayWidth * 0.66;
   } else if (!isDiagramOrChart && Math.max(natW, natH) >= 768) {
     desiredW = natW * 0.36;
@@ -1246,7 +1317,9 @@ export function computePdfMediaDimensions(
     desiredW = natW * (isDiagramOrChart ? 0.72 : 0.66);
   }
 
-  desiredW = Math.min(desiredW, natW * 0.75, maxW);
+  desiredW = isVectorDiagram
+    ? Math.min(desiredW, maxW)
+    : Math.min(desiredW, natW * 0.75, maxW);
   let drawW = Math.max(36, desiredW);
   let drawH = drawW / aspect;
 
@@ -2515,35 +2588,46 @@ class PdfLayoutContext {
       }
       case 'list': {
         const start = block.start ?? 1;
+        const listFontSize = opts?.compact ? 9.1 : 10;
+        const listLineH = opts?.compact ? 13.2 : 14.8;
+        const itemGap = opts?.compact ? 2 : 3;
         for (let idx = 0; idx < block.items.length; idx++) {
           const item = block.items[idx];
           const itemPlain = extractBlockPlainText(item.blocks);
           const isRtlItem = this.resolveBlockDirection(itemPlain) === 'rtl';
           const marker = block.ordered ? `${start + idx}.` : '-';
-          this.ensureSpace(16);
+          this.ensureSpace(listLineH + 2);
           const markerW = block.ordered ? 18 : 12;
-          this.applyTextStyle('helvetica', 'bold', 9.5, COLORS.accent);
+          this.applyTextStyle('helvetica', 'bold', opts?.compact ? 8.8 : 9.5, COLORS.accent);
 
           if (isRtlItem) {
-            this.pdf.text(marker, x + width - 2, this.y + 10.5, { align: 'right' });
+            this.pdf.text(marker, x + width - 2, this.y + listFontSize + 0.5, { align: 'right' });
           } else {
-            this.pdf.text(marker, x + 2, this.y + 10.5);
+            this.pdf.text(marker, x + 2, this.y + listFontSize + 0.5);
           }
 
           const contentX = isRtlItem ? x : x + markerW;
           const contentW = Math.max(40, width - markerW);
 
           if (item.blocks.length > 0 && item.blocks[0].type === 'paragraph') {
-            this.renderRichInlines(item.blocks[0].children, contentX, contentW, 10, 14.8, COLORS.body);
-            this.y += 3;
+            this.renderRichInlines(
+              item.blocks[0].children,
+              contentX,
+              contentW,
+              listFontSize,
+              listLineH,
+              COLORS.body,
+              opts?.bgColorCss ?? '#ffffff'
+            );
+            this.y += itemGap;
             if (item.blocks.length > 1) {
-              this.renderBlockSequence(item.blocks.slice(1), contentX, contentW);
+              this.renderBlockSequence(item.blocks.slice(1), contentX, contentW, undefined, opts);
             }
           } else {
-            this.renderBlockSequence(item.blocks, contentX, contentW);
+            this.renderBlockSequence(item.blocks, contentX, contentW, undefined, opts);
           }
         }
-        this.y += 5;
+        this.y += opts?.compact ? 2 : 5;
         return;
       }
       case 'codeBlock': {
@@ -2559,6 +2643,10 @@ class PdfLayoutContext {
         return;
       }
       case 'image': {
+        const prepared = block.relativePath ? this.images.get(block.relativePath) : undefined;
+        const isVectorImg = Boolean(
+          block.isSvg || (prepared?.isSvg && Math.max(prepared.width, prepared.height) >= 80)
+        );
         this.renderEmbeddedMedia(
           block.relativePath,
           block.caption && block.caption !== block.alt ? block.caption : undefined,
@@ -2568,10 +2656,11 @@ class PdfLayoutContext {
           x,
           width,
           {
-            kind: 'image',
+            kind: isVectorImg ? 'diagram' : 'image',
             displayWidth: block.displayWidth,
             displayHeight: block.displayHeight,
-            align: this.docDirection === 'rtl' ? 'right' : 'left',
+            align: isVectorImg ? 'center' : opts?.alignOverride ?? (this.docDirection === 'rtl' ? 'right' : 'left'),
+            insideBox: opts?.compact,
           }
         );
         return;
@@ -3428,14 +3517,17 @@ class PdfLayoutContext {
     const isRtl = this.resolveBlockDirection(sample) === 'rtl';
 
     // Keep compact callouts intact on one page instead of splitting them awkwardly near the footer
-    const estTextH = this.measurePlainOrUnicodeHeight(sample, Math.max(40, width - 24), 10, 15, false);
-    const estBoxH = Math.min(180, estTextH + (title ? 26 : 16) + 20);
-    this.ensureSpace(Math.max(48, estBoxH));
+    const innerW = width - 24;
+    const estChildrenH = this.measureBlockSequenceHeight(children, Math.max(40, innerW), false);
+    const estTitleH = title
+      ? this.measurePlainOrUnicodeHeight(title, Math.max(40, innerW), 10, 14, true) + 2
+      : 0;
+    const estBoxH = estTitleH + estChildrenH + 20;
+    this.ensureSpace(Math.min(MAX_Y - MARGIN_TOP - 4, Math.max(48, estBoxH)));
 
     const startPage = this.getCurrentPage();
     const startY = this.y;
     const innerX = isRtl ? x + 10 : x + 14;
-    const innerW = width - 24;
 
     this.y += 10;
     if (title) {
@@ -4057,10 +4149,12 @@ class PdfLayoutContext {
       relativePath,
       prepared.format === 'PNG' ? 'MEDIUM' : 'FAST'
     );
-    this.pdf.setDrawColor(...COLORS.border);
-    this.pdf.setLineWidth(0.5);
-    this.pdf.rect(drawX, this.y, drawW, drawH, 'S');
-    this.y += drawH + 5;
+    if (!mediaOpts.insideBox) {
+      this.pdf.setDrawColor(...COLORS.border);
+      this.pdf.setLineWidth(0.5);
+      this.pdf.rect(drawX, this.y, drawW, drawH, 'S');
+    }
+    this.y += drawH + (mediaOpts.insideBox ? 4 : 5);
 
     if (caption) {
       const capX =
@@ -4078,7 +4172,7 @@ class PdfLayoutContext {
         align: captionAlign,
       });
     }
-    this.y += 8;
+    this.y += mediaOpts.insideBox ? 3 : 8;
   }
 
   private resolveToneBorderColor(tone?: VisualTone, customRgb?: Rgb): Rgb {
@@ -4110,14 +4204,75 @@ class PdfLayoutContext {
       .replace(/[ \t]+/g, ' ')
       .trim();
     if (!plain) return 0;
+    const safeW = Math.max(20, width);
     if (this.shouldUseUnicodeVector(plain)) {
       const dir = this.resolveBlockDirection(plain);
-      const lines = this.buildUnicodeRichLines(segments, width, fontSize, dir, false);
+      const lines = this.buildUnicodeRichLines(segments, safeW, fontSize, dir, false);
       return Math.max(1, lines.length) * lineHeight;
     }
-    this.applyTextStyle('helvetica', 'normal', fontSize);
-    const lines = this.pdf.splitTextToSize(sanitizePdfText(plain), Math.max(20, width)) as string[];
-    return Math.max(1, lines.length) * lineHeight;
+
+    // Check if mixed inline styling/pills exist so wrapped line count matches renderRichInlines
+    const hasMixedStyle = segments.some((s) => s.code || s.badgeTone || s.bold || s.italic || s.lineBreak);
+    if (!hasMixedStyle) {
+      this.applyTextStyle('helvetica', 'normal', fontSize);
+      const lines = this.pdf.splitTextToSize(sanitizePdfText(plain), safeW) as string[];
+      return Math.max(1, lines.length) * lineHeight;
+    }
+
+    let lineCount = 1;
+    let cursorX = 0;
+    for (const seg of segments) {
+      if (seg.lineBreak) {
+        lineCount += 1;
+        cursorX = 0;
+        continue;
+      }
+      if (seg.badgeTone) {
+        const badgeText = sanitizePdfText(seg.text) || seg.href || '';
+        if (!badgeText) continue;
+        this.applyTextStyle('helvetica', 'bold', Math.max(6, fontSize - 1.8));
+        const pillW = Math.min(safeW, this.pdf.getTextWidth(badgeText) + 12);
+        if (cursorX > 0 && cursorX + pillW > safeW) {
+          lineCount += 1;
+          cursorX = 0;
+        }
+        cursorX += pillW + 5;
+        continue;
+      }
+      const txt = sanitizePdfText(seg.text);
+      if (!txt) continue;
+      const family: FontFamily = seg.code ? 'courier' : 'helvetica';
+      const style: FontStyle =
+        seg.bold && seg.italic
+          ? 'bolditalic'
+          : seg.bold
+            ? 'bold'
+            : seg.italic
+              ? 'italic'
+              : 'normal';
+      const segFontSize = seg.code ? Math.max(6, fontSize - 0.8) : fontSize;
+      this.applyTextStyle(family, style, segFontSize);
+      const spaceW = this.pdf.getTextWidth(' ');
+      const tokens = txt.split(/(\s+)/);
+      for (const token of tokens) {
+        if (!token) continue;
+        const isSpace = /^\s+$/.test(token);
+        if (isSpace && cursorX === 0) continue;
+        const tokenW = isSpace ? spaceW : this.pdf.getTextWidth(token);
+        const extraPad = seg.code && !isSpace ? 5 : 0;
+        if (!isSpace && cursorX > 0 && cursorX + tokenW + extraPad > safeW) {
+          lineCount += 1;
+          cursorX = 0;
+        }
+        cursorX += tokenW + extraPad;
+        if (!isSpace && tokenW > safeW) {
+          const extraLines = Math.max(0, Math.ceil(tokenW / safeW) - 1);
+          lineCount += extraLines;
+          cursorX = tokenW % safeW;
+        }
+      }
+    }
+    return Math.max(1, lineCount) * lineHeight;
   }
 
   private measureBadgePillWidth(text: string, fontSize: number): number {
@@ -4144,12 +4299,14 @@ class PdfLayoutContext {
     tone: BadgeTone,
     x: number,
     topY: number,
-    fontSize = 7.8
+    fontSize = 7.8,
+    maxWidth?: number
   ): number {
     const style = BADGE_STYLES[tone] ?? BADGE_STYLES.neutral;
     const pillH = fontSize + 5.6;
-    const pillW = this.measureBadgePillWidth(text, fontSize);
-    if (pillW <= 0) return 0;
+    const rawW = this.measureBadgePillWidth(text, fontSize);
+    if (rawW <= 0) return 0;
+    const pillW = maxWidth !== undefined ? Math.max(24, Math.min(rawW, maxWidth)) : rawW;
     const rx = pillH / 2;
 
     this.pdf.setFillColor(...style.bg);
@@ -4158,10 +4315,15 @@ class PdfLayoutContext {
     this.pdf.roundedRect(x, topY, pillW, pillH, rx, rx, 'FD');
 
     const baselineY = topY + (pillH + fontSize * 0.72) / 2;
+    const innerTextW = Math.max(10, pillW - 10);
     if (this.shouldUseUnicodeVector(text)) {
       const cleaned = sanitizeUnicodeVectorText(text).trim();
       const dir = this.resolveBlockDirection(cleaned);
-      this.drawUnicodeVectorLine(cleaned, x, baselineY, pillW, {
+      const displayText =
+        rawW > pillW
+          ? this.truncateUnicodeToWidth(cleaned, innerTextW, fontSize, true, dir).fitted
+          : cleaned;
+      this.drawUnicodeVectorLine(displayText, x, baselineY, pillW, {
         fontSize,
         bold: true,
         color: style.ink,
@@ -4170,7 +4332,9 @@ class PdfLayoutContext {
       });
     } else {
       this.applyTextStyle('helvetica', 'bold', fontSize, style.ink);
-      this.pdf.text(sanitizePdfText(text).trim(), x + pillW / 2, baselineY, { align: 'center' });
+      const cleaned = sanitizePdfText(text).trim();
+      const displayText = rawW > pillW ? this.truncateToWidth(cleaned, innerTextW) : cleaned;
+      this.pdf.text(displayText, x + pillW / 2, baselineY, { align: 'center' });
     }
     return pillW;
   }
@@ -4225,7 +4389,8 @@ class PdfLayoutContext {
       return used;
     }
 
-    const pillW = Math.min(width * 0.42, this.measureBadgePillWidth(badge.text, badgeFontSize));
+    const maxPillW = Math.max(28, width * 0.42);
+    const pillW = Math.min(maxPillW, this.measureBadgePillWidth(badge.text, badgeFontSize));
     const pillH = badgeFontSize + 5.6;
     const gap = 8;
     const titleW = Math.max(40, width - pillW - gap);
@@ -4236,8 +4401,15 @@ class PdfLayoutContext {
     const titleH = this.measurePlainOrUnicodeHeight(title, titleW, fontSize, fontSize * 1.38, true);
     const rowH = Math.max(lineH, pillH, titleH);
 
-    // Draw pill badge vertically centered on the header row
-    this.drawBadgePill(badge.text, badge.tone, badgeX, topY + (Math.min(rowH, 18) - pillH) / 2, badgeFontSize);
+    // Draw pill badge vertically centered on the header row, strictly clamped to maxPillW
+    this.drawBadgePill(
+      badge.text,
+      badge.tone,
+      badgeX,
+      topY + (Math.min(rowH, 18) - pillH) / 2,
+      badgeFontSize,
+      maxPillW
+    );
 
     // Draw title aligned to reading-direction start
     const savedY = this.y;
@@ -4265,10 +4437,89 @@ class PdfLayoutContext {
     if (!badge) {
       return Math.max(lineH, this.measurePlainOrUnicodeHeight(title, width, fontSize, fontSize * 1.38, true));
     }
-    const pillW = Math.min(width * 0.42, this.measureBadgePillWidth(badge.text, 7.7));
+    const pillW = Math.min(Math.max(28, width * 0.42), this.measureBadgePillWidth(badge.text, 7.7));
     const titleW = Math.max(40, width - pillW - 8);
     const titleH = this.measurePlainOrUnicodeHeight(title, titleW, fontSize, fontSize * 1.38, true);
     return Math.max(lineH, 13.3, titleH);
+  }
+
+  private isSwatchVisualBox(block: VisualBoxBlockNode): boolean {
+    return Boolean(
+      block.children.length === 0 &&
+        !block.title &&
+        !block.badge &&
+        !block.icon &&
+        block.widthPx &&
+        block.heightPx &&
+        block.fillColorRgb
+    );
+  }
+
+  private getSwatchPointSize(block: VisualBoxBlockNode): { w: number; h: number } {
+    const w = Math.min(18, Math.max(4, (block.widthPx ?? 9) * 0.78));
+    const h = Math.min(18, Math.max(4, (block.heightPx ?? 9) * 0.78));
+    return { w, h };
+  }
+
+  private measureInlineRowItemWidth(block: BlockNode, maxWidth: number): number {
+    if (block.type === 'visualBox' && this.isSwatchVisualBox(block)) {
+      return this.getSwatchPointSize(block).w;
+    }
+    if (block.type === 'paragraph') {
+      const fontSize = block.size === 'xs' ? 8.1 : block.size === 'sm' ? 9.0 : 9.2;
+      const segments = flattenInlines(block.children, {}, this.refUrlMap);
+      let totalW = 0;
+      for (const seg of segments) {
+        if (seg.badgeTone) {
+          totalW += this.measureBadgePillWidth(seg.text, Math.max(6.8, fontSize - 1.2));
+          continue;
+        }
+        const txt = seg.text.trim();
+        if (!txt) continue;
+        if (this.shouldUseUnicodeVector(txt)) {
+          const clean = sanitizeUnicodeVectorText(txt);
+          const dir = this.resolveBlockDirection(clean);
+          const toks = tokenizeLineForPdfBidi(clean, dir);
+          for (const t of toks) {
+            this.applyTextStyle(this.pickUnicodeFamily(t.visual), seg.bold ? 'bold' : 'normal', fontSize);
+            totalW += this.pdf.getTextWidth(t.visual);
+          }
+        } else {
+          this.applyTextStyle(seg.code ? 'courier' : 'helvetica', seg.bold ? 'bold' : 'normal', seg.code ? fontSize - 0.6 : fontSize);
+          totalW += this.pdf.getTextWidth(sanitizePdfText(txt)) + (seg.code ? 5 : 0);
+        }
+      }
+      return Math.min(maxWidth, Math.max(8, totalW + 2));
+    }
+    return Math.min(maxWidth, Math.max(36, maxWidth * 0.5));
+  }
+
+  private shouldUseInlineRowLayout(block: VisualRowBlockNode): boolean {
+    if (block.items.length < 2) return false;
+    if (block.justify === 'between') return false;
+    const hasSwatch = block.items.some((it) => it.type === 'visualBox' && this.isSwatchVisualBox(it));
+    if (hasSwatch) return true;
+    return block.items.every(
+      (it) =>
+        it.type === 'paragraph' &&
+        inlinesToPlainText(it.children, this.refUrlMap).trim().length <= 36
+    );
+  }
+
+  private measureEmbeddedMediaBlockHeight(
+    relativePath: string | undefined,
+    caption: string | undefined,
+    width: number,
+    mediaOpts: MediaLayoutOptions
+  ): number {
+    const prepared = relativePath ? this.images.get(relativePath) : undefined;
+    if (!prepared) {
+      return caption ? this.measurePlainOrUnicodeHeight(caption, width, 9, 13, false) + 6 : 22;
+    }
+    const { drawW, drawH } = computePdfMediaDimensions(prepared, width, mediaOpts);
+    const captionW = Math.max(drawW, Math.min(width, 240));
+    const captionH = caption ? this.measurePlainOrUnicodeHeight(caption, captionW, 8.5, 12, false) + 5 : 0;
+    return drawH + captionH + (mediaOpts.insideBox ? 7 : 13);
   }
 
   private measureBlockHeight(block: BlockNode, width: number, compact = false): number {
@@ -4292,14 +4543,102 @@ class PdfLayoutContext {
       case 'visualRow': {
         return this.measureVisualRowHeight(block, width, compact);
       }
+      case 'image': {
+        const prepared = block.relativePath ? this.images.get(block.relativePath) : undefined;
+        const isVectorImg = Boolean(
+          block.isSvg || (prepared?.isSvg && Math.max(prepared.width, prepared.height) >= 80)
+        );
+        return this.measureEmbeddedMediaBlockHeight(
+          block.relativePath,
+          block.caption && block.caption !== block.alt ? block.caption : undefined,
+          width,
+          {
+            kind: isVectorImg ? 'diagram' : 'image',
+            displayWidth: block.displayWidth,
+            displayHeight: block.displayHeight,
+            insideBox: compact,
+          }
+        );
+      }
+      case 'diagram': {
+        const h = this.measureEmbeddedMediaBlockHeight(
+          block.relativePath ?? block.fallbackRelativePath,
+          block.caption || `${block.diagramType.toUpperCase()} diagram`,
+          width,
+          { kind: 'diagram', insideBox: compact }
+        );
+        if (!block.relativePath && !block.fallbackRelativePath && block.source) {
+          const lineCount = block.source.split('\n').length;
+          return h + lineCount * 12 + 34;
+        }
+        return h;
+      }
+      case 'chart': {
+        const captionParts = [block.title, block.description].filter(Boolean);
+        return this.measureEmbeddedMediaBlockHeight(
+          block.relativePath,
+          captionParts.join(' - ') || 'Chart',
+          width,
+          { kind: 'chart', insideBox: compact }
+        );
+      }
+      case 'codeBlock': {
+        const lines = block.code.replace(/\r\n/g, '\n').split('\n').length;
+        return (block.language ? 18 : 0) + Math.max(1, lines) * 12 + 24;
+      }
+      case 'mathBlock': {
+        return Math.max(30, this.measurePlainOrUnicodeHeight(block.latex, Math.max(40, width - 20), 10, 14, false) + 20);
+      }
+      case 'blockquote': {
+        return this.measureBlockSequenceHeight(block.children, Math.max(40, width - 16), compact) + 10;
+      }
+      case 'callout': {
+        const tH = block.title ? this.measurePlainOrUnicodeHeight(block.title, Math.max(40, width - 24), 10, 14, true) + 2 : 0;
+        return tH + this.measureBlockSequenceHeight(block.children, Math.max(40, width - 24), false) + 22;
+      }
+      case 'table': {
+        const rowsCount = (block.headers.length > 0 ? 1 : 0) + block.rows.length;
+        return rowsCount * 22 + 16;
+      }
       case 'horizontalRule':
         return 16;
       case 'list': {
-        let sum = 5;
+        const listFontSize = compact ? 9.1 : 10;
+        const listLineH = compact ? 13.2 : 14.8;
+        const itemGap = compact ? 2 : 3;
+        const markerW = block.ordered ? 18 : 12;
+        const contentW = Math.max(40, width - markerW);
+        let sum = compact ? 2 : 5;
         for (const item of block.items) {
-          sum += this.measureBlockSequenceHeight(item.blocks, Math.max(40, width - 16), true) + 2;
+          if (item.blocks.length > 0 && item.blocks[0].type === 'paragraph') {
+            sum += this.measureRichInlinesHeight(item.blocks[0].children, contentW, listFontSize, listLineH) + itemGap;
+            if (item.blocks.length > 1) {
+              sum += this.measureBlockSequenceHeight(item.blocks.slice(1), contentW, compact);
+            }
+          } else {
+            sum += this.measureBlockSequenceHeight(item.blocks, contentW, compact);
+          }
         }
         return sum;
+      }
+      case 'flowDiagram': {
+        const innerW = Math.max(80, width - (block.outerFramed ? 28 : 0));
+        const tH = block.title ? this.measurePlainOrUnicodeHeight(block.title, innerW, 11.5, 16, true) + 9 : 0;
+        const stagesH = block.stages.reduce(
+          (acc, st, idx) =>
+            acc +
+            Math.max(36, this.measureBlockSequenceHeight(st.blocks, Math.max(40, innerW - 24), true) + 34) +
+            (idx < block.stages.length - 1 ? 22 : 0),
+          0
+        );
+        return tH + stagesH + (block.outerFramed ? 26 : 10);
+      }
+      case 'timeline': {
+        let h = (block.title ? 20 : 0) + (block.subtitle ? 15 : 0) + 8;
+        for (const item of block.items) {
+          h += (item.title ? 16 : 0) + this.measureBlockSequenceHeight(item.blocks, Math.max(40, width - 42), true) + 10;
+        }
+        return h;
       }
       default: {
         const txt = extractBlockPlainText([block]);
@@ -4317,6 +4656,9 @@ class PdfLayoutContext {
   }
 
   private measureVisualBoxHeight(block: VisualBoxBlockNode, width: number, compact = false): number {
+    if (this.isSwatchVisualBox(block)) {
+      return this.getSwatchPointSize(block).h;
+    }
     const isPlain = block.surface === 'plain' && !block.hasBorder;
     const padX = isPlain ? 0 : compact ? 9 : 11;
     const padY = isPlain ? 0 : compact ? 8 : 10;
@@ -4356,14 +4698,70 @@ class PdfLayoutContext {
     return total + 6;
   }
 
+  private layoutInlineRowLines(
+    block: VisualRowBlockNode,
+    width: number
+  ): Array<Array<{ item: BlockNode; width: number; height: number; gapBefore: number }>> {
+    const lines: Array<Array<{ item: BlockNode; width: number; height: number; gapBefore: number }>> = [[]];
+    let cursorW = 0;
+
+    for (let idx = 0; idx < block.items.length; idx++) {
+      const item = block.items[idx];
+      const prev = idx > 0 ? block.items[idx - 1] : null;
+      const isSwatch = item.type === 'visualBox' && this.isSwatchVisualBox(item);
+      const prevIsSwatch = prev?.type === 'visualBox' && this.isSwatchVisualBox(prev);
+      const itemW = this.measureInlineRowItemWidth(item, width);
+      const itemH = isSwatch
+        ? this.getSwatchPointSize(item as VisualBoxBlockNode).h
+        : item.type === 'paragraph'
+          ? Math.max(11.8, this.measureBlockHeight(item, Math.max(24, itemW), true) - 2.5)
+          : Math.max(14, this.measureBlockHeight(item, Math.max(24, itemW), true));
+
+      const gapBefore = idx === 0 ? 0 : prevIsSwatch ? 4.5 : isSwatch ? 13 : 10;
+      const curLine = lines[lines.length - 1];
+      if (curLine.length > 0 && cursorW + gapBefore + itemW > width) {
+        lines.push([{ item, width: itemW, height: itemH, gapBefore: 0 }]);
+        cursorW = itemW;
+      } else {
+        curLine.push({ item, width: itemW, height: itemH, gapBefore: curLine.length === 0 ? 0 : gapBefore });
+        cursorW += (curLine.length === 1 ? 0 : gapBefore) + itemW;
+      }
+    }
+
+    return lines;
+  }
+
   private measureVisualRowHeight(block: VisualRowBlockNode, width: number, compact = false): number {
     if (block.items.length === 0) return 0;
+    if (this.shouldUseInlineRowLayout(block)) {
+      const lines = this.layoutInlineRowLines(block, width);
+      const sumH = lines.reduce(
+        (acc, ln, idx) => acc + Math.max(12, ...ln.map((entry) => entry.height)) + (idx < lines.length - 1 ? 4 : 0),
+        0
+      );
+      return sumH + (compact ? 3 : 6);
+    }
+    const gap = 8;
+    const estW = Math.max(36, (width - gap * (block.items.length - 1)) / Math.max(1, block.items.length));
     let maxH = 16;
-    const estW = Math.max(36, width / Math.max(1, block.items.length));
     for (const item of block.items) {
       maxH = Math.max(maxH, this.measureBlockHeight(item, estW, true));
     }
     return maxH + (compact ? 3 : 6);
+  }
+
+  private drawSwatchShape(block: VisualBoxBlockNode, x: number, y: number): { w: number; h: number } {
+    const { w, h } = this.getSwatchPointSize(block);
+    const rgb: Rgb = block.fillColorRgb ?? COLORS.accent;
+    this.pdf.setFillColor(...rgb);
+    const isCircle = (block.borderRadiusPx ?? 0) >= Math.min(block.widthPx ?? w, block.heightPx ?? h) / 2;
+    if (isCircle && Math.abs(w - h) < 0.8) {
+      this.pdf.circle(x + w / 2, y + h / 2, Math.min(w, h) / 2, 'F');
+    } else {
+      const r = Math.min(Math.min(w, h) / 2, (block.borderRadiusPx ?? 2) * 0.78);
+      this.pdf.roundedRect(x, y, w, h, r, r, 'F');
+    }
+    return { w, h };
   }
 
   private renderVisualBox(
@@ -4373,6 +4771,12 @@ class PdfLayoutContext {
     compact = false,
     fixedHeight?: number
   ): void {
+    if (this.isSwatchVisualBox(block)) {
+      const { h } = this.drawSwatchShape(block, x, this.y + 1);
+      this.y += h + 2;
+      return;
+    }
+
     const isPlain = block.surface === 'plain' && !block.hasBorder;
     const isTinted = block.surface === 'tinted';
     const hasBorder = Boolean(block.hasBorder);
@@ -4382,15 +4786,18 @@ class PdfLayoutContext {
 
     const measuredTotal = this.measureVisualBoxHeight(block, width, compact);
     const boxH = fixedHeight ?? Math.max(20, measuredTotal - (compact ? 2 : 6));
+    const maxPageH = MAX_Y - MARGIN_TOP - 2;
+    const canDrawSinglePageFrame = fixedHeight !== undefined || boxH <= maxPageH;
 
-    if (fixedHeight === undefined && boxH <= MAX_Y - MARGIN_TOP) {
+    if (fixedHeight === undefined && canDrawSinglePageFrame) {
       this.ensureSpace(boxH + 4);
     }
 
     const startY = this.y;
+    const startPage = this.getCurrentPage();
     const bgCss = isTinted ? '#f1f5f9' : '#ffffff';
 
-    if (!isPlain && (isTinted || hasBorder)) {
+    if (!isPlain && (isTinted || hasBorder) && canDrawSinglePageFrame) {
       if (isTinted) {
         this.pdf.setFillColor(241, 245, 249);
       } else {
@@ -4439,7 +4846,13 @@ class PdfLayoutContext {
       bgColorCss: bgCss,
     });
 
-    this.y = startY + boxH + (compact ? 2 : 6);
+    const contentEndY = this.y;
+    const trailGap = compact ? 2 : 6;
+    if (this.getCurrentPage() === startPage && canDrawSinglePageFrame) {
+      this.y = Math.max(startY + boxH, contentEndY + (isPlain ? 0 : padY)) + trailGap;
+    } else {
+      this.y = contentEndY + (isPlain ? 0 : padY) + trailGap;
+    }
   }
 
   private renderVisualGrid(
@@ -4509,6 +4922,58 @@ class PdfLayoutContext {
 
     const rowSample = extractBlockPlainText(block.items);
     const isRtl = this.resolveBlockDirection(rowSample) === 'rtl';
+
+    // Tightly packed inline row (legend dots + short labels)
+    if (this.shouldUseInlineRowLayout(block)) {
+      const lines = this.layoutInlineRowLines(block, width);
+      const totalH = this.measureVisualRowHeight(block, width, compact);
+      this.ensureSpace(totalH + 2);
+
+      let lineY = this.y;
+      for (const line of lines) {
+        const lineH = Math.max(12, ...line.map((entry) => entry.height));
+        const lineContentW = line.reduce((acc, entry, idx) => acc + entry.width + (idx > 0 ? entry.gapBefore : 0), 0);
+
+        let startX: number;
+        if (block.justify === 'center') {
+          startX = x + Math.max(0, (width - lineContentW) / 2);
+        } else if (block.justify === 'end') {
+          startX = isRtl ? x : x + Math.max(0, width - lineContentW);
+        } else {
+          startX = isRtl ? x + Math.max(0, width - lineContentW) : x;
+        }
+
+        const ordered = isRtl ? [...line].reverse() : line;
+        let cursorX = startX;
+        for (let i = 0; i < ordered.length; i++) {
+          const entry = ordered[i];
+          if (i > 0) {
+            // When reversed for RTL, keep the gap that originally sat between the two adjacent items
+            const gapAfterLogical = isRtl ? ordered[i - 1].gapBefore : entry.gapBefore;
+            cursorX += gapAfterLogical;
+          }
+          const isSwatch = entry.item.type === 'visualBox' && this.isSwatchVisualBox(entry.item);
+          if (isSwatch) {
+            const dotTopY = lineY + (lineH - entry.height) / 2 - 0.5;
+            this.drawSwatchShape(entry.item as VisualBoxBlockNode, cursorX, dotTopY);
+          } else {
+            const savedY = this.y;
+            this.y = lineY + Math.max(0, (lineH - entry.height) / 2);
+            this.renderBlock(entry.item, cursorX, entry.width + 2, {
+              compact: true,
+              alignOverride: isRtl ? 'right' : 'left',
+            });
+            this.y = savedY;
+          }
+          cursorX += entry.width;
+        }
+        lineY += lineH + 4;
+      }
+
+      this.y = lineY + (compact ? 0 : 2);
+      return;
+    }
+
     const gap = 8;
     const itemW = Math.max(36, (width - gap * (block.items.length - 1)) / block.items.length);
     const rowH = this.measureVisualRowHeight(block, width, compact);
@@ -4516,11 +4981,13 @@ class PdfLayoutContext {
 
     const rowY = this.y;
     const ordered = isRtl ? [...block.items].reverse() : block.items;
+    let maxEndY = rowY + rowH;
     for (let i = 0; i < ordered.length; i++) {
       this.y = rowY;
       this.renderBlock(ordered[i], x + i * (itemW + gap), itemW, { compact: true });
+      maxEndY = Math.max(maxEndY, this.y);
     }
-    this.y = rowY + rowH;
+    this.y = maxEndY;
   }
 
   private renderVerticalConnectorArrow(

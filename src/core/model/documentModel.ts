@@ -202,6 +202,8 @@ export interface ImageBlockNode {
   /** Rendered CSS display dimensions captured from the live ChatGPT layout */
   displayWidth?: number;
   displayHeight?: number;
+  /** True when the image originates from an SVG diagram (`data:image/svg+xml` or `data-d-component="svg"`) */
+  isSvg?: boolean;
   status: 'preserved' | 'unavailable';
   warningMessage?: string;
 }
@@ -312,6 +314,13 @@ export interface VisualBoxBlockNode {
   icon?: VectorIconSpec;
   title?: string;
   badge?: BadgeNode;
+  /** Optional explicit box dimensions in CSS px (e.g. compact legend swatch dots like 9x9) */
+  widthPx?: number;
+  heightPx?: number;
+  /** Optional explicit solid fill RGB color (e.g. colored legend dot `#16A34A` / `#3B82F6`) */
+  fillColorRgb?: [number, number, number];
+  /** Optional explicit border radius in CSS px (`9999` for circles/pills) */
+  borderRadiusPx?: number;
   children: BlockNode[];
 }
 

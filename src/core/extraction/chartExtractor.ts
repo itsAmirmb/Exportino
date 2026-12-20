@@ -2,6 +2,7 @@ import type { DiagnosticsCollector } from '../model/diagnostics';
 import type { ChartBlockNode, TableBlockNode } from '../model/documentModel';
 import type { AssetManager } from '../packaging/assetManager';
 import { TableExtractor } from './tableExtractor';
+import { normalizeSvgForLightTheme } from '../utils/svgNormalizer';
 
 export class ChartExtractor {
   private tableExtractor = new TableExtractor();
@@ -262,7 +263,9 @@ export class ChartExtractor {
     }
 
     const serializer = new XMLSerializer();
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n${serializer.serializeToString(clone)}`;
+    const rawXml = serializer.serializeToString(clone);
+    const normalized = normalizeSvgForLightTheme(rawXml);
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n${normalized}`;
     return new TextEncoder().encode(xml);
   }
 

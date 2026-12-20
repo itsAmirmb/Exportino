@@ -222,7 +222,8 @@ export class VisualStructureExtractor {
       const s = c.tagName.toLowerCase() === 'svg' ? c : c.querySelector(':scope > svg');
       return Boolean(s && !this.isArrowLikeSvg(s));
     });
-    return justify === 'between' || justify === 'center' || justify === 'end' || hasBadge || hasIcon;
+    const hasSwatchDot = children.some((c) => Boolean(extractSwatchDot(c)));
+    return justify === 'between' || justify === 'center' || justify === 'end' || hasBadge || hasIcon || hasSwatchDot;
   }
 
   /**
@@ -245,6 +246,11 @@ export class VisualStructureExtractor {
     const items: BlockNode[] = [];
     for (const child of Array.from(el.children)) {
       if (adapter.isUiChrome(child)) continue;
+      const swatch = extractSwatchDot(child);
+      if (swatch) {
+        items.push(swatch);
+        continue;
+      }
       const badge = this.extractVisualBadge(child);
       if (badge) {
         items.push({ type: 'paragraph', children: [badge] });
@@ -315,7 +321,8 @@ export class VisualStructureExtractor {
     if (el.querySelector('pre, table, canvas, .recharts-wrapper, .recharts-responsive-container')) {
       return false;
     }
-    if (el.querySelectorAll('img').length >= 1) {
+    const nestedImgs = Array.from(el.querySelectorAll('img'));
+    if (nestedImgs.length >= 1 && !nestedImgs.every((img) => isSvgImageElement(img))) {
       return false;
     }
     if (this.isTimelineContainer(el, adapter) || this.isFlowDiagramContainer(el, adapter)) {
@@ -372,6 +379,9 @@ export class VisualStructureExtractor {
       }
     }
 
+    const swatch = extractSwatchDot(el);
+    if (swatch) return swatch;
+
     return {
       type: 'visualBox',
       surface: meta.surface,
@@ -382,6 +392,10 @@ export class VisualStructureExtractor {
       icon,
       title,
       badge,
+      widthPx: meta.widthPx,
+      heightPx: meta.heightPx,
+      fillColorRgb: meta.fillColorRgb,
+      borderRadiusPx: meta.borderRadiusPx,
       children,
     };
   }
@@ -2659,12 +2673,55 @@ function classifyColorTone(rgb?: [number, number, number], hint?: string): Visua
   return 'neutral';
 }
 
+function isSvgImageElement(img: Element): boolean {
+  if ((img.getAttribute('data-d-component') ?? '').toLowerCase() === 'svg') return true;
+  const src = (img.getAttribute('src') ?? '').trim().toLowerCase();
+  return src.startsWith('data:image/svg+xml');
+}
+
+function parseStylePx(rawStyle: string, propName: string): number | undefined {
+  const m = rawStyle.match(new RegExp(`(?:^|;)\\s*${propName}\\s*:\\s*([\\d.]+)\\s*px`, 'i'));
+  if (!m) return undefined;
+  const val = parseFloat(m[1]);
+  return Number.isFinite(val) && val > 0 ? val : undefined;
+}
+
+function extractSwatchDot(el: Element): VisualBoxBlockNode | null {
+  if (el.children.length > 0) return null;
+  if ((el.textContent ?? '').trim().length > 0) return null;
+  const rawStyle = el.getAttribute('style') ?? '';
+  const widthPx = parseStylePx(rawStyle, 'width');
+  const heightPx = parseStylePx(rawStyle, 'height');
+  if (!widthPx || !heightPx || widthPx > 28 || heightPx > 28) return null;
+
+  const bgMatch = rawStyle.match(/(?:^|;)\s*background(?:-color)?\s*:\s*([^;]+)/i);
+  const smoothingMatch = rawStyle.match(/--smoothing-background-color\s*:\s*([^;]+)/i);
+  const fillColorRgb =
+    parseColorToRgb(bgMatch?.[1]) ?? parseColorToRgb(smoothingMatch?.[1]);
+  if (!fillColorRgb) return null;
+
+  const borderRadiusPx = parseStylePx(rawStyle, 'border-radius');
+  return {
+    type: 'visualBox',
+    surface: 'plain',
+    widthPx,
+    heightPx,
+    fillColorRgb,
+    borderRadiusPx,
+    children: [],
+  };
+}
+
 function parseVisualBoxMeta(el: Element): {
   surface?: 'plain' | 'tinted' | 'card';
   hasBorder?: boolean;
   borderTone?: VisualTone;
   borderColorRgb?: [number, number, number];
   align?: VisualAlign;
+  widthPx?: number;
+  heightPx?: number;
+  fillColorRgb?: [number, number, number];
+  borderRadiusPx?: number;
 } {
   const rawStyle = el.getAttribute('style') ?? '';
   const alignAttr = (el.getAttribute('data-d-align') ?? '').toLowerCase();
@@ -2718,6 +2775,10 @@ function parseVisualBoxMeta(el: Element): {
 
   const bgMatch = rawStyle.match(/(?:^|;)\s*background(?:-color)?\s*:\s*([^;]+)/i);
   const bgVal = bgMatch?.[1]?.trim() ?? '';
+  const fillColorRgb =
+    bgVal && !isTransparentColor(bgVal)
+      ? parseColorToRgb(bgVal)
+      : undefined;
   const hasRawTintedBg =
     Boolean(bgVal) &&
     !isTransparentColor(bgVal) &&
@@ -2737,12 +2798,20 @@ function parseVisualBoxMeta(el: Element): {
     surface = 'plain';
   }
 
+  const widthPx = parseStylePx(rawStyle, 'width');
+  const heightPx = parseStylePx(rawStyle, 'height');
+  const borderRadiusPx = parseStylePx(rawStyle, 'border-radius');
+
   return {
     surface,
     hasBorder: hasBorder || undefined,
     borderTone,
     borderColorRgb,
     align,
+    widthPx: widthPx && widthPx <= 48 ? widthPx : undefined,
+    heightPx: heightPx && heightPx <= 48 ? heightPx : undefined,
+    fillColorRgb,
+    borderRadiusPx,
   };
 }
 

@@ -1,6 +1,7 @@
 import type { DiagnosticsCollector } from '../model/diagnostics';
 import type { DiagramBlockNode, DiagramKind } from '../model/documentModel';
 import type { AssetManager } from '../packaging/assetManager';
+import { normalizeSvgForLightTheme } from '../utils/svgNormalizer';
 
 export class DiagramExtractor {
   public isDiagramContainer(el: Element): boolean {
@@ -236,7 +237,9 @@ export class DiagramExtractor {
     this.inlineSvgComputedStyles(svgEl, clone);
 
     const serializer = new XMLSerializer();
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n${serializer.serializeToString(clone)}`;
+    const rawXml = serializer.serializeToString(clone);
+    const normalized = normalizeSvgForLightTheme(rawXml);
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n${normalized}`;
     return new TextEncoder().encode(xml);
   }
 

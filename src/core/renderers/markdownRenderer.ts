@@ -534,6 +534,9 @@ export class MarkdownRenderer implements DocumentRenderer {
           .join('\n');
       }
       case 'visualBox': {
+        if (block.children.length === 0 && !block.title && !block.badge && block.widthPx && block.heightPx) {
+          return '';
+        }
         const innerParts: string[] = [];
         if (block.title || block.badge) {
           const titlePart = block.title ? `**${block.title}**` : '';
