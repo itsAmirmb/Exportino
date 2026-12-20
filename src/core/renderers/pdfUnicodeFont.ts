@@ -247,6 +247,57 @@ export interface RegisteredPdfUnicodeFonts {
 }
 
 /**
+ * Disables jsPDF's built-in `arabicParser` (`preProcessText` hook + `processArabic` method)
+ * on a single `jsPDF` instance without mutating `jsPDF.API` globally.
+ *
+ * Exportino performs full Persian/Arabic contextual shaping and Unicode UAX #9 BiDi *before*
+ * calling `pdf.text(...)` and `pdf.getTextWidth(...)`. jsPDF's built-in `resolveLigatures()`
+ * runs unconditionally on every string—including already-reversed visual strings—so any
+ * word containing Alef followed by Lam (`چالش`, `مقاله`, `عالی`, ...) becomes visual `Lam + Alef`
+ * and gets erroneously collapsed into the `لا` (`U+FEFB`) ligature (`چلاش`, `مقلاه`, `علای`).
+ */
+export function disableJsPdfBuiltinArabicProcessing(pdf: jsPDF): void {
+  const anyPdf = pdf as unknown as {
+    __arabicParser__?: { processArabic?: unknown };
+    processArabic?: unknown;
+    internal?: {
+      events?: {
+        getTopics?: () => Record<string, Record<string, [unknown, boolean]>>;
+        unsubscribe?: (token: string) => boolean;
+      };
+    };
+  };
+
+  const targets = new Set<unknown>();
+  if (typeof anyPdf.__arabicParser__?.processArabic === 'function') {
+    targets.add(anyPdf.__arabicParser__.processArabic);
+  }
+  if (typeof anyPdf.processArabic === 'function') {
+    targets.add(anyPdf.processArabic);
+  }
+
+  const events = anyPdf.internal?.events;
+  const preProcessListeners = events?.getTopics?.()?.preProcessText;
+  if (preProcessListeners && typeof events?.unsubscribe === 'function') {
+    for (const [token, entry] of Object.entries(preProcessListeners)) {
+      if (entry && targets.has(entry[0])) {
+        events.unsubscribe(token);
+      }
+    }
+  }
+
+  // Shadow prototype `processArabic` on this instance so `getTextWidth` / `getStringUnitWidth`
+  // never collapse visual Lam + Alef sequences either.
+  anyPdf.processArabic = (input: unknown) => {
+    if (typeof input === 'string') return input;
+    if (input && typeof input === 'object' && 'text' in input) {
+      return (input as { text: unknown }).text;
+    }
+    return input;
+  };
+}
+
+/**
  * Registers `Vazirmatn` & `VazirmatnBold` (and optionally `DejaVuSans` & `DejaVuSansBold` if
  * `includeExtended` is true) under distinct PDF `/BaseFont` names so FontDescriptors never collide.
  */
@@ -255,6 +306,7 @@ export function registerUnicodeFontsOnPdf(
   bundle: LoadedUnicodeFontBundle,
   includeExtended = false
 ): RegisteredPdfUnicodeFonts {
+  disableJsPdfBuiltinArabicProcessing(pdf);
   let primaryReady = false;
   let extendedReady = false;
 

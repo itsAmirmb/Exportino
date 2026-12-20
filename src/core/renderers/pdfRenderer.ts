@@ -28,6 +28,7 @@ import {
   type ImageLayoutInput,
 } from './imageLayoutPlanner';
 import {
+  disableJsPdfBuiltinArabicProcessing,
   EXTENDED_UNICODE_PDF_FONT_FAMILY,
   EXTENDED_UNICODE_PDF_FONT_FAMILY_BOLD,
   getCachedUnicodePdfFonts,
@@ -1136,6 +1137,7 @@ class PdfLayoutContext {
       putOnlyUsedFonts: true,
       floatPrecision: 2,
     });
+    disableJsPdfBuiltinArabicProcessing(this.pdf);
 
     const registeredFonts = unicodeFontBundle
       ? registerUnicodeFontsOnPdf(this.pdf, unicodeFontBundle, includeExtendedUnicode)
