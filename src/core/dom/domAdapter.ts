@@ -187,24 +187,43 @@ export class ChatGptDomAdapter {
   }
 
   public getConversationTitle(root: ParentNode): string | null {
-    const explicit = this.queryFirstDeep(
+    const isDoc = this.isDocumentNode(root);
+    const activeChatId = isDoc ? this.extractActiveChatIdFromDocument(root) : null;
+
+    const explicitCandidates = this.queryAllDeep(
       root,
       '[data-conversation-title], [data-testid="conversation-title"]'
     );
-    if (explicit?.dataset.conversationTitle?.trim()) {
-      return explicit.dataset.conversationTitle.trim();
-    }
-    if (explicit?.textContent?.trim()) {
-      return explicit.textContent.trim();
-    }
-
-    const activeNavItem = this.queryFirstDeep(root, 'nav a[aria-current="page"]');
-    const navText = activeNavItem?.textContent?.trim();
-    if (navText && navText.length >= 2 && navText.toLowerCase() !== 'new chat') {
-      return navText;
+    for (const explicit of explicitCandidates) {
+      if (this.isHiddenElement(explicit)) continue;
+      if (this.belongsToDifferentConversation(explicit, activeChatId)) continue;
+      if (explicit.dataset.conversationTitle?.trim()) {
+        return explicit.dataset.conversationTitle.trim();
+      }
+      if (explicit.textContent?.trim()) {
+        return explicit.textContent.trim();
+      }
     }
 
-    if (this.isDocumentNode(root) && root.title) {
+    const activeNavItems = this.queryAllDeep(root, 'nav a[aria-current="page"]');
+    for (const activeNavItem of activeNavItems) {
+      if (this.isHiddenElement(activeNavItem)) continue;
+      if (activeChatId) {
+        const href = activeNavItem.getAttribute('href') ?? '';
+        const hrefMatch = href.match(
+          /\/(?:c|g\/[^/]+\/c|share|project\/[^/]+\/c)\/([a-zA-Z0-9_-]+)/
+        );
+        if (hrefMatch?.[1] && hrefMatch[1] !== activeChatId) {
+          continue;
+        }
+      }
+      const navText = activeNavItem.textContent?.trim();
+      if (navText && navText.length >= 2 && navText.toLowerCase() !== 'new chat') {
+        return navText;
+      }
+    }
+
+    if (isDoc && root.title) {
       const cleaned = root.title.replace(/\s*[-|–]\s*ChatGPT\s*$/i, '').trim();
       if (
         cleaned &&
@@ -218,16 +237,24 @@ export class ChatGptDomAdapter {
   }
 
   public getConversationUrl(root: ParentNode, fallbackUrl?: string): string | undefined {
+    const liveUrl =
+      fallbackUrl?.trim() ||
+      (typeof window !== 'undefined' && window.location?.href ? window.location.href : '');
+    const isLiveChatGptHost = /^https?:\/\/(chatgpt\.com|chat\.openai\.com)(?:\/|$)/i.test(liveUrl);
+
+    // On live ChatGPT SPA tabs, window.location.href (or caller fallbackUrl) is always authoritative;
+    // never let a lingering/kept-alive DOM node's [data-conversation-url] hijack the active URL.
+    if (isLiveChatGptHost) {
+      return liveUrl;
+    }
+
     const explicitEl = this.queryFirstDeep(root, '[data-conversation-url]');
     const explicitUrl = explicitEl?.getAttribute('data-conversation-url')?.trim();
     if (explicitUrl) {
       return explicitUrl;
     }
-    if (fallbackUrl?.trim()) {
-      return fallbackUrl.trim();
-    }
-    if (typeof window !== 'undefined' && window.location?.href) {
-      return window.location.href;
+    if (liveUrl) {
+      return liveUrl;
     }
     return undefined;
   }
@@ -235,11 +262,29 @@ export class ChatGptDomAdapter {
   public getMessageNodes(root: ParentNode): AdaptedMessageNode[] {
     const isDoc = this.isDocumentNode(root);
     const activeChatId = isDoc ? this.extractActiveChatIdFromDocument(root) : null;
-    const mainScopes = isDoc
+    const rawMainScopes = isDoc
       ? this.queryAllDeep(root, 'main, [role="main"], #thread').filter(
           (el) => !this.isHiddenElement(el) && !el.closest('[inert], [role="dialog"], [role="alertdialog"]')
         )
       : [];
+
+    // Avoid letting a nested #thread double-compete with its enclosing <main>,
+    // and exclude scopes explicitly tagged with a different conversation ID.
+    const primaryMains = rawMainScopes.filter(
+      (el) => el.tagName === 'MAIN' || el.getAttribute('role') === 'main'
+    );
+    const scopedCandidates = (primaryMains.length > 0 ? primaryMains : rawMainScopes).filter(
+      (el) => !this.belongsToDifferentConversation(el, activeChatId)
+    );
+    const activeMatchedScopes = activeChatId
+      ? scopedCandidates.filter((el) => this.matchesConversationId(el, activeChatId))
+      : [];
+    const candidatePool =
+      activeMatchedScopes.length > 0 ? activeMatchedScopes : scopedCandidates;
+
+    // When multiple non-nested visible scopes exist (e.g. SPA kept-alive panes),
+    // prefer scopes that actually occupy the visible viewport over zero-size/offscreen panes.
+    const mainScopes = this.preferVisibleViewportScopes(candidatePool);
 
     let bestMatch: {
       candidate: CandidateSet | null;
@@ -254,9 +299,15 @@ export class ChatGptDomAdapter {
     }
 
     // Only fall back to full-document scanning when no visible main scope yielded any turns.
-    // Never widen a valid active <main> thread to document-wide search, which could pull
-    // background kept-alive routes, search dialogs, or sidebar previews from unrelated chats.
-    if (!bestMatch.candidate) {
+    // On live ChatGPT pages with a visible <main> holding the prompt composer, an empty <main>
+    // means a genuine New Chat / loading route — never widen to document-wide search where
+    // kept-alive background conversations could leak in.
+    const hasEmptyLiveMainComposer =
+      isDoc &&
+      this.isLiveChatGptDocument(root) &&
+      rawMainScopes.some((el) => this.containsPromptComposer(el));
+
+    if (!bestMatch.candidate && !hasEmptyLiveMainComposer) {
       const fullAttempt = this.detectWithinScope(root, activeChatId);
       if (fullAttempt && this.isBetterCandidateSet(fullAttempt, bestMatch.candidate)) {
         bestMatch = { candidate: fullAttempt, scope: 'document' };
@@ -265,7 +316,11 @@ export class ChatGptDomAdapter {
 
     const candidates = bestMatch.candidate
       ? [...bestMatch.candidate.elements]
-          .filter((el) => !this.belongsToDifferentConversation(el, activeChatId))
+          .filter(
+            (el) =>
+              !this.belongsToDifferentConversation(el, activeChatId) &&
+              !this.isHiddenElement(el)
+          )
           .sort((a, b) => this.compareDomOrder(a, b))
       : [];
 
@@ -827,18 +882,89 @@ export class ChatGptDomAdapter {
   }
 
   private isHiddenElement(el: HTMLElement): boolean {
-    if (el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
-    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-      try {
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden') {
-          return true;
+    let current: HTMLElement | null = el;
+    let depth = 0;
+    const canCompute =
+      typeof window !== 'undefined' && typeof window.getComputedStyle === 'function';
+
+    // Walk up the ancestor chain so React kept-alive / inactive SPA wrappers hidden via
+    // display: none, visibility: hidden, content-visibility: hidden, [hidden], [aria-hidden],
+    // or [inert] are caught even when the child <main> or turn element looks visible on its own.
+    // Note: intentionally allow `content-visibility: auto` (used for off-screen active turns).
+    while (current && depth < 40) {
+      if (
+        current.hidden ||
+        current.getAttribute('aria-hidden') === 'true' ||
+        current.hasAttribute('inert')
+      ) {
+        return true;
+      }
+      if (canCompute) {
+        try {
+          const style = window.getComputedStyle(current);
+          if (
+            style.display === 'none' ||
+            style.visibility === 'hidden' ||
+            style.getPropertyValue('content-visibility') === 'hidden'
+          ) {
+            return true;
+          }
+        } catch {
+          // Ignore detached elements
         }
-      } catch {
-        // Ignore detached elements
+      }
+      current = current.parentElement;
+      depth += 1;
+    }
+    return false;
+  }
+
+  private isLiveChatGptDocument(root: ParentNode): boolean {
+    const docUrl =
+      (this.isDocumentNode(root) ? root.location?.href : '') ||
+      (typeof window !== 'undefined' ? window.location?.href : '');
+    return /^https?:\/\/(chatgpt\.com|chat\.openai\.com)(?:\/|$)/i.test(docUrl);
+  }
+
+  private matchesConversationId(el: HTMLElement, activeChatId: string): boolean {
+    const normalizedActive = activeChatId.replace(/^conv-/, '');
+    const selfId = this.extractElementConversationId(el);
+    if (selfId && selfId.replace(/^conv-/, '') === normalizedActive) {
+      return true;
+    }
+    const descendant = el.querySelector<HTMLElement>(
+      '[data-conversation-id], [data-chatgpt-selection-conversation-id], [data-response-annotation-conversation]'
+    );
+    if (descendant) {
+      const descId = this.extractElementConversationId(descendant);
+      if (descId && descId.replace(/^conv-/, '') === normalizedActive) {
+        return true;
       }
     }
     return false;
+  }
+
+  private preferVisibleViewportScopes(scopes: HTMLElement[]): HTMLElement[] {
+    if (scopes.length <= 1) return scopes;
+    if (typeof window === 'undefined') return scopes;
+
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    if (vw <= 0 || vh <= 0) return scopes;
+
+    const onScreen = scopes.filter((el) => {
+      try {
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 80 || rect.height < 80) return false;
+        const intersectsX = rect.right > 0 && rect.left < vw;
+        const intersectsY = rect.bottom > 0 && rect.top < vh;
+        return intersectsX && intersectsY;
+      } catch {
+        return true;
+      }
+    });
+
+    return onScreen.length > 0 ? onScreen : scopes;
   }
 
   private containsPromptComposer(el: HTMLElement): boolean {

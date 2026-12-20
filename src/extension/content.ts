@@ -139,11 +139,14 @@ function initExportinoContentScript(): void {
    * React-reused containers whose text changed and never blocking reusable positional IDs.
    */
   let staleGuard: {
+    targetRoute: string;
     expiresAt: number;
     elements: WeakSet<HTMLElement>;
     elementTexts: WeakMap<HTMLElement, string>;
     ids: Set<string>;
   } | null = null;
+
+  const STALE_GUARD_TTL_MS = 15_000;
 
   const isReusablePositionalId = (id: string): boolean =>
     /^msg-\d+$/.test(id) || /^conversation-turn-\d+/i.test(id) || /^msg-fp-/.test(id);
@@ -155,7 +158,7 @@ function initExportinoContentScript(): void {
     transitionTimers = [];
   };
 
-  const captureStaleGuardFromCurrentDom = () => {
+  const captureStaleGuardFromCurrentDom = (targetRoute: string) => {
     const snapshot = hydrator.getCachedIdentitySnapshot();
     const currentlyMounted = adapter.getMessageNodes(document);
     for (const node of currentlyMounted) {
@@ -168,8 +171,11 @@ function initExportinoContentScript(): void {
         snapshot.ids.add(node.id);
       }
     }
+    // If a previous staleGuard is still active (e.g., rapid A -> B -> C before B mounted),
+    // also keep any currently visible stale elements guarded.
     staleGuard = {
-      expiresAt: Date.now() + 4000,
+      targetRoute,
+      expiresAt: Date.now() + STALE_GUARD_TTL_MS,
       elements: snapshot.elements,
       elementTexts: snapshot.elementTexts,
       ids: snapshot.ids,
@@ -200,16 +206,20 @@ function initExportinoContentScript(): void {
 
     // Distinguish between:
     // (A) First-message URL assignment: '/' -> '/c/<new-uuid>' when the user sent their first prompt on New Chat.
-    //     Only skip staleGuard when the '/' page wasn't already holding an unrelated multi-turn thread.
+    //     Only skip staleGuard when no prior staleGuard is active AND '/' wasn't holding a multi-turn thread.
     // (B) Actual navigation away from a chat: '/c/<old-uuid>' -> '/' (New Chat), '/c/<old>' -> '/c/<new>', or clicking a saved chat from '/'.
     const currentDomTurns = adapter.getMessageNodes(document);
+    const hasActiveStaleGuard = Boolean(staleGuard && Date.now() <= staleGuard.expiresAt);
     const looksLikeFirstTurnCreation =
-      prevChatId === null && nextChatId !== null && currentDomTurns.length <= 2;
+      !hasActiveStaleGuard &&
+      prevChatId === null &&
+      nextChatId !== null &&
+      currentDomTurns.length <= 2;
 
     if (looksLikeFirstTurnCreation) {
       staleGuard = null;
     } else {
-      captureStaleGuardFromCurrentDom();
+      captureStaleGuardFromCurrentDom(currentRoute);
     }
 
     hydrator.clearCache();
@@ -221,11 +231,12 @@ function initExportinoContentScript(): void {
     lastObservedTitle = document.title;
 
     clearTransitionTimers();
-    // Includes a post-staleGuard-expiry check (4150ms > 4000ms) so slow-loading chats never stall
-    transitionTimers = [120, 350, 750, 1400, 2600, 4150].map((delay) =>
-      window.setTimeout(() => {
-        emitConversationUpdateIfChanged();
-      }, delay)
+    // Covers fast SPA swaps as well as slow-loading threads and post-staleGuard-expiry reconciliation
+    transitionTimers = [100, 280, 650, 1300, 2500, 4500, 8000, STALE_GUARD_TTL_MS + 150].map(
+      (delay) =>
+        window.setTimeout(() => {
+          emitConversationUpdateIfChanged();
+        }, delay)
     );
 
     return true;
@@ -496,9 +507,12 @@ function initExportinoContentScript(): void {
     const turns = scope.querySelectorAll(
       '[data-chatgpt-search-unit-key], [data-content-search-unit-key], [data-chatgpt-assistant-response], [data-message-author-role], [data-turn], [data-testid*="conversation-turn" i]'
     );
+    const firstTurn = turns.length > 0 ? turns[0] : null;
     const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+    const firstHead = firstTurn ? (firstTurn.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 32) : '';
     const lastLen = lastTurn ? (lastTurn.textContent?.length ?? 0) : 0;
-    return `${turns.length}:${lastLen}`;
+    const lastHead = lastTurn ? (lastTurn.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 32) : '';
+    return `${turns.length}:${lastLen}:${firstHead}:${lastHead}`;
   };
 
   routePollTimer = window.setInterval(() => {
@@ -519,7 +533,7 @@ function initExportinoContentScript(): void {
       lastQuickDomProbe = probe;
       scheduleUpdate();
     }
-  }, 450);
+  }, 300);
 
   if (navApi && typeof navApi.addEventListener === 'function') {
     navApi.addEventListener('navigate', scheduleUpdate);
@@ -574,6 +588,7 @@ function initExportinoContentScript(): void {
 
       if (request.type === 'RESET_CACHE') {
         try {
+          handleRouteChangeIfNeeded();
           clearTransitionTimers();
           if (debounceTimer !== null) {
             window.clearTimeout(debounceTimer);
@@ -583,7 +598,11 @@ function initExportinoContentScript(): void {
             window.clearTimeout(maxWaitTimer);
             maxWaitTimer = null;
           }
-          staleGuard = null;
+          // Keep an active staleGuard protecting the current destination route so clicking
+          // Reset followed by Rescan never re-harvests lingering DOM nodes from the previous chat.
+          if (staleGuard && staleGuard.targetRoute !== getRouteKey()) {
+            staleGuard = null;
+          }
           hydrator.clearCache();
           lastSnapshotSignature = '';
           lastQuickDomProbe = computeQuickDomProbe();
@@ -602,13 +621,16 @@ function initExportinoContentScript(): void {
           (async () => {
             try {
               handleRouteChangeIfNeeded();
-              staleGuard = null;
               const meta = getConversationMeta();
-              await hydrator.hydrateFullConversation(document, meta.conversationKey, {
+              const expectedConvKey = meta.conversationKey;
+              await hydrator.hydrateFullConversation(document, expectedConvKey, {
                 force: true,
                 interruptOnUserScroll: true,
+                harvestOptions: getActiveStaleHarvestOptions(),
                 onProgressSnapshot: (progressMessages) => {
                   const latestMeta = getConversationMeta();
+                  // Never emit progress snapshots from a superseded conversation under the new chat's identity
+                  if (latestMeta.conversationKey !== expectedConvKey) return;
                   pushSnapshotNotification({
                     ...latestMeta,
                     messages: progressMessages,
@@ -699,7 +721,9 @@ function initExportinoContentScript(): void {
               request.selectedMessageIds.length > 0 &&
               !hydrator.hasAllMessageIds(request.selectedMessageIds, meta.conversationKey)
             ) {
-              await hydrator.hydrateFullConversation(document, meta.conversationKey);
+              await hydrator.hydrateFullConversation(document, meta.conversationKey, {
+                harvestOptions: getActiveStaleHarvestOptions(),
+              });
               pushSnapshotNotification(scanCurrentDocument());
             }
 
@@ -779,7 +803,9 @@ function initExportinoContentScript(): void {
               request.selectedMessageIds.length > 0 &&
               !hydrator.hasAllMessageIds(request.selectedMessageIds, meta.conversationKey)
             ) {
-              await hydrator.hydrateFullConversation(document, meta.conversationKey);
+              await hydrator.hydrateFullConversation(document, meta.conversationKey, {
+                harvestOptions: getActiveStaleHarvestOptions(),
+              });
               pushSnapshotNotification(scanCurrentDocument());
             }
 

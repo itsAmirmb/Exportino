@@ -304,10 +304,11 @@ function ChromeSidePanelApp() {
   const lastRouteRef = useRef<string | null>(null);
   const lastAppliedSeqRef = useRef<number>(0);
   const lastRuntimeInstanceIdRef = useRef<string | null>(null);
-  const abandonedRouteRef = useRef<{ route: string; expiresAt: number } | null>(null);
+  const abandonedRoutesRef = useRef<Map<string, number>>(new Map());
   const retryTimersRef = useRef<number[]>([]);
   const scanGenerationRef = useRef<number>(0);
   const collectionLoadGenRef = useRef<number>(0);
+  const refreshOpIdRef = useRef<number>(0);
   const isForceHydratingRef = useRef<boolean>(false);
   const isManuallyResetRef = useRef<boolean>(false);
   const previewGenerationRef = useRef<number>(0);
@@ -550,18 +551,16 @@ function ChromeSidePanelApp() {
 
         const scan = res as ScanConversationResponse;
         const scanRoute = getNormalizedRoute(scan.conversationUrl);
-        // Only treat as stale if content script responded with the OLD route while the tab
-        // has already moved to a newer route (never reject when content script's SPA pushState
-        // is ahead of Chrome's cached tab.url!).
-        if (
-          expectedTabRoute &&
-          scanRoute &&
-          scanRoute !== expectedTabRoute &&
-          lastRouteRef.current &&
-          scanRoute === lastRouteRef.current &&
-          expectedTabRoute !== lastRouteRef.current
-        ) {
-          return 0;
+        if (scanRoute) {
+          const now = Date.now();
+          const abandonedUntil = abandonedRoutesRef.current.get(scanRoute);
+          if (abandonedUntil !== undefined) {
+            if (now >= abandonedUntil) {
+              abandonedRoutesRef.current.delete(scanRoute);
+            } else if (!expectedTabRoute || scanRoute !== expectedTabRoute) {
+              return 0;
+            }
+          }
         }
 
         setError(null);
@@ -607,6 +606,7 @@ function ChromeSidePanelApp() {
 
   const handleRefresh = useCallback(async () => {
     if (isForceHydratingRef.current) return;
+    const opId = ++refreshOpIdRef.current;
     isManuallyResetRef.current = false;
     isForceHydratingRef.current = true;
     setIsRefreshing(true);
@@ -614,26 +614,34 @@ function ChromeSidePanelApp() {
     setStatusNotice('Rescanning & auto-scrolling conversation…');
     try {
       const count = await scanActiveTab(true, true);
+      if (opId !== refreshOpIdRef.current) return;
       if (count !== null && count > 0) {
         setStatusNotice(`Detected ${count} ${count === 1 ? 'message' : 'messages'} in active chat.`);
-      } else if (count === 0) {
-        setStatusNotice(null);
       } else {
         setStatusNotice(null);
       }
     } finally {
-      isForceHydratingRef.current = false;
-      setIsRefreshing(false);
+      if (opId === refreshOpIdRef.current) {
+        isForceHydratingRef.current = false;
+        setIsRefreshing(false);
+      }
     }
   }, [scanActiveTab]);
 
   const handleResetCurrentList = useCallback(async () => {
     clearPendingRetries();
+    refreshOpIdRef.current += 1;
     scanGenerationRef.current += 1;
     previewGenerationRef.current += 1;
+    isForceHydratingRef.current = false;
+    setIsRefreshing(false);
+    lastConversationIdRef.current = null;
+    lastRouteRef.current = null;
     lastAppliedSeqRef.current = 0;
+    abandonedRoutesRef.current.clear();
     isManuallyResetRef.current = true;
     setError(null);
+    setConversationTitle(null);
     setMessages([]);
     setSelectedIds([]);
     setCurrentPreviewResult(null);
@@ -756,11 +764,22 @@ function ChromeSidePanelApp() {
       if (panelWindowIdRef.current !== null && activeInfo.windowId !== panelWindowIdRef.current) {
         return;
       }
+      const switchedTab = activeTabIdRef.current !== null && activeTabIdRef.current !== activeInfo.tabId;
       isManuallyResetRef.current = false;
+      refreshOpIdRef.current += 1;
+      isForceHydratingRef.current = false;
+      setIsRefreshing(false);
+      previewGenerationRef.current += 1;
       activeTabIdRef.current = activeInfo.tabId;
+      lastConversationIdRef.current = null;
       lastRouteRef.current = null;
       lastAppliedSeqRef.current = 0;
       lastRuntimeInstanceIdRef.current = null;
+      abandonedRoutesRef.current.clear();
+      if (switchedTab) {
+        setStatusNotice(null);
+        clearCurrentConversationView();
+      }
       void scanActiveTab(true);
     };
 
@@ -781,15 +800,24 @@ function ChromeSidePanelApp() {
         isManuallyResetRef.current = false;
         const nextRoute = getNormalizedRoute(changeInfo.url);
         const prevRoute = lastRouteRef.current;
+        if (nextRoute) {
+          abandonedRoutesRef.current.delete(nextRoute);
+        }
         if (nextRoute && prevRoute && nextRoute !== prevRoute) {
           const prevChatId = extractChatPathId(prevRoute);
           const nextChatId = extractChatPathId(nextRoute);
           const isInitialIdAssignment = prevChatId === null && nextChatId !== null;
           if (!isInitialIdAssignment) {
-            abandonedRouteRef.current = { route: prevRoute, expiresAt: Date.now() + 2000 };
+            abandonedRoutesRef.current.set(prevRoute, Date.now() + 8000);
+            refreshOpIdRef.current += 1;
+            isForceHydratingRef.current = false;
+            setIsRefreshing(false);
+            setStatusNotice(null);
+            previewGenerationRef.current += 1;
+            lastConversationIdRef.current = null;
             clearCurrentConversationView();
           } else {
-            abandonedRouteRef.current = null;
+            abandonedRoutesRef.current.clear();
           }
           lastRouteRef.current = nextRoute;
           lastAppliedSeqRef.current = 0;
@@ -851,17 +879,16 @@ function ChromeSidePanelApp() {
       }
       if (Array.isArray(maybeNotif.messages) && typeof maybeNotif.conversationId === 'string') {
         const notifRoute = getNormalizedRoute(maybeNotif.conversationUrl);
-        const abandoned = abandonedRouteRef.current;
-        if (
-          abandoned &&
-          Date.now() < abandoned.expiresAt &&
-          notifRoute &&
-          notifRoute === abandoned.route &&
-          lastRouteRef.current &&
-          lastRouteRef.current !== abandoned.route
-        ) {
-          // Drop stale in-flight notification from the route we just navigated away from
-          return;
+        if (notifRoute) {
+          const abandonedUntil = abandonedRoutesRef.current.get(notifRoute);
+          if (abandonedUntil !== undefined) {
+            if (Date.now() >= abandonedUntil) {
+              abandonedRoutesRef.current.delete(notifRoute);
+            } else if (lastRouteRef.current && lastRouteRef.current !== notifRoute) {
+              // Drop stale in-flight notification from any route we recently navigated away from
+              return;
+            }
+          }
         }
         if (maybeNotif.messages.length > 0) {
           clearPendingRetries();

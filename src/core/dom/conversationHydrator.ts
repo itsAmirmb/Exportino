@@ -28,6 +28,8 @@ export interface HydrationSweepOptions {
   pendingQuietMs?: number;
   /** Optional incremental callback fired when newly discovered messages accumulate mid-sweep */
   onProgressSnapshot?: (messages: DetectedMessageSummary[]) => void;
+  /** Optional stale-node exclusion filter to keep previous-route DOM nodes out during SPA transitions */
+  harvestOptions?: HarvestOptions;
 }
 
 export interface HarvestOptions {
@@ -1330,7 +1332,7 @@ export class ConversationHydrator {
     }
 
     if (!options.force && this.hydratedConversationKeys.has(conversationKey)) {
-      return this.harvestCurrentDom(root, conversationKey);
+      return this.harvestCurrentDom(root, conversationKey, options.harvestOptions);
     }
 
     const myGeneration = this.sweepGeneration;
@@ -1378,7 +1380,7 @@ export class ConversationHydrator {
       }
 
       if (!scrollContainer || scrollContainer.scrollHeight <= scrollContainer.clientHeight + 24) {
-        const initial = this.harvestCurrentDom(root, conversationKey);
+        const initial = this.harvestCurrentDom(root, conversationKey, options.harvestOptions);
         if (!isStale()) {
           this.hydratedConversationKeys.add(conversationKey);
         }
@@ -1401,7 +1403,7 @@ export class ConversationHydrator {
           preJumpElements.add(node.element);
         }
       } else {
-        this.harvestCurrentDom(root, conversationKey);
+        this.harvestCurrentDom(root, conversationKey, options.harvestOptions);
       }
 
       let userInterrupted = false;
@@ -1454,7 +1456,7 @@ export class ConversationHydrator {
         await this.waitForPaint(stepDelayMs);
         if (isStale() || userInterrupted) {
           if (!isStale() && this.cache.size === 0) {
-            this.harvestCurrentDom(root, conversationKey);
+            this.harvestCurrentDom(root, conversationKey, options.harvestOptions);
           }
           return this.getOrderedSummaries();
         }
@@ -1473,14 +1475,14 @@ export class ConversationHydrator {
           }
           if (isStale() || userInterrupted) {
             if (!isStale() && this.cache.size === 0) {
-              this.harvestCurrentDom(root, conversationKey);
+              this.harvestCurrentDom(root, conversationKey, options.harvestOptions);
             }
             return this.getOrderedSummaries();
           }
         }
 
         this.promoteLazyImages(root);
-        this.harvestCurrentDom(root, conversationKey);
+        this.harvestCurrentDom(root, conversationKey, options.harvestOptions);
         emitIncrementalProgressIfNeeded();
 
         let topRetries = 0;
@@ -1503,7 +1505,7 @@ export class ConversationHydrator {
           if (isStale() || userInterrupted) return this.getOrderedSummaries();
 
           this.promoteLazyImages(root);
-          this.harvestCurrentDom(root, conversationKey);
+          this.harvestCurrentDom(root, conversationKey, options.harvestOptions);
           emitIncrementalProgressIfNeeded();
 
           const nextHeight = scrollContainer.scrollHeight;
@@ -1552,7 +1554,7 @@ export class ConversationHydrator {
           if (isStale() || userInterrupted) return this.getOrderedSummaries();
 
           this.promoteLazyImages(root);
-          this.harvestCurrentDom(root, conversationKey);
+          this.harvestCurrentDom(root, conversationKey, options.harvestOptions);
           emitIncrementalProgressIfNeeded();
 
           const refreshedViewport = Math.max(240, scrollContainer.clientHeight);
@@ -1595,7 +1597,7 @@ export class ConversationHydrator {
                 shouldAbort: () => isStale() || userInterrupted,
                 onHarvest: () => {
                   this.promoteLazyImages(root);
-                  this.harvestCurrentDom(root, conversationKey);
+                  this.harvestCurrentDom(root, conversationKey, options.harvestOptions);
                   emitIncrementalProgressIfNeeded();
                 },
                 getMessageSignature: getSummarySignature,
@@ -1640,7 +1642,7 @@ export class ConversationHydrator {
       }
 
       if (isStale()) return [];
-      return this.harvestCurrentDom(root, conversationKey);
+      return this.harvestCurrentDom(root, conversationKey, options.harvestOptions);
     };
 
     const sweepPromise = runSweep().finally(() => {

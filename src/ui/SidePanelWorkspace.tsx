@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import {
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -247,6 +248,10 @@ export function SidePanelWorkspace({
   const [internalTab, setInternalTab] = useState<SidePanelTab>('current');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+
+  useEffect(() => {
+    setExpandedId(null);
+  }, [conversationId]);
 
   const tab = controlledTab ?? internalTab;
   const setTab = (next: SidePanelTab) => {
