@@ -578,6 +578,20 @@ function initExportinoContentScript(): void {
             try {
               handleRouteChangeIfNeeded();
               staleGuard = null;
+              if (request.resetCache) {
+                clearTransitionTimers();
+                if (debounceTimer !== null) {
+                  window.clearTimeout(debounceTimer);
+                  debounceTimer = null;
+                }
+                if (maxWaitTimer !== null) {
+                  window.clearTimeout(maxWaitTimer);
+                  maxWaitTimer = null;
+                }
+                hydrator.clearCache();
+                lastSnapshotSignature = '';
+                lastQuickDomProbe = '';
+              }
               const meta = getConversationMeta();
               await hydrator.hydrateFullConversation(document, meta.conversationKey, {
                 force: true,

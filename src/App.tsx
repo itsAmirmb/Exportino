@@ -60,6 +60,7 @@ export default function App() {
   const [mergedResult, setMergedResult] = useState<PipelineRunResult | null>(null);
   const [previewAssetUrls, setPreviewAssetUrls] = useState<Record<string, string>>({});
   const [isWorking, setIsWorking] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
 
   const sandboxRef = useRef<HTMLDivElement | null>(null);
@@ -105,9 +106,9 @@ export default function App() {
 
   // Scan the live mounted ChatGPT DOM sandbox whenever conversation changes
   const scanSandboxDom = useCallback(
-    (preserveSelection = false) => {
+    (preserveSelection = false): number => {
       const container = sandboxRef.current;
-      if (!container) return;
+      if (!container) return 0;
 
       paintDemoCanvases(container);
       const found = detector.detectMessages(container);
@@ -120,6 +121,7 @@ export default function App() {
           setSelectedIds(found.map((m) => m.id));
         }
       }
+      return found.length;
     },
     [activeFixture, customHtml, detector]
   );
@@ -454,6 +456,23 @@ export default function App() {
     handleFocusMessage(source.messageId);
   };
 
+  const handleResetCurrentList = useCallback(() => {
+    setIsRefreshing(true);
+    setHighlightedMsgId(null);
+    setProgress(null);
+    setCurrentResult(null);
+    currentEditor.resetEdits();
+    window.requestAnimationFrame(() => {
+      const count = scanSandboxDom(false);
+      setStatusNotice(
+        count > 0
+          ? `Block list reset — found ${count} ${count === 1 ? 'message' : 'messages'}.`
+          : 'Block list reset — no messages detected.'
+      );
+      setIsRefreshing(false);
+    });
+  }, [currentEditor, scanSandboxDom]);
+
   const handleOpenFixtureFromTests = (fixtureId: string) => {
     const exists = CONVERSATION_FIXTURES.some((f) => f.id === fixtureId);
     if (exists) {
@@ -643,6 +662,7 @@ export default function App() {
                     onExportCurrent={handleExportCurrent}
                     onMergeAndExport={handleMergeAndExport}
                     onRefresh={() => scanSandboxDom(true)}
+                    onResetCurrentList={handleResetCurrentList}
                     onFocusMessage={handleFocusMessage}
                     onNavigateToSource={handleNavigateToSource}
                     onClosePanel={() => setIsSidePanelOpen(false)}
@@ -663,6 +683,7 @@ export default function App() {
                     diagnostics={activePipelineResult?.document.diagnostics ?? []}
                     statusNotice={statusNotice}
                     isWorking={isWorking}
+                    isRefreshing={isRefreshing}
                   />
                 </div>
               </section>

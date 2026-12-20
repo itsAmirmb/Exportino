@@ -506,7 +506,11 @@ function ChromeSidePanelApp() {
   );
 
   const performSingleScan = useCallback(
-    async (generation: number, forceHydrate = false): Promise<number | null> => {
+    async (
+      generation: number,
+      forceHydrate = false,
+      resetCache = false
+    ): Promise<number | null> => {
       try {
         const tab = await getActiveBrowserTab();
         if (generation !== scanGenerationRef.current) return null;
@@ -534,6 +538,7 @@ function ChromeSidePanelApp() {
         const res = await sendMessageWithAutoInject(tab, {
           type: 'SCAN_CONVERSATION',
           forceHydrate,
+          resetCache,
         });
         if (generation !== scanGenerationRef.current) return null;
 
@@ -581,11 +586,15 @@ function ChromeSidePanelApp() {
   );
 
   const scanActiveTab = useCallback(
-    async (allowHydrationRetry = true, forceHydrate = false): Promise<number | null> => {
+    async (
+      allowHydrationRetry = true,
+      forceHydrate = false,
+      resetCache = false
+    ): Promise<number | null> => {
       clearPendingRetries();
       const generation = ++scanGenerationRef.current;
 
-      const count = await performSingleScan(generation, forceHydrate);
+      const count = await performSingleScan(generation, forceHydrate, resetCache);
 
       // ChatGPT SPA hydrates conversation turns asynchronously after tab/URL updates.
       // Schedule non-self-cancelling progressive retries until messages mount.
@@ -593,7 +602,7 @@ function ChromeSidePanelApp() {
         retryTimersRef.current = HYDRATION_RETRY_DELAYS_MS.map((delay) =>
           window.setTimeout(() => {
             if (generation === scanGenerationRef.current) {
-              void performSingleScan(generation, false);
+              void performSingleScan(generation, false, false);
             }
           }, delay)
         );
@@ -611,7 +620,7 @@ function ChromeSidePanelApp() {
     setError(null);
     setStatusNotice('Rescanning & auto-scrolling conversation…');
     try {
-      const count = await scanActiveTab(true, true);
+      const count = await scanActiveTab(true, true, false);
       if (count !== null && count > 0) {
         setStatusNotice(`Detected ${count} ${count === 1 ? 'message' : 'messages'} in active chat.`);
       } else if (count === 0) {
@@ -624,6 +633,37 @@ function ChromeSidePanelApp() {
       setIsRefreshing(false);
     }
   }, [scanActiveTab]);
+
+  const handleResetCurrentList = useCallback(async () => {
+    if (isForceHydratingRef.current) return;
+    isForceHydratingRef.current = true;
+    setIsRefreshing(true);
+    setError(null);
+    setStatusNotice('Resetting & rescanning current page…');
+    previewGenerationRef.current += 1;
+    lastAppliedSeqRef.current = 0;
+    setSelectedIds([]);
+    setCurrentPreviewResult(null);
+    currentPreviewSignatureRef.current = null;
+    replaceCurrentPreviewUrls({});
+    currentEditor.resetEdits();
+    setDiagnostics([]);
+    try {
+      const count = await scanActiveTab(true, true, true);
+      if (count !== null && count > 0) {
+        setStatusNotice(
+          `Block list reset — found ${count} ${count === 1 ? 'message' : 'messages'}.`
+        );
+      } else if (count === 0) {
+        setStatusNotice('Block list reset — no messages detected on this page.');
+      } else {
+        setStatusNotice(null);
+      }
+    } finally {
+      isForceHydratingRef.current = false;
+      setIsRefreshing(false);
+    }
+  }, [currentEditor, replaceCurrentPreviewUrls, scanActiveTab]);
 
   const handleFocusMessage = useCallback(
     async (messageId: string) => {
@@ -1369,6 +1409,7 @@ function ChromeSidePanelApp() {
       onExportCurrent={handleExportCurrentOnly}
       onMergeAndExport={handleMergeAndExport}
       onRefresh={() => void handleRefresh()}
+      onResetCurrentList={() => void handleResetCurrentList()}
       onFocusMessage={(id) => void handleFocusMessage(id)}
       onNavigateToSource={(src) => void handleNavigateToSource(src)}
       activeTab={activeTab}

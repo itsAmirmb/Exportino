@@ -38,7 +38,7 @@ export interface SerializedCollectionEntry {
 }
 
 export type ExtensionRequest =
-  | { type: 'SCAN_CONVERSATION'; forceHydrate?: boolean }
+  | { type: 'SCAN_CONVERSATION'; forceHydrate?: boolean; resetCache?: boolean }
   | {
       type: 'EXTRACT_AND_ORGANIZE';
       selectedMessageIds: string[];
