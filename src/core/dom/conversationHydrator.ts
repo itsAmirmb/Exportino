@@ -520,16 +520,32 @@ export class ConversationHydrator {
       return;
     }
 
-    // Step 1: Enforce indisputable live DOM order among anchors already present in orderedIds.
-    // If two simultaneously mounted DOM nodes were previously inverted (e.g. from a disjoint jump),
-    // permute only those anchor slots in orderedIds to match their exact live DOM order.
-    const existingInWindow = dedupedWindow.filter((id) => this.orderedIds.includes(id));
+    // Step 1: Ensure anchors already present in orderedIds match live DOM order
+    // using minimal LIS-based relocation instead of permuting distant slots (which could
+    // teleport a middle/bottom turn into slot 0 if a bottom turn was stranded earlier).
+    let existingInWindow = dedupedWindow.filter((id) => this.orderedIds.includes(id));
     if (existingInWindow.length >= 2) {
-      const slotIndices = existingInWindow
-        .map((id) => this.orderedIds.indexOf(id))
-        .sort((a, b) => a - b);
-      for (let i = 0; i < slotIndices.length; i++) {
-        this.orderedIds[slotIndices[i]] = existingInWindow[i];
+      const ordIndices = existingInWindow.map((id) => this.orderedIds.indexOf(id));
+      let isStrictlyIncreasing = true;
+      for (let i = 1; i < ordIndices.length; i++) {
+        if (ordIndices[i] <= ordIndices[i - 1]) {
+          isStrictlyIncreasing = false;
+          break;
+        }
+      }
+
+      if (!isStrictlyIncreasing) {
+        const keepIndices = this.selectLongestIncreasingAnchors(existingInWindow, ordIndices);
+        const keepSet = new Set<string>();
+        for (const k of keepIndices) {
+          keepSet.add(existingInWindow[k]);
+        }
+        // Remove only the displaced minority anchor(s) so Steps 3A/3B/3C splice them
+        // cleanly next to their indisputable live DOM neighbors.
+        this.orderedIds = this.orderedIds.filter(
+          (id) => !existingInWindow.includes(id) || keepSet.has(id)
+        );
+        existingInWindow = existingInWindow.filter((id) => keepSet.has(id));
       }
     }
 
@@ -661,6 +677,107 @@ export class ConversationHydrator {
     return rightOrdIdx;
   }
 
+  /**
+   * Finds the longest strictly increasing subsequence of `ordIndices` so we move
+   * the fewest possible out-of-order anchors when reconciling a live DOM window.
+   * On ties (e.g. a 2-anchor inversion), prefers keeping the anchor whose recorded
+   * structural/scroll coordinate best agrees with its current neighbors in `orderedIds`.
+   */
+  private selectLongestIncreasingAnchors(ids: string[], ordIndices: number[]): number[] {
+    const n = ordIndices.length;
+    if (n <= 1) return ordIndices.map((_, i) => i);
+
+    const dp = new Array<number>(n).fill(1);
+    const prev = new Array<number>(n).fill(-1);
+
+    for (let i = 1; i < n; i++) {
+      for (let j = 0; j < i; j++) {
+        if (ordIndices[j] < ordIndices[i] && dp[j] + 1 > dp[i]) {
+          dp[i] = dp[j] + 1;
+          prev[i] = j;
+        }
+      }
+    }
+
+    let maxLen = 0;
+    for (let i = 0; i < n; i++) {
+      if (dp[i] > maxLen) maxLen = dp[i];
+    }
+
+    const tiedEnds: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (dp[i] === maxLen) tiedEnds.push(i);
+    }
+
+    const reconstruct = (endIdx: number): number[] => {
+      const seq: number[] = [];
+      let cur = endIdx;
+      while (cur !== -1) {
+        seq.push(cur);
+        cur = prev[cur];
+      }
+      return seq.reverse();
+    };
+
+    if (tiedEnds.length === 1) {
+      return reconstruct(tiedEnds[0]);
+    }
+
+    // Tie-break: score how well each candidate subsequence agrees with adjacent non-window items
+    const windowSet = new Set(ids);
+    const scoreSeq = (seq: number[]): number => {
+      let score = 0;
+      for (const idx of seq) {
+        const ordPos = ordIndices[idx];
+        const rec = this.cache.get(ids[idx]);
+        if (!rec) continue;
+        // Check immediate non-window left neighbor
+        if (ordPos > 0 && !windowSet.has(this.orderedIds[ordPos - 1])) {
+          const left = this.cache.get(this.orderedIds[ordPos - 1]);
+          if (left) {
+            const cmp = this.compareStructuralCoordinate(left, rec);
+            if (cmp !== null && cmp < 0) score += 4;
+            else if (
+              left.scrollFraction !== null &&
+              rec.scrollFraction !== null &&
+              left.scrollFraction <= rec.scrollFraction + 0.02
+            ) {
+              score += 1;
+            }
+          }
+        }
+        // Check immediate non-window right neighbor
+        if (ordPos + 1 < this.orderedIds.length && !windowSet.has(this.orderedIds[ordPos + 1])) {
+          const right = this.cache.get(this.orderedIds[ordPos + 1]);
+          if (right) {
+            const cmp = this.compareStructuralCoordinate(rec, right);
+            if (cmp !== null && cmp < 0) score += 4;
+            else if (
+              rec.scrollFraction !== null &&
+              right.scrollFraction !== null &&
+              rec.scrollFraction <= right.scrollFraction + 0.02
+            ) {
+              score += 1;
+            }
+          }
+        }
+      }
+      return score;
+    };
+
+    let bestSeq = reconstruct(tiedEnds[0]);
+    let bestScore = scoreSeq(bestSeq);
+    for (let t = 1; t < tiedEnds.length; t++) {
+      const candidate = reconstruct(tiedEnds[t]);
+      const score = scoreSeq(candidate);
+      if (score > bestScore) {
+        bestScore = score;
+        bestSeq = candidate;
+      }
+    }
+    return bestSeq;
+  }
+
   private findDisjointBlockInsertionIndex(blockIds: string[]): number {
     const blockRecords = blockIds
       .map((id) => this.cache.get(id))
@@ -693,6 +810,11 @@ export class ConversationHydrator {
           if (blockMidFraction + 0.02 < existing.scrollFraction) {
             return i;
           }
+          // If the newly scanned block is right at the top (<= 5%) while existing is lower (> 12%),
+          // always place the top block before it.
+          if (firstBlock.scrollFraction <= 0.05 && existing.scrollFraction > 0.12) {
+            return i;
+          }
         }
       }
     }
@@ -721,7 +843,8 @@ export class ConversationHydrator {
 
   /**
    * Enforces global monotonicity of explicit turnNumbers (and user-before-assistant within
-   * a composite turn) without ever breaking transitivity or scrambling unnumbered turns.
+   * a composite turn) and live DOM document order using minimal relocation rather than
+   * swapping distant slots into index 0.
    */
   private enforceStructuralInvariants(): void {
     if (this.orderedIds.length < 2) return;
@@ -743,11 +866,10 @@ export class ConversationHydrator {
       return;
     }
 
-    // 2. Partial-turnNumber / shellIndex case: stably sort ONLY the subset of slots that carry
-    //    explicit turnNumbers among themselves so unnumbered turns remain anchored in place.
+    // 2. Partial-turnNumber case: minimally relocate only out-of-order numbered records
+    //    relative to the longest increasing subsequence of numbered anchors.
     const numberedSlots = records.filter((r) => r.rec.turnNumber !== null);
     if (numberedSlots.length >= 2) {
-      const slotPositions = numberedSlots.map((r) => r.idx).sort((a, b) => a - b);
       const sortedNumbered = [...numberedSlots].sort((a, b) => {
         const tnDiff = a.rec.turnNumber! - b.rec.turnNumber!;
         if (tnDiff !== 0) return tnDiff;
@@ -755,12 +877,47 @@ export class ConversationHydrator {
         if (roleDiff !== 0) return roleDiff;
         return a.idx - b.idx;
       });
-      for (let i = 0; i < slotPositions.length; i++) {
-        this.orderedIds[slotPositions[i]] = sortedNumbered[i].id;
+      const expectedOrdIndices = sortedNumbered.map((r) => r.idx);
+      const isMono = expectedOrdIndices.every((v, i) => i === 0 || v > expectedOrdIndices[i - 1]);
+      if (!isMono) {
+        const keepIndices = this.selectLongestIncreasingAnchors(
+          sortedNumbered.map((r) => r.id),
+          expectedOrdIndices
+        );
+        const keepIds = new Set(keepIndices.map((k) => sortedNumbered[k].id));
+        const moved = sortedNumbered.filter((r) => !keepIds.has(r.id));
+        this.orderedIds = this.orderedIds.filter((id) => !moved.some((m) => m.id === id));
+
+        for (const item of moved) {
+          const itemIdxInSorted = sortedNumbered.findIndex((s) => s.id === item.id);
+          let insertAt = this.orderedIds.length;
+          // Place immediately before the first remaining greater numbered anchor,
+          // or immediately after the last remaining smaller numbered anchor.
+          let foundAfterSmaller = -1;
+          for (let k = itemIdxInSorted - 1; k >= 0; k--) {
+            const p = this.orderedIds.indexOf(sortedNumbered[k].id);
+            if (p !== -1) {
+              foundAfterSmaller = p + 1;
+              break;
+            }
+          }
+          let foundBeforeLarger = -1;
+          for (let k = itemIdxInSorted + 1; k < sortedNumbered.length; k++) {
+            const p = this.orderedIds.indexOf(sortedNumbered[k].id);
+            if (p !== -1) {
+              foundBeforeLarger = p;
+              break;
+            }
+          }
+          if (foundAfterSmaller !== -1) insertAt = foundAfterSmaller;
+          else if (foundBeforeLarger !== -1) insertAt = foundBeforeLarger;
+          this.orderedIds.splice(insertAt, 0, item.id);
+        }
       }
     }
 
-    // 3. Also ensure any currently connected live DOM nodes are strictly in live compareDocumentPosition order
+    // 3. Ensure any currently connected live DOM nodes are in live compareDocumentPosition order
+    //    using minimal LIS relocation (never teleporting a bottom node into slot 0).
     const connectedSlots: Array<{ pos: number; id: string; el: HTMLElement }> = [];
     for (let i = 0; i < this.orderedIds.length; i++) {
       const rec = this.cache.get(this.orderedIds[i]);
@@ -769,7 +926,6 @@ export class ConversationHydrator {
       }
     }
     if (connectedSlots.length >= 2) {
-      const positions = connectedSlots.map((s) => s.pos).sort((a, b) => a - b);
       const sortedConnected = [...connectedSlots].sort((a, b) => {
         if (a.el === b.el) return 0;
         const rel = a.el.compareDocumentPosition(b.el);
@@ -777,8 +933,41 @@ export class ConversationHydrator {
         if (rel & Node.DOCUMENT_POSITION_PRECEDING) return 1;
         return a.pos - b.pos;
       });
-      for (let i = 0; i < positions.length; i++) {
-        this.orderedIds[positions[i]] = sortedConnected[i].id;
+      const expectedPositions = sortedConnected.map((s) => s.pos);
+      const isMono = expectedPositions.every((v, i) => i === 0 || v > expectedPositions[i - 1]);
+      if (!isMono) {
+        const keepIndices = this.selectLongestIncreasingAnchors(
+          sortedConnected.map((s) => s.id),
+          expectedPositions
+        );
+        const keepIds = new Set(keepIndices.map((k) => sortedConnected[k].id));
+        const moved = sortedConnected.filter((s) => !keepIds.has(s.id));
+        const movedIdSet = new Set(moved.map((m) => m.id));
+        this.orderedIds = this.orderedIds.filter((id) => !movedIdSet.has(id));
+
+        for (const item of moved) {
+          const itemIdxInSorted = sortedConnected.findIndex((s) => s.id === item.id);
+          let insertAt = this.orderedIds.length;
+          let foundAfterPrev = -1;
+          for (let k = itemIdxInSorted - 1; k >= 0; k--) {
+            const p = this.orderedIds.indexOf(sortedConnected[k].id);
+            if (p !== -1) {
+              foundAfterPrev = p + 1;
+              break;
+            }
+          }
+          let foundBeforeNext = -1;
+          for (let k = itemIdxInSorted + 1; k < sortedConnected.length; k++) {
+            const p = this.orderedIds.indexOf(sortedConnected[k].id);
+            if (p !== -1) {
+              foundBeforeNext = p;
+              break;
+            }
+          }
+          if (foundAfterPrev !== -1) insertAt = foundAfterPrev;
+          else if (foundBeforeNext !== -1) insertAt = foundBeforeNext;
+          this.orderedIds.splice(insertAt, 0, item.id);
+        }
       }
     }
   }
@@ -1170,7 +1359,6 @@ export class ConversationHydrator {
 
     const runSweep = async (): Promise<DetectedMessageSummary[]> => {
       if (isStale()) return [];
-      const initial = this.harvestCurrentDom(root, conversationKey);
 
       const resolveActiveScroller = (): HTMLElement | null => {
         const currentAdapted = this.adapter.getMessageNodes(root);
@@ -1190,6 +1378,7 @@ export class ConversationHydrator {
       }
 
       if (!scrollContainer || scrollContainer.scrollHeight <= scrollContainer.clientHeight + 24) {
+        const initial = this.harvestCurrentDom(root, conversationKey);
         if (!isStale()) {
           this.hydratedConversationKeys.add(conversationKey);
         }
@@ -1200,6 +1389,21 @@ export class ConversationHydrator {
 
       const originalScrollTop = scrollContainer.scrollTop;
       const originalScrollBehavior = scrollContainer.style.scrollBehavior;
+
+      // On a forced rescan of a scrollable/virtualized chat when scrolled down (e.g., viewing Chapter 12),
+      // DO NOT pre-seed the cache with the bottom viewport before jumping to top—otherwise Chapter 12
+      // gets recorded at index 0 before Chapters 1..11 mount. Only capture pre-jump nodes to detect
+      // whether the virtualizer has finished swapping out the bottom viewport after jumping to top.
+      const preJumpElements = new Set<HTMLElement>();
+      const deferInitialHarvest = Boolean(options.force && originalScrollTop > 120);
+      if (deferInitialHarvest) {
+        for (const node of this.adapter.getMessageNodes(root)) {
+          preJumpElements.add(node.element);
+        }
+      } else {
+        this.harvestCurrentDom(root, conversationKey);
+      }
+
       let userInterrupted = false;
       let reachedEnd = false;
       let lastEmittedCount = this.cache.size;
@@ -1248,7 +1452,33 @@ export class ConversationHydrator {
         // Phase 1: Jump to top and wait until any lazy-prepended historical chunks settle
         this.scrollContainerTo(scrollContainer, 0);
         await this.waitForPaint(stepDelayMs);
-        if (isStale() || userInterrupted) return this.getOrderedSummaries();
+        if (isStale() || userInterrupted) {
+          if (!isStale() && this.cache.size === 0) {
+            this.harvestCurrentDom(root, conversationKey);
+          }
+          return this.getOrderedSummaries();
+        }
+
+        // If we jumped from deep down in a virtualized chat, wait up to ~2 short paint cycles
+        // for React to unmount the bottom viewport so we never seed the bottom turn at index 0.
+        if (deferInitialHarvest && preJumpElements.size > 0) {
+          for (let waitAttempt = 0; waitAttempt < 2; waitAttempt++) {
+            if (isStale() || userInterrupted) break;
+            const currentlyMounted = this.adapter.getMessageNodes(root);
+            const allStillFromBottom =
+              currentlyMounted.length > 0 &&
+              currentlyMounted.every((n) => preJumpElements.has(n.element));
+            if (!allStillFromBottom) break;
+            await this.waitForPaint(stepDelayMs);
+          }
+          if (isStale() || userInterrupted) {
+            if (!isStale() && this.cache.size === 0) {
+              this.harvestCurrentDom(root, conversationKey);
+            }
+            return this.getOrderedSummaries();
+          }
+        }
+
         this.promoteLazyImages(root);
         this.harvestCurrentDom(root, conversationKey);
         emitIncrementalProgressIfNeeded();
