@@ -10,6 +10,13 @@ import type {
   InlineNode,
   TimelineBlockNode,
   TimelineItemNode,
+  VectorIconPath,
+  VectorIconSpec,
+  VisualAlign,
+  VisualBoxBlockNode,
+  VisualGridBlockNode,
+  VisualRowBlockNode,
+  VisualTone,
 } from '../model/documentModel';
 import type { AssetManager } from '../packaging/assetManager';
 
@@ -118,6 +125,336 @@ export class VisualStructureExtractor {
       tone = 'info';
     }
     return { type: 'badge', text, tone };
+  }
+
+  /**
+   * Detects ChatGPT DIL multi-column grids (<div data-d-component="grid">) or CSS grid containers
+   * with >= 2 columns that do not wrap media tables, code blocks, or charts.
+   */
+  public isVisualGrid(el: Element, adapter: ChatGptDomAdapter): boolean {
+    if (this.isMessageShell(el)) return false;
+    const tag = el.tagName.toLowerCase();
+    if (!['div', 'section', 'ul', 'ol'].includes(tag)) return false;
+    if (el.querySelector('pre, table, canvas, .recharts-wrapper, .recharts-responsive-container')) {
+      return false;
+    }
+    const dComp = (el.getAttribute('data-d-component') ?? '').toLowerCase();
+    if (dComp === 'grid') {
+      const children = Array.from(el.children).filter((c) => !adapter.isUiChrome(c));
+      return children.length >= 2;
+    }
+    const cols = parseGridColumns(el);
+    if (cols >= 2) {
+      const children = Array.from(el.children).filter((c) => !adapter.isUiChrome(c));
+      return children.length >= 2 && !el.querySelector('img');
+    }
+    return false;
+  }
+
+  /**
+   * Extracts a multi-column grid into a VisualGridBlockNode, unwrapping grid-item shells.
+   */
+  public async extractVisualGrid(
+    el: Element,
+    adapter: ChatGptDomAdapter,
+    extractBlocksFn: (container: Element) => Promise<BlockNode[]>
+  ): Promise<VisualGridBlockNode> {
+    const rawCols = parseGridColumns(el);
+    const children = Array.from(el.children).filter((c) => !adapter.isUiChrome(c));
+    const columns = rawCols >= 2 ? Math.min(rawCols, 6) : Math.min(Math.max(children.length, 2), 4);
+    const items: BlockNode[] = [];
+
+    for (const child of children) {
+      const childDComp = (child.getAttribute('data-d-component') ?? '').toLowerCase();
+      if (childDComp === 'grid-item') {
+        const inner = await extractBlocksFn(child);
+        if (inner.length === 1) {
+          items.push(inner[0]);
+        } else if (inner.length > 1) {
+          items.push({ type: 'visualBox', surface: 'plain', children: inner });
+        }
+        continue;
+      }
+
+      if (this.isVisualBox(child, adapter)) {
+        items.push(await this.extractVisualBox(child, adapter, extractBlocksFn));
+        continue;
+      }
+
+      const extracted = await extractBlocksFn(child);
+      if (extracted.length === 1) {
+        items.push(extracted[0]);
+      } else if (extracted.length > 1) {
+        items.push({ type: 'visualBox', surface: 'plain', children: extracted });
+      }
+    }
+
+    return {
+      type: 'visualGrid',
+      columns,
+      items,
+    };
+  }
+
+  /**
+   * Detects ChatGPT DIL horizontal rows (<div data-d-component="row">) carrying inline headers
+   * like title + status badge. Strictly skips media rows containing <img>, tables, code, or charts
+   * so existing image-text layouts unwrap cleanly.
+   */
+  public isVisualRow(el: Element, adapter: ChatGptDomAdapter): boolean {
+    if (this.isMessageShell(el)) return false;
+    const tag = el.tagName.toLowerCase();
+    if (!['div', 'header', 'section'].includes(tag)) return false;
+    const dComp = (el.getAttribute('data-d-component') ?? '').toLowerCase();
+    if (dComp !== 'row') return false;
+    if (
+      el.querySelector(
+        'img, picture, table, pre, canvas, .recharts-wrapper, .recharts-responsive-container, ul, ol'
+      )
+    ) {
+      return false;
+    }
+    const children = Array.from(el.children).filter((c) => !adapter.isUiChrome(c));
+    if (children.length < 2 || children.length > 6) return false;
+    const justify = (el.getAttribute('data-d-justify') ?? '').toLowerCase();
+    const hasBadge = Boolean(el.querySelector('[data-d-component="badge"], [data-badge], [data-status-badge]'));
+    const hasIcon = children.some((c) => {
+      const s = c.tagName.toLowerCase() === 'svg' ? c : c.querySelector(':scope > svg');
+      return Boolean(s && !this.isArrowLikeSvg(s));
+    });
+    return justify === 'between' || justify === 'center' || justify === 'end' || hasBadge || hasIcon;
+  }
+
+  /**
+   * Extracts a DIL horizontal row into a VisualRowBlockNode.
+   */
+  public async extractVisualRow(
+    el: Element,
+    adapter: ChatGptDomAdapter,
+    extractBlocksFn: (container: Element) => Promise<BlockNode[]>
+  ): Promise<VisualRowBlockNode> {
+    const justifyRaw = (el.getAttribute('data-d-justify') ?? '').toLowerCase();
+    const justify: VisualRowBlockNode['justify'] =
+      justifyRaw === 'between' || justifyRaw === 'center' || justifyRaw === 'end' || justifyRaw === 'start'
+        ? justifyRaw
+        : 'start';
+    const alignRaw = (el.getAttribute('data-d-align') ?? '').toLowerCase();
+    const align: VisualAlign | undefined =
+      alignRaw === 'center' || alignRaw === 'end' || alignRaw === 'start' ? alignRaw : undefined;
+
+    const items: BlockNode[] = [];
+    for (const child of Array.from(el.children)) {
+      if (adapter.isUiChrome(child)) continue;
+      const badge = this.extractVisualBadge(child);
+      if (badge) {
+        items.push({ type: 'paragraph', children: [badge] });
+        continue;
+      }
+      const tag = child.tagName.toLowerCase();
+      if (tag === 'p' || this.getVisualTitleLevel(child) !== null || /^h[1-6]$/.test(tag)) {
+        // Extract paragraph/heading via parent container semantics
+        const wrapperBlocks = await extractBlocksFn(child);
+        if (wrapperBlocks.length === 1) {
+          const only = wrapperBlocks[0];
+          if (only.type === 'paragraph') {
+            const meta = this.extractParagraphVisualMeta(child);
+            items.push({ ...only, ...meta });
+          } else {
+            items.push(only);
+          }
+        } else if (wrapperBlocks.length > 0) {
+          items.push(...wrapperBlocks);
+        } else {
+          const txt = (child.textContent ?? '').replace(/\s+/g, ' ').trim();
+          if (txt) {
+            const meta = this.extractParagraphVisualMeta(child);
+            items.push({ type: 'paragraph', children: [{ type: 'text', value: txt }], ...meta });
+          }
+        }
+        continue;
+      }
+
+      if (this.isVisualBox(child, adapter)) {
+        items.push(await this.extractVisualBox(child, adapter, extractBlocksFn));
+        continue;
+      }
+
+      const nested = await extractBlocksFn(child);
+      items.push(...nested);
+    }
+
+    return {
+      type: 'visualRow',
+      justify,
+      align,
+      items,
+    };
+  }
+
+  /**
+   * Detects structured ChatGPT DIL boxes (bordered, tinted surface, or icon+label tiles,
+   * including short labels like "فایل‌ها" or "Registry"). Excludes explicit semantic callouts,
+   * timelines, charts, arrow-only connectors, and unstyled plain wrappers.
+   */
+  public isVisualBox(el: Element, adapter: ChatGptDomAdapter): boolean {
+    if (this.isMessageShell(el)) return false;
+    const tag = el.tagName.toLowerCase();
+    if (!['div', 'section'].includes(tag)) return false;
+
+    // Never intercept explicit semantic callouts/notes
+    if (
+      el.getAttribute('role') === 'note' ||
+      el.hasAttribute('data-callout') ||
+      /\b(callout|admonition|info-box|note-box|tip-box|warning-box|summary-card)\b/i.test(
+        el.className?.toString?.() ?? ''
+      )
+    ) {
+      return false;
+    }
+
+    if (el.querySelector('pre, table, canvas, .recharts-wrapper, .recharts-responsive-container')) {
+      return false;
+    }
+    if (el.querySelectorAll('img').length >= 1) {
+      return false;
+    }
+    if (this.isTimelineContainer(el, adapter) || this.isFlowDiagramContainer(el, adapter)) {
+      return false;
+    }
+    if (this.inspectConnector(el).isConnector) {
+      return false;
+    }
+
+    const dComp = (el.getAttribute('data-d-component') ?? '').toLowerCase();
+    if (dComp !== 'box') return false;
+
+    const meta = parseVisualBoxMeta(el);
+    const hasLeadingIcon = Boolean(this.findLeadingNonArrowIcon(el));
+    const hasNestedStructure = Boolean(
+      el.querySelector(
+        '[data-d-component="grid"], [data-d-component="row"], [data-d-component="badge"], [data-d-component="icon"]'
+      )
+    );
+    const hasStyleSignal = Boolean(meta.hasBorder || meta.surface === 'tinted' || hasLeadingIcon || hasNestedStructure);
+    if (!hasStyleSignal) return false;
+
+    const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (!text && !hasLeadingIcon) return false;
+    if (text.length > 2200) return false;
+
+    return true;
+  }
+
+  /**
+   * Extracts a structured DIL box into a VisualBoxBlockNode preserving border color,
+   * surface fill, alignment, optional leading icon, optional header row (title + badge), and nested blocks.
+   */
+  public async extractVisualBox(
+    el: Element,
+    _adapter: ChatGptDomAdapter,
+    extractBlocksFn: (container: Element) => Promise<BlockNode[]>
+  ): Promise<VisualBoxBlockNode> {
+    const meta = parseVisualBoxMeta(el);
+    const icon = this.findLeadingNonArrowIcon(el);
+    const rawBlocks = await extractBlocksFn(el);
+
+    let title: string | undefined;
+    let badge: BadgeNode | undefined;
+    let children = [...rawBlocks];
+
+    // Promote leading visualRow [title, badge] into structured box header
+    if (children.length > 0 && children[0].type === 'visualRow') {
+      const header = extractHeaderFromRow(children[0]);
+      if (header) {
+        title = header.title;
+        badge = header.badge;
+        children = children.slice(1);
+      }
+    }
+
+    return {
+      type: 'visualBox',
+      surface: meta.surface,
+      hasBorder: meta.hasBorder,
+      borderTone: meta.borderTone,
+      borderColorRgb: meta.borderColorRgb,
+      align: meta.align,
+      icon,
+      title,
+      badge,
+      children,
+    };
+  }
+
+  /**
+   * Extracts subtle typography metadata (size, muted/danger tone, alignment) from DIL text nodes.
+   */
+  public extractParagraphVisualMeta(el: Element): {
+    size?: 'xs' | 'sm' | 'md';
+    tone?: 'default' | 'muted' | 'danger';
+    align?: VisualAlign;
+  } {
+    const meta: {
+      size?: 'xs' | 'sm' | 'md';
+      tone?: 'default' | 'muted' | 'danger';
+      align?: VisualAlign;
+    } = {};
+
+    const sizeAttr = (
+      el.getAttribute('data-d-size') ||
+      el.getAttribute('data-size') ||
+      ''
+    ).toLowerCase();
+    if (sizeAttr === 'xs') meta.size = 'xs';
+    else if (sizeAttr === 'sm') meta.size = 'sm';
+
+    const rawStyle = el.getAttribute('style') ?? '';
+    const colorAttr = (el.getAttribute('data-color') || el.getAttribute('data-d-color') || '').toLowerCase();
+    const colorHint = `${rawStyle} ${colorAttr}`.toLowerCase();
+    if (
+      /--color-text-danger|--color-danger|\btext-danger\b|\btext-red\b|\bdanger\b/.test(colorHint)
+    ) {
+      meta.tone = 'danger';
+    } else if (
+      /--color-text-secondary|--color-text-muted|--color-text-tertiary|\bsecondary\b|\bmuted\b/.test(
+        colorHint
+      )
+    ) {
+      meta.tone = 'muted';
+    }
+
+    const alignAttr = (el.getAttribute('data-d-align') || '').toLowerCase();
+    if (alignAttr === 'center' || /text-align\s*:\s*center/i.test(rawStyle)) {
+      meta.align = 'center';
+    } else if (alignAttr === 'end' || /text-align\s*:\s*right/i.test(rawStyle)) {
+      meta.align = 'end';
+    } else if (alignAttr === 'start') {
+      meta.align = 'start';
+    }
+
+    return meta;
+  }
+
+  private findLeadingNonArrowIcon(el: Element): VectorIconSpec | undefined {
+    for (const child of Array.from(el.children)) {
+      const tag = child.tagName.toLowerCase();
+      if (tag === 'svg') {
+        if (!this.isArrowLikeSvg(child)) {
+          return extractVectorIconFromElement(child) ?? undefined;
+        }
+        return undefined;
+      }
+      // If first meaningful child is text/heading/row/grid/box, stop looking
+      if ((child.textContent ?? '').trim().length > 0) {
+        return undefined;
+      }
+      // Check single empty wrapper containing an icon svg
+      const innerSvg = child.querySelector(':scope > svg');
+      if (innerSvg && !this.isArrowLikeSvg(innerSvg) && (child.textContent ?? '').trim().length === 0) {
+        return extractVectorIconFromElement(innerSvg) ?? undefined;
+      }
+    }
+    return undefined;
   }
 
   /**
@@ -530,7 +867,8 @@ export class VisualStructureExtractor {
       parsed.direction,
       parsed.stages,
       assetManager,
-      extractBlocksFn
+      extractBlocksFn,
+      this.hasVisualCardFrame(el)
     );
   }
 
@@ -547,7 +885,8 @@ export class VisualStructureExtractor {
       match.direction,
       match.stages,
       assetManager,
-      extractBlocksFn
+      extractBlocksFn,
+      false
     );
   }
 
@@ -639,8 +978,9 @@ export class VisualStructureExtractor {
    */
   public async extractVisualCallout(
     el: Element,
-    adapter: ChatGptDomAdapter,
-    extractBlocksFn: (container: Element) => Promise<BlockNode[]>
+    _adapter: ChatGptDomAdapter,
+    extractBlocksFn: (container: Element) => Promise<BlockNode[]>,
+    _assetManager?: AssetManager
   ): Promise<CalloutBlockNode> {
     const variant = this.inferCalloutVariant(el);
     let title =
@@ -689,9 +1029,6 @@ export class VisualStructureExtractor {
       title = undefined;
     }
 
-    // Also ignore unused adapter param cleanly
-    void adapter;
-
     return {
       type: 'callout',
       title,
@@ -707,7 +1044,8 @@ export class VisualStructureExtractor {
     direction: 'horizontal' | 'vertical',
     stageRefs: StageElementRef[],
     assetManager: AssetManager,
-    extractBlocksFn: (container: Element) => Promise<BlockNode[]>
+    extractBlocksFn: (container: Element) => Promise<BlockNode[]>,
+    outerFramed?: boolean
   ): Promise<FlowDiagramBlockNode> {
     const stages: FlowStageNode[] = [];
 
@@ -727,6 +1065,7 @@ export class VisualStructureExtractor {
       type: 'flowDiagram',
       title,
       direction,
+      outerFramed: outerFramed || undefined,
       stages,
       assetId: null,
       status: 'preserved',
@@ -771,8 +1110,11 @@ export class VisualStructureExtractor {
     extractBlocksFn: (container: Element) => Promise<BlockNode[]>
   ): Promise<FlowStageNode> {
     const rawBlocks = await extractBlocksFn(stageEl);
+    const visualMeta = parseVisualBoxMeta(stageEl);
+    const icon = this.findLeadingNonArrowIcon(stageEl);
 
     let badge: string | undefined;
+    let headerBadge: BadgeNode | undefined;
     let title = '';
     let subtitle: string | undefined;
     let bodyBlocks = [...rawBlocks];
@@ -786,8 +1128,18 @@ export class VisualStructureExtractor {
       }
     }
 
+    // Promote leading DIL header row (title + status pill badge) into stage title + headerBadge
+    if (!title && bodyBlocks.length > 0 && bodyBlocks[0].type === 'visualRow') {
+      const rowHeader = extractHeaderFromRow(bodyBlocks[0]);
+      if (rowHeader) {
+        title = rowHeader.title;
+        headerBadge = rowHeader.badge;
+        bodyBlocks = bodyBlocks.slice(1);
+      }
+    }
+
     // Extract clear primary stage title
-    if (bodyBlocks.length > 0) {
+    if (!title && bodyBlocks.length > 0) {
       const first = bodyBlocks[0];
       if (first.type === 'heading') {
         title = inlineNodesToPlainText(first.children).trim();
@@ -861,11 +1213,18 @@ export class VisualStructureExtractor {
     return {
       id: `stage-${index + 1}`,
       badge,
+      headerBadge,
       title,
       subtitle,
       blocks: bodyBlocks,
       connectorAfter,
       connectorLabel,
+      surface: visualMeta.surface,
+      hasBorder: visualMeta.hasBorder,
+      borderTone: visualMeta.borderTone,
+      borderColorRgb: visualMeta.borderColorRgb,
+      align: visualMeta.align,
+      icon,
     };
   }
 
@@ -1326,15 +1685,33 @@ export class VisualStructureExtractor {
     }
 
     // Single/multi-<path> arrow: require EITHER a multi-subpath shaft+head (>= 2 'M' commands across paths,
-    // or >= 2 paths where one is a straight H/V shaft) OR a closed arrow shape (Z with >= 6 commands).
-    // Strictly rejects simple 2-segment checkmarks (M4 12 L9 17 L20 6) and decorative chevrons!
+    // or >= 2 paths where one is a straight H/V shaft) OR a closed arrow shape (Z with >= 5 segments),
+    // including ChatGPT DIL filled rounded-cap arrow icons (e.g. `M...a1 1 0 0 1...l-5-5...V6...v9.586...Z`).
+    // Strictly rejects checkmarks, gears, folders, databases, refresh, and trash icons!
     if (paths.length >= 1 && paths.length <= 2 && totalPrimitives <= 3) {
       const validPaths = paths.every((p) => {
         const d = (p.getAttribute('d') ?? '').trim();
-        if (!d || d.length > 160) return false;
-        if (/[aA]/.test(d)) return false;
+        if (!d || d.length > 350) return false;
         const curveCommands = d.match(/[cCsSqQtT]/g)?.length ?? 0;
-        return curveCommands <= 1 && /[lLhHvV]/.test(d);
+        if (curveCommands > 1 || !/[lLhHvV]/.test(d)) return false;
+        if (/[aA]/.test(d)) {
+          // Only allow small rounded-cap arcs (radius <= 2.2) characteristic of filled UI arrow icons
+          const arcRe = /[aA]\s*([-+]?\d*\.?\d+)[,\s]+([-+]?\d*\.?\d+)/g;
+          let m: RegExpExecArray | null;
+          let arcCount = 0;
+          while ((m = arcRe.exec(d)) !== null) {
+            arcCount += 1;
+            const rx = Math.abs(parseFloat(m[1]));
+            const ry = Math.abs(parseFloat(m[2]));
+            if (rx > 2.2 || ry > 2.2 || arcCount > 6) return false;
+          }
+          // Rounded-cap filled arrow must be closed, single-path, single-subpath, and have a true axis shaft
+          if (paths.length !== 1 || !/[zZ]\s*$/.test(d)) return false;
+          if ((d.match(/[mM]/g) ?? []).length !== 1) return false;
+          if (!/[hHvV]\s*[-+]?\d/.test(d) && !this.pathHasAxisAlignedShaft(d)) return false;
+          if ((d.match(/[lL]/g) ?? []).length < 3) return false;
+        }
+        return true;
       });
       if (!validPaths) return false;
 
@@ -1394,6 +1771,16 @@ export class VisualStructureExtractor {
       const y2 = parseFloat(line.getAttribute('y2') ?? '0');
       if (Math.abs(x2 - x1) > Math.abs(y2 - y1)) return 'horizontal';
       if (Math.abs(y2 - y1) > Math.abs(x2 - x1)) return 'vertical';
+    }
+
+    // Check filled single-path arrow shaft orientation (V/v => vertical, H/h => horizontal)
+    const pathEl = svg.querySelector('path');
+    if (pathEl) {
+      const d = pathEl.getAttribute('d') ?? '';
+      const hasVertShaft = /[vV]\s*[-+]?\d/.test(d);
+      const hasHorizShaft = /[hH]\s*[-+]?\d/.test(d);
+      if (hasVertShaft && !hasHorizShaft) return 'vertical';
+      if (hasHorizShaft && !hasVertShaft) return 'horizontal';
     }
 
     const rect = typeof svg.getBoundingClientRect === 'function' ? svg.getBoundingClientRect() : null;
@@ -1497,20 +1884,39 @@ export class VisualStructureExtractor {
       el.hasAttribute('data-stage') ||
       el.hasAttribute('data-node') ||
       el.hasAttribute('data-card') ||
-      el.hasAttribute('data-callout')
+      el.hasAttribute('data-callout') ||
+      el.hasAttribute('data-d-has-border')
     ) {
       return true;
     }
 
+    const rawStyle = el.getAttribute('style') ?? '';
     const inlineStyle = (el as HTMLElement).style;
+    const hasRawBorder = /(?:^|;)\s*border(?:-(?:top|right|bottom|left))?\s*:\s*(?!none\b|0(?:px)?\b)/i.test(
+      rawStyle
+    );
+    const hasRawPadding = /(?:^|;)\s*padding(?:-(?:block|inline|top|right|bottom|left))?\s*:/i.test(
+      rawStyle
+    );
+    const bgMatch = rawStyle.match(/(?:^|;)\s*background(?:-color)?\s*:\s*([^;]+)/i);
+    const hasRawBg = Boolean(bgMatch && !isTransparentColor(bgMatch[1]));
+
+    if (hasRawBorder || (hasRawBg && hasRawPadding)) {
+      return true;
+    }
+
     if (inlineStyle) {
       const hasInlineBorder =
         Boolean(inlineStyle.border && !/none|0px/i.test(inlineStyle.border)) ||
         Boolean(inlineStyle.borderLeft && !/none|0px/i.test(inlineStyle.borderLeft)) ||
         parseFloat(inlineStyle.borderWidth || '0') >= 1;
+      const hasInlinePadding =
+        (Boolean(inlineStyle.padding) && parseFloat(inlineStyle.padding) >= 6) ||
+        Boolean(inlineStyle.paddingBlock) ||
+        Boolean(inlineStyle.paddingInline);
       const hasInlineBg =
         Boolean(inlineStyle.backgroundColor && !isTransparentColor(inlineStyle.backgroundColor)) &&
-        Boolean(inlineStyle.padding && parseFloat(inlineStyle.padding) >= 6);
+        hasInlinePadding;
       if (hasInlineBorder || hasInlineBg) return true;
     }
 
@@ -2100,9 +2506,24 @@ function blocksToPlainLines(blocks: BlockNode[]): string[] {
         break;
       }
       case 'blockquote':
-      case 'callout': {
+      case 'callout':
+      case 'visualBox': {
+        if (b.type === 'visualBox' && (b.title || b.badge)) {
+          const head = [b.title, b.badge ? `[${b.badge.text}]` : ''].filter(Boolean).join(' ');
+          if (head) lines.push(head);
+        }
         const inner = blocksToPlainLines(b.children);
         lines.push(...inner);
+        break;
+      }
+      case 'visualRow': {
+        const parts = blocksToPlainLines(b.items);
+        if (parts.length > 0) lines.push(parts.join(' · '));
+        break;
+      }
+      case 'visualGrid': {
+        const parts = blocksToPlainLines(b.items);
+        lines.push(...parts);
         break;
       }
       case 'codeBlock': {
@@ -2120,6 +2541,339 @@ function blocksToPlainLines(blocks: BlockNode[]): string[] {
     }
   }
   return lines;
+}
+
+// ─── DIL Visual Box / Grid / Icon Parsing Helpers ────────────────────────────
+
+function extractHeaderFromRow(row: VisualRowBlockNode): { title: string; badge?: BadgeNode } | null {
+  if (row.items.length < 2) return null;
+  let title: string | undefined;
+  let badge: BadgeNode | undefined;
+
+  for (const item of row.items) {
+    if (item.type === 'paragraph' && item.children.length === 1 && item.children[0].type === 'badge') {
+      if (!badge) badge = item.children[0];
+      else return null;
+    } else if (item.type === 'heading' || item.type === 'paragraph') {
+      const txt = inlineNodesToPlainText(item.children).replace(/\s+/g, ' ').trim();
+      if (!txt) continue;
+      if (!title) title = txt;
+      else return null;
+    } else {
+      return null;
+    }
+  }
+
+  if (!title) return null;
+  return { title, badge };
+}
+
+function parseGridColumns(el: Element): number {
+  const rawStyle = el.getAttribute('style') ?? '';
+  const matchRepeat = rawStyle.match(/grid-template-columns\s*:\s*repeat\(\s*(\d+)/i);
+  if (matchRepeat) {
+    return parseInt(matchRepeat[1], 10) || 0;
+  }
+  const matchList = rawStyle.match(/grid-template-columns\s*:\s*([^;]+)/i);
+  if (matchList) {
+    const val = matchList[1].trim();
+    if (val && val !== 'none') {
+      const tracks = val.split(/\s+(?![^()]*\))/).filter(Boolean);
+      if (tracks.length >= 2) return tracks.length;
+    }
+  }
+  const cls = el.className?.toString?.() ?? '';
+  const clsMatch = cls.match(/\bgrid-cols-(\d+)\b/);
+  if (clsMatch) {
+    return parseInt(clsMatch[1], 10) || 0;
+  }
+  const style = getSafeComputedStyle(el);
+  if (style && style.display.includes('grid') && style.gridTemplateColumns) {
+    const computed = style.gridTemplateColumns.trim();
+    if (computed && computed !== 'none') {
+      const tracks = computed.split(/\s+(?![^()]*\))/).filter(Boolean);
+      if (tracks.length >= 2) return tracks.length;
+    }
+  }
+  return 0;
+}
+
+function parseColorToRgb(raw: string | null | undefined): [number, number, number] | undefined {
+  if (!raw) return undefined;
+  const s = raw.trim().toLowerCase();
+
+  // CSS custom property semantic fallbacks
+  if (s.includes('--color-text-danger') || s.includes('--color-danger')) return [220, 38, 38];
+  if (s.includes('--color-text-success') || s.includes('--color-success')) return [22, 163, 74];
+  if (s.includes('--color-text-warning') || s.includes('--color-warning')) return [217, 119, 6];
+  if (s.includes('--color-text-info') || s.includes('--color-info')) return [37, 99, 235];
+  if (s.includes('--color-text-secondary') || s.includes('--color-text-muted')) return [100, 116, 139];
+
+  const rgbMatch = s.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+  if (rgbMatch) {
+    return [
+      Math.min(255, parseInt(rgbMatch[1], 10)),
+      Math.min(255, parseInt(rgbMatch[2], 10)),
+      Math.min(255, parseInt(rgbMatch[3], 10)),
+    ];
+  }
+
+  const hexMatch = s.match(/#([0-9a-f]{3}|[0-9a-f]{6})\b/);
+  if (hexMatch) {
+    const hex = hexMatch[1];
+    if (hex.length === 3) {
+      return [
+        parseInt(hex[0] + hex[0], 16),
+        parseInt(hex[1] + hex[1], 16),
+        parseInt(hex[2] + hex[2], 16),
+      ];
+    }
+    return [
+      parseInt(hex.slice(0, 2), 16),
+      parseInt(hex.slice(2, 4), 16),
+      parseInt(hex.slice(4, 6), 16),
+    ];
+  }
+
+  return undefined;
+}
+
+function classifyColorTone(rgb?: [number, number, number], hint?: string): VisualTone {
+  const h = (hint ?? '').toLowerCase();
+  if (/\b(danger|error|destructive|red|critical)\b/.test(h)) return 'danger';
+  if (/\b(success|emerald|green|positive)\b/.test(h)) return 'success';
+  if (/\b(warning|warn|amber|yellow|orange|caution)\b/.test(h)) return 'warning';
+  if (/\b(info|blue|sky|cyan|teal)\b/.test(h)) return 'info';
+
+  if (rgb) {
+    const [r, g, b] = rgb;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    if (max - min >= 40) {
+      if (g > r + 35 && g >= b + 20) return 'success';
+      if (r > g + 55 && r > b + 55) return 'danger';
+      if (r > 180 && g > 110 && b < 90) return 'warning';
+      if (b > r + 40 && b >= g) return 'info';
+    }
+  }
+  return 'neutral';
+}
+
+function parseVisualBoxMeta(el: Element): {
+  surface?: 'plain' | 'tinted' | 'card';
+  hasBorder?: boolean;
+  borderTone?: VisualTone;
+  borderColorRgb?: [number, number, number];
+  align?: VisualAlign;
+} {
+  const rawStyle = el.getAttribute('style') ?? '';
+  const alignAttr = (el.getAttribute('data-d-align') ?? '').toLowerCase();
+  const variantAttr = (el.getAttribute('data-d-variant') ?? '').toLowerCase();
+  const cls = el.className?.toString?.() ?? '';
+
+  const align: VisualAlign | undefined =
+    alignAttr === 'center' || /\b(items-center|text-center)\b/.test(cls) || /text-align\s*:\s*center/i.test(rawStyle)
+      ? 'center'
+      : alignAttr === 'end' || /text-align\s*:\s*right/i.test(rawStyle)
+        ? 'end'
+        : alignAttr === 'start'
+          ? 'start'
+          : undefined;
+
+  const borderMatch = rawStyle.match(/(?:^|;)\s*border\s*:\s*([^;]+)/i);
+  const borderVal = borderMatch?.[1]?.trim() ?? '';
+  const hasStyleBorder = Boolean(borderVal && !/^(none|0(px)?)\b/i.test(borderVal));
+  const hasBorderAttr = el.hasAttribute('data-d-has-border');
+  const hasBorderClass = /\b(border|border-[24]|ring-1|ring-2)\b/.test(cls);
+
+  let hasBorder = hasBorderAttr || hasStyleBorder || hasBorderClass;
+  let borderColorRgb: [number, number, number] | undefined;
+  let borderTone: VisualTone | undefined;
+
+  if (hasBorder) {
+    borderColorRgb = parseColorToRgb(borderVal);
+    if (!borderColorRgb) {
+      const bcMatch = rawStyle.match(/(?:^|;)\s*border-color\s*:\s*([^;]+)/i);
+      borderColorRgb = parseColorToRgb(bcMatch?.[1]);
+    }
+    if (!borderColorRgb) {
+      const st = getSafeComputedStyle(el);
+      if (st && st.borderTopStyle !== 'none' && parseFloat(st.borderTopWidth) >= 1) {
+        borderColorRgb = parseColorToRgb(st.borderTopColor);
+      } else if (!hasBorderAttr && !hasStyleBorder && !hasBorderClass) {
+        hasBorder = false;
+      }
+    }
+    const tone = classifyColorTone(borderColorRgb, `${borderVal} ${cls}`);
+    if (tone !== 'neutral') {
+      borderTone = tone;
+    } else if (borderColorRgb) {
+      // Skip default light slate/gray border RGB so renderer uses crisp neutral token
+      const [r, g, b] = borderColorRgb;
+      if (Math.max(r, g, b) - Math.min(r, g, b) < 20) {
+        borderColorRgb = undefined;
+      }
+    }
+  }
+
+  const bgMatch = rawStyle.match(/(?:^|;)\s*background(?:-color)?\s*:\s*([^;]+)/i);
+  const bgVal = bgMatch?.[1]?.trim() ?? '';
+  const hasRawTintedBg =
+    Boolean(bgVal) &&
+    !isTransparentColor(bgVal) &&
+    !/^(#fff|#ffffff|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\)|white)$/i.test(bgVal);
+  const hasBgVarTint = /--color-surface-(?:secondary|tertiary|subtle)|--color-bg-(?:secondary|muted)/i.test(bgVal);
+  const hasBgClassTint = /\b(bg-slate-(?:50|100)|bg-gray-(?:50|100)|bg-zinc-(?:50|100)|bg-neutral-(?:50|100)|bg-muted)\b/.test(
+    cls
+  );
+  const isTinted = hasBgVarTint || hasRawTintedBg || hasBgClassTint || variantAttr === 'subtle' || variantAttr === 'soft';
+
+  let surface: 'plain' | 'tinted' | 'card' | undefined;
+  if (isTinted) {
+    surface = 'tinted';
+  } else if (hasBorder) {
+    surface = 'card';
+  } else if (variantAttr === 'transparent') {
+    surface = 'plain';
+  }
+
+  return {
+    surface,
+    hasBorder: hasBorder || undefined,
+    borderTone,
+    borderColorRgb,
+    align,
+  };
+}
+
+function extractVectorIconFromElement(svg: Element): VectorIconSpec | null {
+  if (svg.tagName.toLowerCase() !== 'svg') return null;
+  if (svg.querySelector('text, image, foreignObject')) return null;
+
+  const rawStyle = svg.getAttribute('style') ?? '';
+  const viewBox = svg.getAttribute('viewBox') || '0 0 24 24';
+
+  const fsMatch = rawStyle.match(/font-size\s*:\s*([\d.]+)\s*px/i);
+  const widthAttr = parseFloat(svg.getAttribute('width') ?? '');
+  const heightAttr = parseFloat(svg.getAttribute('height') ?? '');
+  const sizePx = fsMatch
+    ? Math.max(10, Math.min(40, parseFloat(fsMatch[1])))
+    : !Number.isNaN(widthAttr) && widthAttr >= 8 && widthAttr <= 40
+      ? widthAttr
+      : !Number.isNaN(heightAttr) && heightAttr >= 8 && heightAttr <= 40
+        ? heightAttr
+        : 20;
+
+  const colorMatch = rawStyle.match(/(?:^|;)\s*color\s*:\s*([^;]+)/i);
+  const rawColor = colorMatch?.[1]?.trim() || svg.getAttribute('color') || '';
+  const colorRgb = parseColorToRgb(rawColor);
+  const tone = classifyColorTone(colorRgb, rawColor);
+
+  const svgFill = (svg.getAttribute('fill') ?? '').toLowerCase();
+  const svgStroke = (svg.getAttribute('stroke') ?? '').toLowerCase();
+  const defaultStrokeMode = svgFill === 'none' && svgStroke !== 'none';
+
+  const paths: VectorIconPath[] = [];
+  for (const p of Array.from(svg.querySelectorAll('path'))) {
+    const d = (p.getAttribute('d') ?? '').trim();
+    if (!d) continue;
+    const fillAttr = (p.getAttribute('fill') ?? '').toLowerCase();
+    const strokeAttr = (p.getAttribute('stroke') ?? '').toLowerCase();
+    const isStroke =
+      fillAttr === 'none' || (defaultStrokeMode && !fillAttr) || Boolean(strokeAttr && strokeAttr !== 'none' && !fillAttr);
+    const sw = parseFloat(p.getAttribute('stroke-width') ?? '');
+    const fr = (p.getAttribute('fill-rule') ?? '').toLowerCase();
+    const cr = (p.getAttribute('clip-rule') ?? '').toLowerCase();
+    paths.push({
+      d,
+      fillRule: fr === 'evenodd' ? 'evenodd' : fr === 'nonzero' ? 'nonzero' : undefined,
+      clipRule: cr === 'evenodd' ? 'evenodd' : cr === 'nonzero' ? 'nonzero' : undefined,
+      stroke: isStroke || undefined,
+      strokeWidth: !Number.isNaN(sw) && sw > 0 ? sw : undefined,
+    });
+  }
+
+  const circles: NonNullable<VectorIconSpec['circles']> = [];
+  for (const c of Array.from(svg.querySelectorAll('circle'))) {
+    const cx = parseFloat(c.getAttribute('cx') ?? '0');
+    const cy = parseFloat(c.getAttribute('cy') ?? '0');
+    const r = parseFloat(c.getAttribute('r') ?? '0');
+    if (r <= 0) continue;
+    const isStroke = (c.getAttribute('fill') ?? '').toLowerCase() === 'none' || defaultStrokeMode;
+    const sw = parseFloat(c.getAttribute('stroke-width') ?? '');
+    circles.push({ cx, cy, r, stroke: isStroke || undefined, strokeWidth: !Number.isNaN(sw) && sw > 0 ? sw : undefined });
+  }
+
+  const rects: NonNullable<VectorIconSpec['rects']> = [];
+  for (const rc of Array.from(svg.querySelectorAll('rect'))) {
+    const x = parseFloat(rc.getAttribute('x') ?? '0');
+    const y = parseFloat(rc.getAttribute('y') ?? '0');
+    const width = parseFloat(rc.getAttribute('width') ?? '0');
+    const height = parseFloat(rc.getAttribute('height') ?? '0');
+    if (width <= 0 || height <= 0) continue;
+    const rx = parseFloat(rc.getAttribute('rx') ?? '');
+    const isStroke = (rc.getAttribute('fill') ?? '').toLowerCase() === 'none' || defaultStrokeMode;
+    const sw = parseFloat(rc.getAttribute('stroke-width') ?? '');
+    rects.push({
+      x,
+      y,
+      width,
+      height,
+      rx: !Number.isNaN(rx) && rx > 0 ? rx : undefined,
+      stroke: isStroke || undefined,
+      strokeWidth: !Number.isNaN(sw) && sw > 0 ? sw : undefined,
+    });
+  }
+
+  const lines: NonNullable<VectorIconSpec['lines']> = [];
+  for (const l of Array.from(svg.querySelectorAll('line'))) {
+    const x1 = parseFloat(l.getAttribute('x1') ?? '0');
+    const y1 = parseFloat(l.getAttribute('y1') ?? '0');
+    const x2 = parseFloat(l.getAttribute('x2') ?? '0');
+    const y2 = parseFloat(l.getAttribute('y2') ?? '0');
+    const sw = parseFloat(l.getAttribute('stroke-width') ?? '');
+    lines.push({ x1, y1, x2, y2, strokeWidth: !Number.isNaN(sw) && sw > 0 ? sw : undefined });
+  }
+
+  const polygons: NonNullable<VectorIconSpec['polygons']> = [];
+  for (const pg of Array.from(svg.querySelectorAll('polygon'))) {
+    const points = (pg.getAttribute('points') ?? '').trim();
+    if (!points) continue;
+    const isStroke = (pg.getAttribute('fill') ?? '').toLowerCase() === 'none' || defaultStrokeMode;
+    polygons.push({ points, stroke: isStroke || undefined });
+  }
+
+  const polylines: NonNullable<VectorIconSpec['polylines']> = [];
+  for (const pl of Array.from(svg.querySelectorAll('polyline'))) {
+    const points = (pl.getAttribute('points') ?? '').trim();
+    if (!points) continue;
+    const sw = parseFloat(pl.getAttribute('stroke-width') ?? '');
+    polylines.push({ points, strokeWidth: !Number.isNaN(sw) && sw > 0 ? sw : undefined });
+  }
+
+  if (
+    paths.length === 0 &&
+    circles.length === 0 &&
+    rects.length === 0 &&
+    lines.length === 0 &&
+    polygons.length === 0 &&
+    polylines.length === 0
+  ) {
+    return null;
+  }
+
+  return {
+    viewBox,
+    paths,
+    circles: circles.length > 0 ? circles : undefined,
+    rects: rects.length > 0 ? rects : undefined,
+    lines: lines.length > 0 ? lines : undefined,
+    polygons: polygons.length > 0 ? polygons : undefined,
+    polylines: polylines.length > 0 ? polylines : undefined,
+    sizePx,
+    tone,
+    colorRgb,
+  };
 }
 
 function summarizeBlocksForMermaid(blocks: BlockNode[]): string {

@@ -21,6 +21,8 @@ import type {
   SemanticDocument,
   SourceLinkRef,
   TableBlockNode,
+  VectorIconSpec,
+  VisualTone,
 } from '../core/model/documentModel';
 import { isSafeHttpUrl } from '../core/navigation/sourceLinks';
 import { detectTextDirection } from '../core/renderers/bidiUtils';
@@ -763,8 +765,26 @@ function BlockView({
     }
     case 'paragraph': {
       const dir = detectTextDirection(extractPreviewInlinesPlain(block.children));
+      const sizeClass =
+        block.size === 'xs'
+          ? 'text-[12px] leading-snug'
+          : block.size === 'sm'
+            ? 'text-[13.5px] leading-relaxed'
+            : 'text-[15px] leading-relaxed';
+      const toneClass =
+        block.tone === 'muted'
+          ? 'text-slate-500'
+          : block.tone === 'danger'
+            ? 'text-red-700'
+            : 'text-slate-800';
+      const alignClass =
+        block.align === 'center'
+          ? 'text-center'
+          : block.align === 'end'
+            ? 'text-end'
+            : '';
       const inner = (
-        <p dir={dir} className="text-[15px] leading-relaxed text-slate-800">
+        <p dir={dir} className={`${sizeClass} ${toneClass} ${alignClass}`.trim()}>
           <InlineSequence nodes={block.children} />
         </p>
       );
@@ -1091,7 +1111,7 @@ function BlockView({
         note: 'bg-slate-50 border-slate-200 border-l-teal-700',
         card: 'bg-slate-50 border-slate-200 border-l-teal-700',
       };
-      return (
+      const calloutContent = (
         <aside
           className={`px-4 py-3.5 rounded-lg border border-l-4 space-y-2 ${variantStyles[block.variant] ?? variantStyles.card}`}
         >
@@ -1155,14 +1175,47 @@ function BlockView({
           />
         </aside>
       );
+      const calloutSnapSrc =
+        !canEdit && block.snapshotRelativePath ? assetUrls[block.snapshotRelativePath] : undefined;
+      if (calloutSnapSrc) {
+        return (
+          <figure className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 font-sans">
+            <div className="rounded-lg border border-slate-200 bg-white p-2 overflow-x-auto">
+              <img
+                src={calloutSnapSrc}
+                alt={block.title || 'Captured visual card'}
+                referrerPolicy="no-referrer"
+                className="max-w-full h-auto mx-auto block"
+              />
+            </div>
+            {block.title && (
+              <figcaption className="text-xs text-slate-500">{block.title}</figcaption>
+            )}
+            <details className="pt-2 border-t border-dashed border-slate-200">
+              <summary className="cursor-pointer text-xs font-semibold text-slate-600 hover:text-teal-700 select-none">
+                Recreated card structure
+              </summary>
+              <div className="mt-3">{calloutContent}</div>
+            </details>
+          </figure>
+        );
+      }
+      return calloutContent;
     }
     case 'flowDiagram': {
       const isHorizontal = block.direction === 'horizontal' && block.stages.length <= 4;
       const hasAnyConnector = block.stages.some(
         (s, i) => i < block.stages.length - 1 && (s.connectorAfter === 'arrow' || s.connectorAfter === 'line')
       );
+      const figDir = detectTextDirection(
+        `${block.title ?? ''} ${block.stages.map((s) => `${s.title} ${extractPreviewBlocksPlain(s.blocks)}`).join(' ')}`
+      );
+      const containerClass =
+        block.outerFramed === false
+          ? 'space-y-3 font-sans'
+          : 'rounded-xl border border-slate-200 bg-white p-4 space-y-3.5 font-sans';
       return (
-        <figure className="rounded-xl border border-slate-200 bg-white p-4 space-y-3.5 font-sans">
+        <figure dir={figDir} className={containerClass}>
           {block.title && (
             <figcaption className="text-sm font-bold text-slate-950 pb-2.5 border-b border-slate-100">
               {block.title}
@@ -1180,6 +1233,44 @@ function BlockView({
                 idx < block.stages.length - 1 &&
                 (stage.connectorAfter === 'arrow' || stage.connectorAfter === 'line');
               const needsMixedSpacer = idx < block.stages.length - 1 && !hasConnector && hasAnyConnector;
+              const hasExplicitStyle =
+                stage.surface !== undefined ||
+                stage.hasBorder !== undefined ||
+                stage.borderColorRgb !== undefined ||
+                stage.borderTone !== undefined ||
+                stage.align !== undefined ||
+                stage.icon !== undefined ||
+                stage.headerBadge !== undefined;
+              const stageDir = detectTextDirection(
+                `${stage.title} ${stage.subtitle ?? ''} ${extractPreviewBlocksPlain(stage.blocks)}`
+              );
+              const borderColor = resolvePreviewBorderColor(stage.borderColorRgb, stage.borderTone);
+              const stageClass = hasExplicitStyle
+                ? [
+                    'flex-1 rounded-lg px-3.5 py-3',
+                    stage.surface === 'tinted'
+                      ? 'bg-slate-100'
+                      : stage.surface === 'plain'
+                        ? 'bg-transparent'
+                        : 'bg-white',
+                    borderColor
+                      ? 'border'
+                      : stage.hasBorder
+                        ? 'border border-slate-300'
+                        : '',
+                    stage.align === 'center'
+                      ? 'text-center'
+                      : stage.align === 'end'
+                        ? 'text-end'
+                        : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' ')
+                : `flex-1 rounded-lg border border-slate-300 bg-slate-50/90 px-3.5 py-3 ${
+                    isHorizontal
+                      ? 'border-t-[3px] border-t-teal-700'
+                      : 'border-l-[4px] border-l-teal-700'
+                  }`;
               return (
                 <div
                   key={stage.id}
@@ -1190,20 +1281,36 @@ function BlockView({
                   }
                 >
                   <div
-                    className={`flex-1 rounded-lg border border-slate-300 bg-slate-50/90 px-3.5 py-3 ${
-                      isHorizontal
-                        ? 'border-t-[3px] border-t-teal-700'
-                        : 'border-l-[4px] border-l-teal-700'
-                    }`}
+                    dir={stageDir}
+                    className={stageClass}
+                    style={borderColor ? { borderColor } : undefined}
                   >
                     {stage.badge && (
                       <div className="text-[10px] font-bold uppercase tracking-wider text-teal-700 mb-0.5">
                         {stage.badge}
                       </div>
                     )}
-                    <div className="text-[14px] font-bold text-slate-950 leading-snug">
-                      {stage.title}
-                    </div>
+                    {stage.icon && (
+                      <div
+                        className={`mb-1.5 flex ${stage.align === 'center' ? 'justify-center' : 'justify-start'}`}
+                      >
+                        <VectorIconView icon={stage.icon} />
+                      </div>
+                    )}
+                    {stage.headerBadge ? (
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <div className="text-[14px] font-bold text-slate-950 leading-snug">
+                          {stage.title}
+                        </div>
+                        <PreviewBadgeView tone={stage.headerBadge.tone} text={stage.headerBadge.text} />
+                      </div>
+                    ) : (
+                      stage.title && (
+                        <div className="text-[14px] font-bold text-slate-950 leading-snug">
+                          {stage.title}
+                        </div>
+                      )
+                    )}
                     {stage.subtitle && (
                       <div className="text-xs italic text-slate-500 mt-0.5">{stage.subtitle}</div>
                     )}
@@ -1212,7 +1319,7 @@ function BlockView({
                         blocks={stage.blocks}
                         assetUrls={assetUrls}
                         availableWidth={isHorizontal ? 300 : 580}
-                        className="mt-2 space-y-1.5 font-serif text-slate-700"
+                        className={`mt-2 space-y-1.5 ${hasExplicitStyle ? 'font-sans' : 'font-serif'} text-slate-700`}
                       />
                     )}
                   </div>
@@ -1277,6 +1384,98 @@ function BlockView({
             </div>
           )}
         </figure>
+      );
+    }
+    case 'visualBox': {
+      const dir = detectTextDirection(
+        `${block.title ?? ''} ${extractPreviewBlocksPlain(block.children)}`
+      );
+      const borderColor = resolvePreviewBorderColor(block.borderColorRgb, block.borderTone);
+      const cls = [
+        'rounded-lg px-3 py-2.5 space-y-1.5 font-sans',
+        block.surface === 'tinted'
+          ? 'bg-slate-100'
+          : block.surface === 'card'
+            ? 'bg-white'
+            : 'bg-transparent',
+        borderColor
+          ? 'border'
+          : block.hasBorder
+            ? 'border border-slate-300'
+            : '',
+        block.align === 'center' ? 'text-center' : block.align === 'end' ? 'text-end' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      return (
+        <div
+          dir={dir}
+          className={cls}
+          style={borderColor ? { borderColor } : undefined}
+        >
+          {block.icon && (
+            <div
+              className={`flex ${block.align === 'center' ? 'justify-center' : 'justify-start'}`}
+            >
+              <VectorIconView icon={block.icon} />
+            </div>
+          )}
+          {(block.title || block.badge) && (
+            <div
+              className={`flex items-center gap-2 ${block.title && block.badge ? 'justify-between' : block.align === 'center' ? 'justify-center' : 'justify-start'}`}
+            >
+              {block.title && (
+                <div className="text-[13.5px] font-bold text-slate-950 leading-snug">
+                  {block.title}
+                </div>
+              )}
+              {block.badge && (
+                <PreviewBadgeView tone={block.badge.tone} text={block.badge.text} />
+              )}
+            </div>
+          )}
+          {block.children.length > 0 && (
+            <BlockSequenceView
+              blocks={block.children}
+              assetUrls={assetUrls}
+              availableWidth={540}
+              className="space-y-1.5"
+            />
+          )}
+        </div>
+      );
+    }
+    case 'visualRow': {
+      const dir = detectTextDirection(extractPreviewBlocksPlain(block.items));
+      const justifyCls =
+        block.justify === 'between'
+          ? 'justify-between'
+          : block.justify === 'center'
+            ? 'justify-center'
+            : block.justify === 'end'
+              ? 'justify-end'
+              : 'justify-start';
+      return (
+        <div dir={dir} className={`flex flex-wrap items-center gap-2 ${justifyCls}`}>
+          {block.items.map((item, idx) => (
+            <BlockView key={idx} block={item} assetUrls={assetUrls} />
+          ))}
+        </div>
+      );
+    }
+    case 'visualGrid': {
+      const cols = Math.max(1, Math.min(6, Math.round(block.columns || 2)));
+      const dir = detectTextDirection(extractPreviewBlocksPlain(block.items));
+      return (
+        <div
+          dir={dir}
+          className="grid gap-2"
+          style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}
+        >
+          {block.items.map((item, idx) => (
+            <BlockView key={idx} block={item} assetUrls={assetUrls} />
+          ))}
+        </div>
       );
     }
     case 'timeline': {
@@ -1572,6 +1771,12 @@ function extractPreviewBlocksPlain(blocks: BlockNode[]): string {
       if (b.type === 'blockquote' || b.type === 'callout') {
         return extractPreviewBlocksPlain(b.children);
       }
+      if (b.type === 'visualBox') {
+        return `${b.title ?? ''} ${extractPreviewBlocksPlain(b.children)}`;
+      }
+      if (b.type === 'visualRow' || b.type === 'visualGrid') {
+        return extractPreviewBlocksPlain(b.items);
+      }
       if (b.type === 'list') {
         return b.items.map((i) => extractPreviewBlocksPlain(i.blocks)).join(' ');
       }
@@ -1579,4 +1784,137 @@ function extractPreviewBlocksPlain(blocks: BlockNode[]): string {
     })
     .filter(Boolean)
     .join(' ');
+}
+
+function clampPreviewByte(n: number): number {
+  return Math.max(0, Math.min(255, Math.round(n)));
+}
+
+function resolvePreviewToneColor(tone: VisualTone | undefined): string | null {
+  switch (tone) {
+    case 'success':
+      return '#16a34a';
+    case 'danger':
+      return '#dc2626';
+    case 'warning':
+      return '#d97706';
+    case 'info':
+      return '#0284c7';
+    default:
+      return null;
+  }
+}
+
+function resolvePreviewBorderColor(
+  rgb: [number, number, number] | undefined,
+  tone: VisualTone | undefined
+): string | null {
+  if (rgb) {
+    return `rgb(${clampPreviewByte(rgb[0])}, ${clampPreviewByte(rgb[1])}, ${clampPreviewByte(rgb[2])})`;
+  }
+  return resolvePreviewToneColor(tone);
+}
+
+function PreviewBadgeView({ tone, text }: { tone: string; text: string }) {
+  const toneStyles: Record<string, string> = {
+    success: 'bg-emerald-50 border-emerald-200 text-emerald-800',
+    info: 'bg-sky-50 border-sky-200 text-sky-800',
+    warning: 'bg-amber-50 border-amber-200 text-amber-800',
+    danger: 'bg-rose-50 border-rose-200 text-rose-800',
+    neutral: 'bg-slate-100 border-slate-200 text-slate-700',
+  };
+  return (
+    <span
+      className={`inline-block font-sans text-[11px] font-semibold px-2 py-0.5 rounded-full border shrink-0 ${toneStyles[tone] ?? toneStyles.neutral}`}
+    >
+      {text}
+    </span>
+  );
+}
+
+function VectorIconView({ icon }: { icon: VectorIconSpec }) {
+  const size = Math.max(14, Math.min(36, Math.round(icon.sizePx ?? 20)));
+  const color = icon.colorRgb
+    ? `rgb(${clampPreviewByte(icon.colorRgb[0])}, ${clampPreviewByte(icon.colorRgb[1])}, ${clampPreviewByte(icon.colorRgb[2])})`
+    : resolvePreviewToneColor(icon.tone) ?? '#334155';
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox={icon.viewBox || '0 0 24 24'}
+      fill="none"
+      aria-hidden="true"
+    >
+      {icon.paths.map((p, i) => (
+        <path
+          key={`p-${i}`}
+          d={p.d}
+          fillRule={p.fillRule}
+          clipRule={p.clipRule}
+          fill={p.stroke ? 'none' : color}
+          stroke={p.stroke ? color : undefined}
+          strokeWidth={p.stroke ? p.strokeWidth || 1.75 : undefined}
+          strokeLinecap={p.stroke ? 'round' : undefined}
+          strokeLinejoin={p.stroke ? 'round' : undefined}
+        />
+      ))}
+      {(icon.circles ?? []).map((c, i) => (
+        <circle
+          key={`c-${i}`}
+          cx={c.cx}
+          cy={c.cy}
+          r={c.r}
+          fill={c.stroke ? 'none' : color}
+          stroke={c.stroke ? color : undefined}
+          strokeWidth={c.stroke ? c.strokeWidth || 1.75 : undefined}
+        />
+      ))}
+      {(icon.rects ?? []).map((r, i) => (
+        <rect
+          key={`r-${i}`}
+          x={r.x}
+          y={r.y}
+          width={r.width}
+          height={r.height}
+          rx={r.rx}
+          fill={r.stroke ? 'none' : color}
+          stroke={r.stroke ? color : undefined}
+          strokeWidth={r.stroke ? r.strokeWidth || 1.75 : undefined}
+        />
+      ))}
+      {(icon.lines ?? []).map((l, i) => (
+        <line
+          key={`l-${i}`}
+          x1={l.x1}
+          y1={l.y1}
+          x2={l.x2}
+          y2={l.y2}
+          stroke={color}
+          strokeWidth={l.strokeWidth || 1.75}
+          strokeLinecap="round"
+        />
+      ))}
+      {(icon.polygons ?? []).map((pg, i) => (
+        <polygon
+          key={`pg-${i}`}
+          points={pg.points}
+          fill={pg.stroke ? 'none' : color}
+          stroke={pg.stroke ? color : undefined}
+          strokeWidth={pg.stroke ? 1.75 : undefined}
+          strokeLinejoin={pg.stroke ? 'round' : undefined}
+        />
+      ))}
+      {(icon.polylines ?? []).map((pl, i) => (
+        <polyline
+          key={`pl-${i}`}
+          points={pl.points}
+          fill="none"
+          stroke={color}
+          strokeWidth={pl.strokeWidth || 1.75}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      ))}
+    </svg>
+  );
 }

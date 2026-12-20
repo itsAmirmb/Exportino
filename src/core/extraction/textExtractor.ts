@@ -352,17 +352,45 @@ export class TextExtractor {
 
         const inlineChildren = this.normalizeInlineNodes(this.extractInlineNodes(el, ctx));
         if (inlineChildren.length > 0) {
-          blocks.push({ type: 'paragraph', children: inlineChildren });
+          const pMeta = this.visualExtractor.extractParagraphVisualMeta(el);
+          blocks.push({ type: 'paragraph', children: inlineChildren, ...pMeta });
         }
         continue;
       }
 
       if (tag === 'aside' || tag === 'div' || tag === 'section' || tag === 'article' || tag === 'main') {
         flushInline();
+        if (this.visualExtractor.isVisualGrid(el, ctx.adapter)) {
+          blocks.push(
+            await this.visualExtractor.extractVisualGrid(el, ctx.adapter, (innerEl) =>
+              this.extractBlocks(innerEl, ctx)
+            )
+          );
+          continue;
+        }
+        if (this.visualExtractor.isVisualRow(el, ctx.adapter)) {
+          blocks.push(
+            await this.visualExtractor.extractVisualRow(el, ctx.adapter, (innerEl) =>
+              this.extractBlocks(innerEl, ctx)
+            )
+          );
+          continue;
+        }
+        if (this.visualExtractor.isVisualBox(el, ctx.adapter)) {
+          blocks.push(
+            await this.visualExtractor.extractVisualBox(el, ctx.adapter, (innerEl) =>
+              this.extractBlocks(innerEl, ctx)
+            )
+          );
+          continue;
+        }
         if (this.visualExtractor.isVisualCallout(el, ctx.adapter)) {
           blocks.push(
-            await this.visualExtractor.extractVisualCallout(el, ctx.adapter, (innerEl) =>
-              this.extractBlocks(innerEl, ctx)
+            await this.visualExtractor.extractVisualCallout(
+              el,
+              ctx.adapter,
+              (innerEl) => this.extractBlocks(innerEl, ctx),
+              ctx.assetManager
             )
           );
           continue;

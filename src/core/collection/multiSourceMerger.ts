@@ -172,11 +172,60 @@ function remapBlocks(
             compositeKey
           ),
         };
-      case 'callout':
+      case 'callout': {
+        const next = {
+          ...block,
+          children: remapBlocks(
+            block.children,
+            assetKeyMap,
+            unifiedAssets,
+            refRemap,
+            diagnostics,
+            compositeKey
+          ),
+        };
+        if (block.snapshotAssetId) {
+          const snapKey = assetKeyMap[block.snapshotAssetId];
+          const unifiedSnap = snapKey ? unifiedAssets.get(snapKey) : undefined;
+          if (unifiedSnap) {
+            next.snapshotAssetId = unifiedSnap.assetId;
+            next.snapshotRelativePath = unifiedSnap.relativePath;
+          } else {
+            next.snapshotAssetId = null;
+            next.snapshotRelativePath = undefined;
+          }
+        }
+        return next;
+      }
+      case 'visualBox':
         return {
           ...block,
           children: remapBlocks(
             block.children,
+            assetKeyMap,
+            unifiedAssets,
+            refRemap,
+            diagnostics,
+            compositeKey
+          ),
+        };
+      case 'visualRow':
+        return {
+          ...block,
+          items: remapBlocks(
+            block.items,
+            assetKeyMap,
+            unifiedAssets,
+            refRemap,
+            diagnostics,
+            compositeKey
+          ),
+        };
+      case 'visualGrid':
+        return {
+          ...block,
+          items: remapBlocks(
+            block.items,
             assetKeyMap,
             unifiedAssets,
             refRemap,

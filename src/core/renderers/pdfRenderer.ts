@@ -12,6 +12,11 @@ import type {
   TableBlockNode,
   TableCellNode,
   TimelineBlockNode,
+  VectorIconSpec,
+  VisualBoxBlockNode,
+  VisualGridBlockNode,
+  VisualRowBlockNode,
+  VisualTone,
 } from '../model/documentModel';
 import { isSafeHttpUrl } from '../navigation/sourceLinks';
 import type { AssetManager, StoredAsset } from '../packaging/assetManager';
@@ -813,6 +818,200 @@ export async function preparePdfImagesFromAssets(
   return map;
 }
 
+function resolveIconColorRgb(icon: VectorIconSpec): Rgb {
+  if (icon.colorRgb) return icon.colorRgb;
+  switch (icon.tone) {
+    case 'danger':
+      return [220, 38, 38];
+    case 'success':
+      return [22, 163, 74];
+    case 'warning':
+      return [217, 119, 6];
+    case 'info':
+      return [37, 99, 235];
+    default:
+      return [51, 65, 85];
+  }
+}
+
+function rgbToHex(rgb: Rgb): string {
+  return `#${rgb.map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('')}`;
+}
+
+function escapeSvgAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function getVectorIconCacheKey(icon: VectorIconSpec): string {
+  const colorHex = rgbToHex(resolveIconColorRgb(icon));
+  const payload = JSON.stringify({
+    v: icon.viewBox,
+    c: colorHex,
+    p: icon.paths,
+    ci: icon.circles,
+    r: icon.rects,
+    l: icon.lines,
+    pg: icon.polygons,
+    pl: icon.polylines,
+  });
+  let hash = 5381;
+  for (let i = 0; i < payload.length; i++) {
+    hash = ((hash << 5) + hash + payload.charCodeAt(i)) | 0;
+  }
+  return `__icon_${(hash >>> 0).toString(36)}_${payload.length}`;
+}
+
+function buildVectorIconSvg(icon: VectorIconSpec): string {
+  const hex = rgbToHex(resolveIconColorRgb(icon));
+  const parts: string[] = [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${escapeSvgAttr(icon.viewBox || '0 0 24 24')}" width="96" height="96">`,
+  ];
+  for (const p of icon.paths) {
+    const attrs: string[] = [`d="${escapeSvgAttr(p.d)}"`];
+    if (p.stroke) {
+      attrs.push(`fill="none"`, `stroke="${hex}"`, `stroke-width="${p.strokeWidth ?? 1.8}"`, `stroke-linecap="round"`, `stroke-linejoin="round"`);
+    } else {
+      attrs.push(`fill="${hex}"`);
+    }
+    if (p.fillRule) attrs.push(`fill-rule="${p.fillRule}"`);
+    if (p.clipRule) attrs.push(`clip-rule="${p.clipRule}"`);
+    parts.push(`  <path ${attrs.join(' ')} />`);
+  }
+  for (const c of icon.circles ?? []) {
+    parts.push(
+      c.stroke
+        ? `  <circle cx="${c.cx}" cy="${c.cy}" r="${c.r}" fill="none" stroke="${hex}" stroke-width="${c.strokeWidth ?? 1.8}" />`
+        : `  <circle cx="${c.cx}" cy="${c.cy}" r="${c.r}" fill="${hex}" />`
+    );
+  }
+  for (const rc of icon.rects ?? []) {
+    const rx = rc.rx ? ` rx="${rc.rx}"` : '';
+    parts.push(
+      rc.stroke
+        ? `  <rect x="${rc.x}" y="${rc.y}" width="${rc.width}" height="${rc.height}"${rx} fill="none" stroke="${hex}" stroke-width="${rc.strokeWidth ?? 1.8}" />`
+        : `  <rect x="${rc.x}" y="${rc.y}" width="${rc.width}" height="${rc.height}"${rx} fill="${hex}" />`
+    );
+  }
+  for (const l of icon.lines ?? []) {
+    parts.push(
+      `  <line x1="${l.x1}" y1="${l.y1}" x2="${l.x2}" y2="${l.y2}" stroke="${hex}" stroke-width="${l.strokeWidth ?? 1.8}" stroke-linecap="round" />`
+    );
+  }
+  for (const pg of icon.polygons ?? []) {
+    parts.push(
+      pg.stroke
+        ? `  <polygon points="${escapeSvgAttr(pg.points)}" fill="none" stroke="${hex}" stroke-width="1.8" stroke-linejoin="round" />`
+        : `  <polygon points="${escapeSvgAttr(pg.points)}" fill="${hex}" />`
+    );
+  }
+  for (const pl of icon.polylines ?? []) {
+    parts.push(
+      `  <polyline points="${escapeSvgAttr(pl.points)}" fill="none" stroke="${hex}" stroke-width="${pl.strokeWidth ?? 1.8}" stroke-linecap="round" stroke-linejoin="round" />`
+    );
+  }
+  parts.push(`</svg>`);
+  return parts.join('\n');
+}
+
+function collectDocumentVectorIcons(doc: SemanticDocument): Map<string, VectorIconSpec> {
+  const map = new Map<string, VectorIconSpec>();
+  const add = (icon?: VectorIconSpec) => {
+    if (!icon) return;
+    const key = getVectorIconCacheKey(icon);
+    if (!map.has(key)) map.set(key, icon);
+  };
+  const walkBlocks = (blocks: BlockNode[]) => {
+    for (const b of blocks) {
+      switch (b.type) {
+        case 'flowDiagram':
+          for (const st of b.stages) {
+            add(st.icon);
+            walkBlocks(st.blocks);
+          }
+          break;
+        case 'visualBox':
+          add(b.icon);
+          walkBlocks(b.children);
+          break;
+        case 'visualRow':
+          walkBlocks(b.items);
+          break;
+        case 'visualGrid':
+          walkBlocks(b.items);
+          break;
+        case 'blockquote':
+        case 'callout':
+          walkBlocks(b.children);
+          break;
+        case 'list':
+          for (const it of b.items) walkBlocks(it.blocks);
+          break;
+        case 'timeline':
+          for (const it of b.items) walkBlocks(it.blocks);
+          if (b.footerBlocks) walkBlocks(b.footerBlocks);
+          break;
+      }
+    }
+  };
+  const walkSections = (sections: DocumentSection[]) => {
+    for (const s of sections) {
+      walkBlocks(s.blocks);
+      if (s.subsections.length > 0) walkSections(s.subsections);
+    }
+  };
+  walkSections(doc.sections);
+  return map;
+}
+
+async function rasterizeVectorIconToPng(icon: VectorIconSpec): Promise<PreparedPdfImage | null> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
+  const svgStr = buildVectorIconSvg(icon);
+  const srcUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgStr)}`;
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Icon SVG load failed'));
+      el.src = srcUrl;
+    });
+    const size = 96;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, size, size);
+    ctx.drawImage(img, 0, 0, size, size);
+    return {
+      dataUrl: canvas.toDataURL('image/png'),
+      format: 'PNG',
+      width: size,
+      height: size,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function prepareVectorIconsForPdf(
+  doc: SemanticDocument
+): Promise<Map<string, PreparedPdfImage>> {
+  const icons = collectDocumentVectorIcons(doc);
+  const out = new Map<string, PreparedPdfImage>();
+  if (icons.size === 0 || typeof document === 'undefined') return out;
+  await Promise.all(
+    Array.from(icons.entries()).map(async ([key, spec]) => {
+      const png = await rasterizeVectorIconToPng(spec);
+      if (png) out.set(key, png);
+    })
+  );
+  return out;
+}
+
 function flattenInlines(
   nodes: InlineNode[],
   style: { bold?: boolean; italic?: boolean; href?: string } = {},
@@ -886,6 +1085,14 @@ function extractBlockPlainText(blocks: BlockNode[]): string {
     } else if (b.type === 'blockquote' || b.type === 'callout') {
       if (b.type === 'callout' && b.title) parts.push(b.title);
       parts.push(extractBlockPlainText(b.children));
+    } else if (b.type === 'visualBox') {
+      if (b.title) parts.push(b.title);
+      if (b.badge) parts.push(b.badge.text);
+      parts.push(extractBlockPlainText(b.children));
+    } else if (b.type === 'visualRow') {
+      parts.push(extractBlockPlainText(b.items));
+    } else if (b.type === 'visualGrid') {
+      parts.push(extractBlockPlainText(b.items));
     } else if (b.type === 'list') {
       for (const item of b.items) {
         parts.push(extractBlockPlainText(item.blocks));
@@ -911,6 +1118,7 @@ function extractBlockPlainText(blocks: BlockNode[]): string {
       if (b.title) parts.push(b.title);
       for (const st of b.stages) {
         if (st.title) parts.push(st.title);
+        if (st.headerBadge) parts.push(st.headerBadge.text);
         if (st.connectorLabel) parts.push(st.connectorLabel);
         parts.push(extractBlockPlainText(st.blocks));
       }
@@ -1987,7 +2195,8 @@ class PdfLayoutContext {
     blocks: BlockNode[],
     x: number,
     width: number,
-    sectionId?: string
+    sectionId?: string,
+    opts?: { compact?: boolean; alignOverride?: 'left' | 'center' | 'right'; bgColorCss?: string }
   ): void {
     const grouped = groupBlocksWithImageRuns(blocks);
     for (let idx = 0; idx < grouped.length; idx++) {
@@ -2021,7 +2230,7 @@ class PdfLayoutContext {
             this.renderHeading(headingText, block.level, blockToc);
           }
         } else {
-          this.renderBlock(block, x, width);
+          this.renderBlock(block, x, width, opts);
         }
       }
     }
@@ -2224,16 +2433,60 @@ class PdfLayoutContext {
     this.y += pillH + 8;
   }
 
-  private renderBlock(block: BlockNode, x: number, width: number): void {
+  private renderBlock(
+    block: BlockNode,
+    x: number,
+    width: number,
+    opts?: { compact?: boolean; alignOverride?: 'left' | 'center' | 'right'; bgColorCss?: string }
+  ): void {
     switch (block.type) {
       case 'heading': {
         const txt = inlinesToPlainText(block.children, this.refUrlMap);
-        if (txt) this.renderHeading(txt, block.level);
+        if (txt) {
+          if (opts?.compact) {
+            const hDir = this.resolveBlockDirection(txt);
+            this.renderPlainOrUnicodeText(txt, x, width, {
+              fontSize: 10.5,
+              lineHeight: 14.5,
+              bold: true,
+              color: COLORS.ink,
+              colorCss: '#0f172a',
+              align: opts.alignOverride ?? (hDir === 'rtl' ? 'right' : 'left'),
+              bgColorCss: opts.bgColorCss,
+            });
+            this.y += 3;
+          } else {
+            this.renderHeading(txt, block.level);
+          }
+        }
         return;
       }
       case 'paragraph': {
-        this.renderRichInlines(block.children, x, width, 10, 15.2, COLORS.body);
-        this.y += 7;
+        const fontSize = block.size === 'xs' ? 8.1 : block.size === 'sm' ? 9.0 : opts?.compact ? 9.2 : 10;
+        const lineHeight = block.size === 'xs' ? 11.8 : block.size === 'sm' ? 13.2 : opts?.compact ? 13.4 : 15.2;
+        const color: Rgb =
+          block.tone === 'danger'
+            ? [185, 28, 28]
+            : block.tone === 'muted'
+              ? COLORS.muted
+              : COLORS.body;
+        const explicitAlign: 'left' | 'center' | 'right' | undefined =
+          block.align === 'center'
+            ? 'center'
+            : block.align === 'end'
+              ? 'right'
+              : opts?.alignOverride;
+        this.renderRichInlines(
+          block.children,
+          x,
+          width,
+          fontSize,
+          lineHeight,
+          color,
+          opts?.bgColorCss ?? '#ffffff',
+          explicitAlign
+        );
+        this.y += opts?.compact ? 2.5 : 7;
         return;
       }
       case 'horizontalRule': {
@@ -2250,6 +2503,13 @@ class PdfLayoutContext {
         return;
       }
       case 'callout': {
+        if (block.snapshotRelativePath && this.images.has(block.snapshotRelativePath)) {
+          this.renderEmbeddedMedia(block.snapshotRelativePath, block.title, undefined, x, width, {
+            kind: 'diagram',
+            align: 'center',
+          });
+          return;
+        }
         this.renderCallout(block.variant, block.title, block.children, x, width);
         return;
       }
@@ -2347,6 +2607,18 @@ class PdfLayoutContext {
       }
       case 'flowDiagram': {
         this.renderFlowDiagram(block, x, width);
+        return;
+      }
+      case 'visualBox': {
+        this.renderVisualBox(block, x, width, opts?.compact);
+        return;
+      }
+      case 'visualRow': {
+        this.renderVisualRow(block, x, width, opts?.compact);
+        return;
+      }
+      case 'visualGrid': {
+        this.renderVisualGrid(block, x, width, opts?.compact);
         return;
       }
       case 'timeline': {
@@ -3809,111 +4081,810 @@ class PdfLayoutContext {
     this.y += 8;
   }
 
+  private resolveToneBorderColor(tone?: VisualTone, customRgb?: Rgb): Rgb {
+    if (customRgb) return customRgb;
+    switch (tone) {
+      case 'success':
+        return [22, 163, 74];
+      case 'danger':
+        return [220, 38, 38];
+      case 'warning':
+        return [217, 119, 6];
+      case 'info':
+        return [37, 99, 235];
+      default:
+        return COLORS.borderStrong;
+    }
+  }
+
+  private measureRichInlinesHeight(
+    nodes: InlineNode[],
+    width: number,
+    fontSize: number,
+    lineHeight: number
+  ): number {
+    const segments = flattenInlines(nodes, {}, this.refUrlMap);
+    const plain = segments
+      .map((s) => (s.lineBreak ? '\n' : s.text))
+      .join('')
+      .replace(/[ \t]+/g, ' ')
+      .trim();
+    if (!plain) return 0;
+    if (this.shouldUseUnicodeVector(plain)) {
+      const dir = this.resolveBlockDirection(plain);
+      const lines = this.buildUnicodeRichLines(segments, width, fontSize, dir, false);
+      return Math.max(1, lines.length) * lineHeight;
+    }
+    this.applyTextStyle('helvetica', 'normal', fontSize);
+    const lines = this.pdf.splitTextToSize(sanitizePdfText(plain), Math.max(20, width)) as string[];
+    return Math.max(1, lines.length) * lineHeight;
+  }
+
+  private measureBadgePillWidth(text: string, fontSize: number): number {
+    const cleaned = this.shouldUseUnicodeVector(text)
+      ? sanitizeUnicodeVectorText(text).trim()
+      : sanitizePdfText(text).trim();
+    if (!cleaned) return 0;
+    if (this.shouldUseUnicodeVector(cleaned)) {
+      const dir = this.resolveBlockDirection(cleaned);
+      const toks = tokenizeLineForPdfBidi(cleaned, dir);
+      let w = 0;
+      for (const tok of toks) {
+        this.applyTextStyle(this.pickUnicodeFamily(tok.visual), 'bold', fontSize);
+        w += this.pdf.getTextWidth(tok.visual);
+      }
+      return w + 14;
+    }
+    this.applyTextStyle('helvetica', 'bold', fontSize);
+    return this.pdf.getTextWidth(cleaned) + 14;
+  }
+
+  private drawBadgePill(
+    text: string,
+    tone: BadgeTone,
+    x: number,
+    topY: number,
+    fontSize = 7.8
+  ): number {
+    const style = BADGE_STYLES[tone] ?? BADGE_STYLES.neutral;
+    const pillH = fontSize + 5.6;
+    const pillW = this.measureBadgePillWidth(text, fontSize);
+    if (pillW <= 0) return 0;
+    const rx = pillH / 2;
+
+    this.pdf.setFillColor(...style.bg);
+    this.pdf.setDrawColor(...style.border);
+    this.pdf.setLineWidth(0.55);
+    this.pdf.roundedRect(x, topY, pillW, pillH, rx, rx, 'FD');
+
+    const baselineY = topY + (pillH + fontSize * 0.72) / 2;
+    if (this.shouldUseUnicodeVector(text)) {
+      const cleaned = sanitizeUnicodeVectorText(text).trim();
+      const dir = this.resolveBlockDirection(cleaned);
+      this.drawUnicodeVectorLine(cleaned, x, baselineY, pillW, {
+        fontSize,
+        bold: true,
+        color: style.ink,
+        direction: dir,
+        align: 'center',
+      });
+    } else {
+      this.applyTextStyle('helvetica', 'bold', fontSize, style.ink);
+      this.pdf.text(sanitizePdfText(text).trim(), x + pillW / 2, baselineY, { align: 'center' });
+    }
+    return pillW;
+  }
+
+  private drawVectorIcon(
+    icon: VectorIconSpec,
+    centerX: number,
+    topY: number,
+    displaySizePt: number
+  ): void {
+    const key = getVectorIconCacheKey(icon);
+    const prepared = this.images.get(key);
+    if (!prepared) return;
+    this.pdf.addImage(
+      prepared.dataUrl,
+      'PNG',
+      centerX - displaySizePt / 2,
+      topY,
+      displaySizePt,
+      displaySizePt,
+      key,
+      'FAST'
+    );
+  }
+
+  private drawHeaderRowWithBadge(
+    title: string,
+    badge: { text: string; tone: BadgeTone } | undefined,
+    x: number,
+    topY: number,
+    width: number,
+    fontSize = 9.8
+  ): number {
+    const dir = this.resolveBlockDirection(`${title} ${badge?.text ?? ''}`);
+    const isRtl = dir === 'rtl';
+    const lineH = Math.max(fontSize * 1.42, badge ? 16 : 13.5);
+    const badgeFontSize = 7.7;
+
+    if (!badge) {
+      const savedY = this.y;
+      this.y = topY;
+      this.renderPlainOrUnicodeText(title, x, width, {
+        fontSize,
+        lineHeight: fontSize * 1.38,
+        bold: true,
+        color: COLORS.ink,
+        colorCss: '#0f172a',
+        align: isRtl ? 'right' : 'left',
+      });
+      const used = this.y - topY;
+      this.y = savedY;
+      return used;
+    }
+
+    const pillW = Math.min(width * 0.42, this.measureBadgePillWidth(badge.text, badgeFontSize));
+    const pillH = badgeFontSize + 5.6;
+    const gap = 8;
+    const titleW = Math.max(40, width - pillW - gap);
+
+    const badgeX = isRtl ? x : x + width - pillW;
+    const titleX = isRtl ? x + width - titleW : x;
+
+    const titleH = this.measurePlainOrUnicodeHeight(title, titleW, fontSize, fontSize * 1.38, true);
+    const rowH = Math.max(lineH, pillH, titleH);
+
+    // Draw pill badge vertically centered on the header row
+    this.drawBadgePill(badge.text, badge.tone, badgeX, topY + (Math.min(rowH, 18) - pillH) / 2, badgeFontSize);
+
+    // Draw title aligned to reading-direction start
+    const savedY = this.y;
+    this.y = topY + Math.max(0, (Math.min(rowH, 18) - fontSize * 1.32) / 2);
+    this.renderPlainOrUnicodeText(title, titleX, titleW, {
+      fontSize,
+      lineHeight: fontSize * 1.38,
+      bold: true,
+      color: COLORS.ink,
+      colorCss: '#0f172a',
+      align: isRtl ? 'right' : 'left',
+    });
+    this.y = savedY;
+
+    return rowH;
+  }
+
+  private measureHeaderRowWithBadgeHeight(
+    title: string,
+    badge: { text: string; tone: BadgeTone } | undefined,
+    width: number,
+    fontSize = 9.8
+  ): number {
+    const lineH = Math.max(fontSize * 1.42, badge ? 16 : 13.5);
+    if (!badge) {
+      return Math.max(lineH, this.measurePlainOrUnicodeHeight(title, width, fontSize, fontSize * 1.38, true));
+    }
+    const pillW = Math.min(width * 0.42, this.measureBadgePillWidth(badge.text, 7.7));
+    const titleW = Math.max(40, width - pillW - 8);
+    const titleH = this.measurePlainOrUnicodeHeight(title, titleW, fontSize, fontSize * 1.38, true);
+    return Math.max(lineH, 13.3, titleH);
+  }
+
+  private measureBlockHeight(block: BlockNode, width: number, compact = false): number {
+    switch (block.type) {
+      case 'paragraph': {
+        const fontSize = block.size === 'xs' ? 8.1 : block.size === 'sm' ? 9.0 : compact ? 9.2 : 10;
+        const lineHeight = block.size === 'xs' ? 11.8 : block.size === 'sm' ? 13.2 : compact ? 13.4 : 15.2;
+        return this.measureRichInlinesHeight(block.children, width, fontSize, lineHeight) + (compact ? 2.5 : 7);
+      }
+      case 'heading': {
+        const txt = inlinesToPlainText(block.children, this.refUrlMap);
+        if (!txt) return 0;
+        return this.measurePlainOrUnicodeHeight(txt, width, compact ? 10.5 : 12, compact ? 14.5 : 16, true) + (compact ? 3 : 8);
+      }
+      case 'visualBox': {
+        return this.measureVisualBoxHeight(block, width, compact);
+      }
+      case 'visualGrid': {
+        return this.measureVisualGridHeight(block, width, compact);
+      }
+      case 'visualRow': {
+        return this.measureVisualRowHeight(block, width, compact);
+      }
+      case 'horizontalRule':
+        return 16;
+      case 'list': {
+        let sum = 5;
+        for (const item of block.items) {
+          sum += this.measureBlockSequenceHeight(item.blocks, Math.max(40, width - 16), true) + 2;
+        }
+        return sum;
+      }
+      default: {
+        const txt = extractBlockPlainText([block]);
+        return txt ? this.measurePlainOrUnicodeHeight(txt, width, 9, 13, false) + 6 : 16;
+      }
+    }
+  }
+
+  private measureBlockSequenceHeight(blocks: BlockNode[], width: number, compact = false): number {
+    let total = 0;
+    for (const b of blocks) {
+      total += this.measureBlockHeight(b, width, compact);
+    }
+    return total;
+  }
+
+  private measureVisualBoxHeight(block: VisualBoxBlockNode, width: number, compact = false): number {
+    const isPlain = block.surface === 'plain' && !block.hasBorder;
+    const padX = isPlain ? 0 : compact ? 9 : 11;
+    const padY = isPlain ? 0 : compact ? 8 : 10;
+    const innerW = Math.max(24, width - padX * 2);
+
+    let h = padY * 2;
+    if (block.icon && this.images.has(getVectorIconCacheKey(block.icon))) {
+      const iconPt = Math.min(20, Math.max(13, (block.icon.sizePx ?? 20) * 0.74));
+      h += iconPt + 4;
+    }
+    if (block.title) {
+      h += this.measureHeaderRowWithBadgeHeight(block.title, block.badge, innerW, 9.6) + 5;
+    }
+    h += this.measureBlockSequenceHeight(block.children, innerW, true);
+    // Remove trailing compact gap on last child for balanced vertical centering
+    if (block.children.length > 0 && block.children[block.children.length - 1].type === 'paragraph') {
+      h = Math.max(padY * 2 + 12, h - 2);
+    }
+    return h + (compact ? 2 : 6);
+  }
+
+  private measureVisualGridHeight(block: VisualGridBlockNode, width: number, _compact = false): number {
+    if (block.items.length === 0) return 0;
+    const cols = Math.max(2, Math.min(block.columns || 2, 6));
+    const gap = 7;
+    const cellW = Math.max(36, (width - gap * (cols - 1)) / cols);
+    let total = 0;
+    for (let r = 0; r < block.items.length; r += cols) {
+      const rowItems = block.items.slice(r, r + cols);
+      let rowH = 0;
+      for (const item of rowItems) {
+        rowH = Math.max(rowH, this.measureBlockHeight(item, cellW, true));
+      }
+      total += rowH;
+      if (r + cols < block.items.length) total += gap;
+    }
+    return total + 6;
+  }
+
+  private measureVisualRowHeight(block: VisualRowBlockNode, width: number, compact = false): number {
+    if (block.items.length === 0) return 0;
+    let maxH = 16;
+    const estW = Math.max(36, width / Math.max(1, block.items.length));
+    for (const item of block.items) {
+      maxH = Math.max(maxH, this.measureBlockHeight(item, estW, true));
+    }
+    return maxH + (compact ? 3 : 6);
+  }
+
+  private renderVisualBox(
+    block: VisualBoxBlockNode,
+    x: number,
+    width: number,
+    compact = false,
+    fixedHeight?: number
+  ): void {
+    const isPlain = block.surface === 'plain' && !block.hasBorder;
+    const isTinted = block.surface === 'tinted';
+    const hasBorder = Boolean(block.hasBorder);
+    const padX = isPlain ? 0 : compact ? 9 : 11;
+    const padY = isPlain ? 0 : compact ? 8 : 10;
+    const innerW = Math.max(24, width - padX * 2);
+
+    const measuredTotal = this.measureVisualBoxHeight(block, width, compact);
+    const boxH = fixedHeight ?? Math.max(20, measuredTotal - (compact ? 2 : 6));
+
+    if (fixedHeight === undefined && boxH <= MAX_Y - MARGIN_TOP) {
+      this.ensureSpace(boxH + 4);
+    }
+
+    const startY = this.y;
+    const bgCss = isTinted ? '#f1f5f9' : '#ffffff';
+
+    if (!isPlain && (isTinted || hasBorder)) {
+      if (isTinted) {
+        this.pdf.setFillColor(241, 245, 249);
+      } else {
+        this.pdf.setFillColor(...COLORS.white);
+      }
+      if (hasBorder) {
+        const bc = this.resolveToneBorderColor(block.borderTone, block.borderColorRgb);
+        this.pdf.setDrawColor(...bc);
+        this.pdf.setLineWidth(block.borderColorRgb || block.borderTone ? 1.0 : 0.7);
+        this.pdf.roundedRect(x, startY, width, boxH, 5.5, 5.5, 'FD');
+      } else {
+        this.pdf.roundedRect(x, startY, width, boxH, 5.5, 5.5, 'F');
+      }
+    }
+
+    // Vertically center content inside equal-height grid tiles when extra room exists
+    const contentH = measuredTotal - (compact ? 2 : 6) - padY * 2;
+    const extraOffset = fixedHeight !== undefined && boxH > measuredTotal - (compact ? 2 : 6)
+      ? Math.max(0, (boxH - padY * 2 - contentH) / 2)
+      : 0;
+
+    this.y = startY + padY + extraOffset;
+
+    if (block.icon && this.images.has(getVectorIconCacheKey(block.icon))) {
+      const iconPt = Math.min(20, Math.max(13, (block.icon.sizePx ?? 20) * 0.74));
+      const isCentered = block.align === 'center';
+      const iconCx = isCentered
+        ? x + width / 2
+        : this.docDirection === 'rtl'
+          ? x + width - padX - iconPt / 2
+          : x + padX + iconPt / 2;
+      this.drawVectorIcon(block.icon, iconCx, this.y, iconPt);
+      this.y += iconPt + 4;
+    }
+
+    if (block.title) {
+      const headerH = this.drawHeaderRowWithBadge(block.title, block.badge, x + padX, this.y, innerW, 9.6);
+      this.y += headerH + 5;
+    }
+
+    const alignOverride: 'left' | 'center' | 'right' | undefined =
+      block.align === 'center' ? 'center' : undefined;
+    this.renderBlockSequence(block.children, x + padX, innerW, undefined, {
+      compact: true,
+      alignOverride,
+      bgColorCss: bgCss,
+    });
+
+    this.y = startY + boxH + (compact ? 2 : 6);
+  }
+
+  private renderVisualGrid(
+    block: VisualGridBlockNode,
+    x: number,
+    width: number,
+    compact = false
+  ): void {
+    if (block.items.length === 0) return;
+    const cols = Math.max(2, Math.min(block.columns || 2, 6));
+    const gap = 7;
+    const cellW = Math.max(36, (width - gap * (cols - 1)) / cols);
+    const isRtl = this.resolveBlockDirection(extractBlockPlainText(block.items)) === 'rtl';
+
+    for (let r = 0; r < block.items.length; r += cols) {
+      const rowItems = block.items.slice(r, r + cols);
+      const cellHeights = rowItems.map((it) => this.measureBlockHeight(it, cellW, true));
+      const uniformH = Math.max(26, ...cellHeights) - 2;
+      this.ensureSpace(uniformH + gap);
+
+      const rowY = this.y;
+      const ordered = isRtl ? [...rowItems].reverse() : rowItems;
+      const padSlots = isRtl ? cols - ordered.length : 0;
+
+      for (let c = 0; c < ordered.length; c++) {
+        const cellX = x + (c + padSlots) * (cellW + gap);
+        const item = ordered[c];
+        this.y = rowY;
+        if (item.type === 'visualBox') {
+          this.renderVisualBox(item, cellX, cellW, true, uniformH);
+        } else {
+          this.renderBlock(item, cellX, cellW, { compact: true });
+        }
+      }
+
+      this.y = rowY + uniformH + gap;
+    }
+    this.y += compact ? 0 : 4;
+  }
+
+  private renderVisualRow(
+    block: VisualRowBlockNode,
+    x: number,
+    width: number,
+    compact = false
+  ): void {
+    if (block.items.length === 0) return;
+    // Detect classic [title, badge] header row
+    if (block.items.length === 2) {
+      let titleText: string | undefined;
+      let badgeNode: { text: string; tone: BadgeTone } | undefined;
+      for (const it of block.items) {
+        if (it.type === 'paragraph' && it.children.length === 1 && it.children[0].type === 'badge') {
+          badgeNode = it.children[0];
+        } else if (it.type === 'paragraph' || it.type === 'heading') {
+          titleText = inlinesToPlainText(it.children, this.refUrlMap).trim();
+        }
+      }
+      if (titleText && badgeNode) {
+        const h = this.measureHeaderRowWithBadgeHeight(titleText, badgeNode, width, 9.6);
+        this.ensureSpace(h + 4);
+        const used = this.drawHeaderRowWithBadge(titleText, badgeNode, x, this.y, width, 9.6);
+        this.y += used + (compact ? 4 : 7);
+        return;
+      }
+    }
+
+    const rowSample = extractBlockPlainText(block.items);
+    const isRtl = this.resolveBlockDirection(rowSample) === 'rtl';
+    const gap = 8;
+    const itemW = Math.max(36, (width - gap * (block.items.length - 1)) / block.items.length);
+    const rowH = this.measureVisualRowHeight(block, width, compact);
+    this.ensureSpace(rowH + 2);
+
+    const rowY = this.y;
+    const ordered = isRtl ? [...block.items].reverse() : block.items;
+    for (let i = 0; i < ordered.length; i++) {
+      this.y = rowY;
+      this.renderBlock(ordered[i], x + i * (itemW + gap), itemW, { compact: true });
+    }
+    this.y = rowY + rowH;
+  }
+
+  private renderVerticalConnectorArrow(
+    midX: number,
+    topY: number,
+    height: number,
+    kind: 'arrow' | 'line',
+    label?: string
+  ): void {
+    const shaftTop = topY + 2;
+    const shaftBottom = kind === 'arrow' ? topY + height - 6 : topY + height - 2;
+    this.pdf.setDrawColor(100, 116, 139);
+    this.pdf.setLineWidth(1.25);
+    this.pdf.line(midX, shaftTop, midX, shaftBottom);
+    if (kind === 'arrow') {
+      const tipY = topY + height - 2;
+      this.pdf.setFillColor(100, 116, 139);
+      this.pdf.triangle(midX - 3.6, shaftBottom - 1.5, midX + 3.6, shaftBottom - 1.5, midX, tipY, 'F');
+    }
+    if (label) {
+      const lblW = Math.max(48, this.measureBadgePillWidth(label, 7.6));
+      const pillX = midX + 10;
+      const pillY = topY + height / 2 - 6.5;
+      this.pdf.setFillColor(241, 245, 249);
+      this.pdf.setDrawColor(...COLORS.borderStrong);
+      this.pdf.setLineWidth(0.5);
+      this.pdf.roundedRect(pillX, pillY, lblW, 13, 6.5, 6.5, 'FD');
+      const baselineY = pillY + 9.2;
+      if (this.shouldUseUnicodeVector(label)) {
+        const clean = sanitizeUnicodeVectorText(label);
+        this.drawUnicodeVectorLine(clean, pillX, baselineY, lblW, {
+          fontSize: 7.6,
+          bold: true,
+          color: COLORS.muted,
+          direction: this.resolveBlockDirection(clean),
+          align: 'center',
+        });
+      } else {
+        this.applyTextStyle('helvetica', 'bold', 7.6, COLORS.muted);
+        this.pdf.text(sanitizePdfText(label), pillX + lblW / 2, baselineY, { align: 'center' });
+      }
+    }
+  }
+
   private renderFlowDiagram(
     block: Extract<BlockNode, { type: 'flowDiagram' }>,
     x: number,
     width: number
   ): void {
-    if (block.relativePath && this.images.has(block.relativePath)) {
-      this.renderEmbeddedMedia(block.relativePath, block.title, undefined, x, width, {
-        kind: 'diagram',
-        align: 'center',
-      });
+    const flowSample = extractBlockPlainText([block]);
+    const isRtl = this.resolveBlockDirection(flowSample) === 'rtl';
+    const outerFramed = Boolean(block.outerFramed);
+    const outerPadX = outerFramed ? 14 : 0;
+    const outerPadY = outerFramed ? 13 : 0;
+    const innerW = Math.max(120, width - outerPadX * 2);
+
+    // Measure a single stage's inner height accurately before drawing fills/borders
+    const measureStage = (stage: Extract<BlockNode, { type: 'flowDiagram' }>['stages'][number], stageW: number) => {
+      const isTinted = stage.surface === 'tinted';
+      const hasCustomStyle = Boolean(
+        isTinted || stage.hasBorder !== undefined || stage.borderColorRgb || stage.borderTone || stage.headerBadge || stage.icon || stage.align
+      );
+      const padX = isTinted ? 12 : hasCustomStyle ? 12 : 14;
+      const padY = isTinted ? 10 : hasCustomStyle ? 10 : 9;
+      const contentW = Math.max(40, stageW - padX * 2);
+
+      let h = padY * 2;
+      if (stage.icon && this.images.has(getVectorIconCacheKey(stage.icon))) {
+        const iconPt = Math.min(22, Math.max(15, (stage.icon.sizePx ?? 20) * 0.78));
+        h += iconPt + 4;
+      }
+      if (stage.badge) {
+        h += 12;
+      }
+      if (stage.headerBadge) {
+        h += this.measureHeaderRowWithBadgeHeight(stage.title, stage.headerBadge, contentW, 9.8) + 6;
+      } else if (stage.title) {
+        h += this.measurePlainOrUnicodeHeight(stage.title, contentW, 9.8, 13.6, true) + (stage.blocks.length > 0 || stage.subtitle ? 2 : 0);
+      }
+      if (stage.subtitle) {
+        h += this.measurePlainOrUnicodeHeight(stage.subtitle, contentW, 8.4, 12, false) + (stage.blocks.length > 0 ? 3 : 0);
+      }
+      if (stage.blocks.length > 0) {
+        let blocksH = this.measureBlockSequenceHeight(stage.blocks, contentW, true);
+        if (stage.blocks[stage.blocks.length - 1].type === 'paragraph') {
+          blocksH = Math.max(0, blocksH - 2.5);
+        }
+        h += blocksH;
+      }
+      return { height: Math.max(36, h), padX, padY, contentW, hasCustomStyle, isTinted };
+    };
+
+    const drawStageAt = (
+      stage: Extract<BlockNode, { type: 'flowDiagram' }>['stages'][number],
+      stageX: number,
+      stageY: number,
+      stageW: number,
+      stageH: number,
+      measured: ReturnType<typeof measureStage>
+    ) => {
+      const { padX, padY, contentW, hasCustomStyle, isTinted } = measured;
+      const shouldDrawBorder =
+        stage.hasBorder === true || (stage.hasBorder === undefined && !isTinted);
+      const bgCss = isTinted ? '#f1f5f9' : '#ffffff';
+
+      if (isTinted) {
+        this.pdf.setFillColor(241, 245, 249);
+      } else {
+        this.pdf.setFillColor(...COLORS.white);
+      }
+
+      if (shouldDrawBorder) {
+        const borderColor = this.resolveToneBorderColor(stage.borderTone, stage.borderColorRgb);
+        this.pdf.setDrawColor(...borderColor);
+        this.pdf.setLineWidth(stage.borderColorRgb || stage.borderTone ? 1.05 : 0.75);
+        this.pdf.roundedRect(stageX, stageY, stageW, stageH, 6.5, 6.5, 'FD');
+      } else {
+        this.pdf.roundedRect(stageX, stageY, stageW, stageH, 6.5, 6.5, 'F');
+      }
+
+      // Subtle teal side accent ONLY for classic unstyled flow stages (keeps Fixture 14 crisp)
+      if (!hasCustomStyle) {
+        this.pdf.setFillColor(...COLORS.accent);
+        const accentX = isRtl ? stageX + stageW - 3.5 : stageX;
+        this.pdf.rect(accentX, stageY + 6, 3.5, Math.max(12, stageH - 12), 'F');
+      }
+
+      const stageAlign: 'left' | 'center' | 'right' =
+        stage.align === 'center' ? 'center' : isRtl ? 'right' : 'left';
+      const contentX = stageX + padX;
+      this.y = stageY + padY;
+
+      if (stage.icon && this.images.has(getVectorIconCacheKey(stage.icon))) {
+        const iconPt = Math.min(22, Math.max(15, (stage.icon.sizePx ?? 20) * 0.78));
+        const iconCx =
+          stage.align === 'center'
+            ? stageX + stageW / 2
+            : isRtl
+              ? stageX + stageW - padX - iconPt / 2
+              : stageX + padX + iconPt / 2;
+        this.drawVectorIcon(stage.icon, iconCx, this.y, iconPt);
+        this.y += iconPt + 4;
+      }
+
+      if (stage.badge) {
+        this.renderPlainOrUnicodeText(stage.badge.toUpperCase(), contentX, contentW, {
+          fontSize: 7.4,
+          lineHeight: 10.5,
+          bold: true,
+          color: COLORS.accent,
+          colorCss: '#0f766e',
+          align: stageAlign,
+          bgColorCss: bgCss,
+        });
+        this.y += 1.5;
+      }
+
+      if (stage.headerBadge) {
+        const headerH = this.drawHeaderRowWithBadge(
+          stage.title,
+          stage.headerBadge,
+          contentX,
+          this.y,
+          contentW,
+          9.8
+        );
+        this.y += headerH + 6;
+      } else if (stage.title) {
+        this.renderPlainOrUnicodeText(stage.title, contentX, contentW, {
+          fontSize: 9.8,
+          lineHeight: 13.6,
+          bold: true,
+          color: COLORS.ink,
+          colorCss: '#0f172a',
+          align: stageAlign,
+          bgColorCss: bgCss,
+        });
+        if (stage.blocks.length > 0 || stage.subtitle) {
+          this.y += 2;
+        }
+      }
+
+      if (stage.subtitle) {
+        this.renderPlainOrUnicodeText(stage.subtitle, contentX, contentW, {
+          fontSize: 8.4,
+          lineHeight: 12,
+          italic: true,
+          color: COLORS.muted,
+          colorCss: '#64748b',
+          align: stageAlign,
+          bgColorCss: bgCss,
+        });
+        if (stage.blocks.length > 0) this.y += 3;
+      }
+
+      if (stage.blocks.length > 0) {
+        this.renderBlockSequence(stage.blocks, contentX, contentW, undefined, {
+          compact: true,
+          alignOverride: stage.align === 'center' ? 'center' : undefined,
+          bgColorCss: bgCss,
+        });
+      }
+    };
+
+    const titleH = block.title
+      ? this.measurePlainOrUnicodeHeight(block.title, innerW, 11.5, 16, true) + 9
+      : 0;
+
+    // Horizontal multi-stage layout when compact enough (2–4 stages)
+    const stageCount = block.stages.length;
+    const hConnGap = (sIdx: number) =>
+      sIdx < stageCount - 1 && (block.stages[sIdx].connectorAfter === 'arrow' || block.stages[sIdx].connectorAfter === 'line')
+        ? 24
+        : 10;
+    const totalHGaps = block.stages.reduce((acc, _, i) => acc + (i < stageCount - 1 ? hConnGap(i) : 0), 0);
+    const colW = stageCount > 0 ? (innerW - totalHGaps) / stageCount : innerW;
+    const canHorizontal =
+      block.direction === 'horizontal' && stageCount >= 2 && stageCount <= 4 && colW >= 100;
+
+    if (canHorizontal) {
+      const measuredCols = block.stages.map((st) => measureStage(st, colW));
+      const uniformH = Math.max(...measuredCols.map((m) => m.height));
+      const totalH = outerPadY * 2 + titleH + uniformH;
+      this.ensureSpace(Math.min(totalH + 6, MAX_Y - MARGIN_TOP));
+
+      const frameY = this.y;
+      if (outerFramed) {
+        this.pdf.setFillColor(...COLORS.white);
+        this.pdf.setDrawColor(...COLORS.borderStrong);
+        this.pdf.setLineWidth(0.8);
+        this.pdf.roundedRect(x, frameY, width, totalH, 7.5, 7.5, 'FD');
+      }
+
+      this.y = frameY + outerPadY;
+      if (block.title) {
+        this.renderPlainOrUnicodeText(block.title, x + outerPadX, innerW, {
+          fontSize: 11.5,
+          lineHeight: 16,
+          bold: true,
+          color: COLORS.ink,
+          colorCss: '#0f172a',
+          align: isRtl ? 'right' : 'left',
+        });
+        this.y += 9;
+      }
+
+      const rowY = this.y;
+      let cursorX = x + outerPadX;
+      const orderedIndices = isRtl
+        ? block.stages.map((_, i) => i).reverse()
+        : block.stages.map((_, i) => i);
+
+      for (let pos = 0; pos < orderedIndices.length; pos++) {
+        const sIdx = orderedIndices[pos];
+        const stage = block.stages[sIdx];
+        drawStageAt(stage, cursorX, rowY, colW, uniformH, measuredCols[sIdx]);
+
+        if (pos < orderedIndices.length - 1) {
+          const logicalIdx = isRtl ? orderedIndices[pos + 1] : sIdx;
+          const conn = block.stages[logicalIdx].connectorAfter;
+          const gap = hConnGap(logicalIdx);
+          if (conn === 'arrow' || conn === 'line') {
+            const cy = rowY + uniformH / 2;
+            const x1 = cursorX + colW + 3;
+            const x2 = cursorX + colW + gap - 3;
+            this.pdf.setDrawColor(100, 116, 139);
+            this.pdf.setLineWidth(1.2);
+            this.pdf.line(x1, cy, x2, cy);
+            if (conn === 'arrow') {
+              this.pdf.setFillColor(100, 116, 139);
+              if (isRtl) {
+                this.pdf.triangle(x1 + 4, cy - 3.2, x1 + 4, cy + 3.2, x1 - 1, cy, 'F');
+              } else {
+                this.pdf.triangle(x2 - 4, cy - 3.2, x2 - 4, cy + 3.2, x2 + 1, cy, 'F');
+              }
+            }
+          }
+          cursorX += colW + gap;
+        }
+      }
+
+      this.y = frameY + totalH + 10;
       return;
     }
 
-    this.ensureSpace(64);
+    // Vertical stacked layout (with exact pre-measured height & optional outer rounded frame)
+    const measuredStages = block.stages.map((st) => measureStage(st, innerW));
+    const connHeight = (idx: number): number => {
+      if (idx >= stageCount - 1) return 0;
+      const c = block.stages[idx].connectorAfter;
+      return c === 'arrow' || c === 'line' ? 22 : 9;
+    };
+    const totalStagesH = measuredStages.reduce(
+      (sum, m, idx) => sum + m.height + connHeight(idx),
+      0
+    );
+    const totalH = outerPadY * 2 + titleH + totalStagesH;
+    const fitsOnOnePage = totalH <= MAX_Y - MARGIN_TOP - 2;
+
+    if (fitsOnOnePage) {
+      this.ensureSpace(totalH + 6);
+    } else {
+      this.ensureSpace(72);
+    }
+
+    const frameStartY = this.y;
+    const frameStartPage = this.getCurrentPage();
+
+    if (outerFramed && fitsOnOnePage) {
+      this.pdf.setFillColor(...COLORS.white);
+      this.pdf.setDrawColor(...COLORS.borderStrong);
+      this.pdf.setLineWidth(0.8);
+      this.pdf.roundedRect(x, frameStartY, width, totalH, 7.5, 7.5, 'FD');
+    }
+
+    this.y = frameStartY + outerPadY;
+
     if (block.title) {
-      this.renderPlainOrUnicodeText(block.title, x, width, {
-        fontSize: 10.5,
-        lineHeight: 15,
+      this.renderPlainOrUnicodeText(block.title, x + outerPadX, innerW, {
+        fontSize: 11.5,
+        lineHeight: 16,
         bold: true,
         color: COLORS.ink,
         colorCss: '#0f172a',
+        align: isRtl ? 'right' : 'left',
       });
-      this.y += 4;
+      this.y += 9;
     }
 
     for (let idx = 0; idx < block.stages.length; idx++) {
       const stage = block.stages[idx];
-      this.ensureSpace(44);
-      const cardStartY = this.y;
-      const cardStartPage = this.getCurrentPage();
-      this.y += 8;
+      const measured = measuredStages[idx];
+      const cH = connHeight(idx);
 
-      if (stage.title) {
-        this.renderPlainOrUnicodeText(stage.title, x + 12, width - 24, {
-          fontSize: 10,
-          lineHeight: 14,
-          bold: true,
-          color: COLORS.ink,
-          colorCss: '#0f172a',
-        });
+      if (!fitsOnOnePage) {
+        this.ensureSpace(Math.min(measured.height + cH, MAX_Y - MARGIN_TOP));
       }
 
-      this.renderBlockSequence(stage.blocks, x + 12, width - 24);
-
-      const cardEndY = this.y + 4;
-      if (this.getCurrentPage() === cardStartPage) {
-        this.pdf.setDrawColor(...COLORS.borderStrong);
-        this.pdf.setLineWidth(0.75);
-        this.pdf.roundedRect(x, cardStartY, width, Math.max(26, cardEndY - cardStartY), 5, 5, 'S');
-      }
-      this.y = cardEndY;
+      const stageY = this.y;
+      drawStageAt(stage, x + outerPadX, stageY, innerW, measured.height, measured);
+      this.y = stageY + measured.height;
 
       const connector = stage.connectorAfter;
-      if (idx < block.stages.length - 1 && (connector === 'arrow' || connector === 'line')) {
-        const midX = x + width / 2;
-        this.ensureSpace(22);
-        this.pdf.setDrawColor(...COLORS.accent);
-        this.pdf.setLineWidth(1.2);
-        this.pdf.line(midX, this.y + 2, midX, this.y + 14);
-        if (connector === 'arrow') {
-          this.pdf.setFillColor(...COLORS.accent);
-          this.pdf.triangle(midX - 3.5, this.y + 12, midX + 3.5, this.y + 12, midX, this.y + 18, 'F');
+      if (idx < block.stages.length - 1) {
+        if (connector === 'arrow' || connector === 'line') {
+          this.renderVerticalConnectorArrow(
+            x + outerPadX + innerW / 2,
+            this.y,
+            cH,
+            connector,
+            stage.connectorLabel
+          );
         }
-        if (stage.connectorLabel) {
-          const labelW = Math.max(80, width / 2 - 12);
-          if (requiresCanvasRasterFallback(stage.connectorLabel, this.unicodeFontReady)) {
-            const slices = renderRareScriptBlockToImages(stage.connectorLabel, labelW, {
-              fontSizePt: 8,
-              fontWeight: 'bold',
-              colorCss: '#0f766e',
-              lineHeight: 1.2,
-              maxSliceHeightPt: 16,
-            });
-            if (slices[0]) {
-              this.pdf.addImage(
-                slices[0].dataUrl,
-                slices[0].format,
-                midX + 8,
-                this.y + 3,
-                slices[0].width,
-                Math.min(14, slices[0].height),
-                undefined,
-                'MEDIUM'
-              );
-            }
-          } else if (this.shouldUseUnicodeVector(stage.connectorLabel)) {
-            const cleanLbl = sanitizeUnicodeVectorText(stage.connectorLabel);
-            const dir = detectTextDirection(cleanLbl);
-            this.drawUnicodeVectorLine(cleanLbl, midX + 8, this.y + 12, labelW, {
-              fontSize: 8,
-              bold: true,
-              color: COLORS.accent,
-              direction: dir,
-              align: 'left',
-            });
-          } else {
-            this.applyTextStyle('helvetica', 'bold', 8, COLORS.accent);
-            this.pdf.text(sanitizePdfText(stage.connectorLabel), midX + 8, this.y + 12);
-          }
-        }
-        this.y += 20;
-      } else {
-        this.y += 8;
+        this.y += cH;
       }
     }
+
+    if (outerFramed && !fitsOnOnePage && this.getCurrentPage() === frameStartPage) {
+      this.pdf.setDrawColor(...COLORS.borderStrong);
+      this.pdf.setLineWidth(0.8);
+      this.pdf.roundedRect(x, frameStartY, width, this.y + outerPadY - frameStartY, 7.5, 7.5, 'S');
+    }
+
+    this.y = (fitsOnOnePage ? frameStartY + totalH : this.y + outerPadY) + 10;
   }
 
   private renderTimeline(block: TimelineBlockNode, x: number, width: number): void {
@@ -4184,12 +5155,16 @@ export async function generatePdfDocument(
     });
   }
 
-  const [images, unicodeFontBundle] = await Promise.all([
+  const [images, iconSprites, unicodeFontBundle] = await Promise.all([
     allAssets.length > 0
       ? preparePdfImagesFromAssets(allAssets)
       : Promise.resolve(new Map<string, PreparedPdfImage>()),
+    prepareVectorIconsForPdf(doc),
     needsUnicode ? loadUnicodePdfFonts(needsExtendedUnicode) : Promise.resolve(null),
   ]);
+  for (const [k, v] of iconSprites.entries()) {
+    images.set(k, v);
+  }
 
   const ctx = new PdfLayoutContext(
     doc,

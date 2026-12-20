@@ -103,9 +103,45 @@ export interface HeadingBlockNode {
   children: InlineNode[];
 }
 
+export type VisualTone = 'neutral' | 'success' | 'info' | 'warning' | 'danger';
+
+export type VisualAlign = 'start' | 'center' | 'end';
+
+export interface VectorIconPath {
+  d: string;
+  fillRule?: 'nonzero' | 'evenodd';
+  clipRule?: 'nonzero' | 'evenodd';
+  stroke?: boolean;
+  strokeWidth?: number;
+}
+
+export interface VectorIconSpec {
+  viewBox: string;
+  paths: VectorIconPath[];
+  circles?: Array<{ cx: number; cy: number; r: number; stroke?: boolean; strokeWidth?: number }>;
+  rects?: Array<{
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    rx?: number;
+    stroke?: boolean;
+    strokeWidth?: number;
+  }>;
+  lines?: Array<{ x1: number; y1: number; x2: number; y2: number; strokeWidth?: number }>;
+  polygons?: Array<{ points: string; stroke?: boolean }>;
+  polylines?: Array<{ points: string; strokeWidth?: number }>;
+  sizePx?: number;
+  tone: VisualTone;
+  colorRgb?: [number, number, number];
+}
+
 export interface ParagraphBlockNode {
   type: 'paragraph';
   children: InlineNode[];
+  size?: 'xs' | 'sm' | 'md';
+  tone?: 'default' | 'muted' | 'danger';
+  align?: VisualAlign;
 }
 
 export interface ListItemNode {
@@ -198,17 +234,25 @@ export interface ChartBlockNode {
 export interface FlowStageNode {
   id: string;
   badge?: string;
+  headerBadge?: BadgeNode;
   title: string;
   subtitle?: string;
   blocks: BlockNode[];
   connectorAfter?: 'arrow' | 'line' | 'none';
   connectorLabel?: string;
+  surface?: 'plain' | 'tinted' | 'card';
+  hasBorder?: boolean;
+  borderTone?: VisualTone;
+  borderColorRgb?: [number, number, number];
+  align?: VisualAlign;
+  icon?: VectorIconSpec;
 }
 
 export interface FlowDiagramBlockNode {
   type: 'flowDiagram';
   title?: string;
   direction: 'horizontal' | 'vertical';
+  outerFramed?: boolean;
   stages: FlowStageNode[];
   mermaidSource?: string;
   assetId: string | null;
@@ -240,6 +284,35 @@ export interface CalloutBlockNode {
   title?: string;
   variant: CalloutVariant;
   children: BlockNode[];
+  /** Optional captured raster snapshot for rich DIL visual cards (nested grids, icons, badges) */
+  snapshotAssetId?: string | null;
+  snapshotRelativePath?: string;
+}
+
+export interface VisualRowBlockNode {
+  type: 'visualRow';
+  justify?: 'start' | 'between' | 'center' | 'end';
+  align?: VisualAlign;
+  items: BlockNode[];
+}
+
+export interface VisualGridBlockNode {
+  type: 'visualGrid';
+  columns: number;
+  items: BlockNode[];
+}
+
+export interface VisualBoxBlockNode {
+  type: 'visualBox';
+  surface?: 'plain' | 'tinted' | 'card';
+  hasBorder?: boolean;
+  borderTone?: VisualTone;
+  borderColorRgb?: [number, number, number];
+  align?: VisualAlign;
+  icon?: VectorIconSpec;
+  title?: string;
+  badge?: BadgeNode;
+  children: BlockNode[];
 }
 
 export interface PlaceholderBlockNode {
@@ -263,6 +336,9 @@ export type BlockNode =
   | FlowDiagramBlockNode
   | TimelineBlockNode
   | CalloutBlockNode
+  | VisualRowBlockNode
+  | VisualGridBlockNode
+  | VisualBoxBlockNode
   | ChartBlockNode
   | PlaceholderBlockNode;
 

@@ -424,7 +424,10 @@ export class MarkdownRenderer implements DocumentRenderer {
         } else if (!block.relativePath && block.stages.length > 0) {
           const arrow = block.direction === 'horizontal' ? '→' : '↓';
           const fallbackLines = block.stages.map((s, idx) => {
-            const heading = s.badge ? `${s.badge} — ${s.title}` : s.title;
+            const baseHeading = s.badge ? `${s.badge} — ${s.title}` : s.title;
+            const heading = s.headerBadge
+              ? `${baseHeading} [${s.headerBadge.text}]`
+              : baseHeading;
             const body = s.blocks
               .map((b) => this.renderBlock(b, assetBase, ''))
               .filter(Boolean)
@@ -514,10 +517,61 @@ export class MarkdownRenderer implements DocumentRenderer {
         const renderedChildren = this.renderBlockSequence(block.children, assetBase, '', 680);
         if (renderedChildren.trim()) innerParts.push(renderedChildren);
         const combined = innerParts.join('\n\n');
+        if (block.snapshotRelativePath) {
+          const label = block.title || 'Visual card';
+          return [
+            `${indent}<img src="${escapeHtmlAttr(`${assetBase}${block.snapshotRelativePath}`)}" alt="${escapeHtmlAttr(label)}" width="640" />`,
+            combined
+              ? `${indent}<details>\n${indent}<summary>Recreated card text</summary>\n\n${combined}\n\n${indent}</details>`
+              : '',
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+        }
         return combined
           .split('\n')
           .map((line) => (line.trim() ? `${indent}> ${line}` : `${indent}>`))
           .join('\n');
+      }
+      case 'visualBox': {
+        const innerParts: string[] = [];
+        if (block.title || block.badge) {
+          const titlePart = block.title ? `**${block.title}**` : '';
+          const badgePart = block.badge ? `\`${block.badge.text}\`` : '';
+          const headerText = [titlePart, badgePart].filter(Boolean).join(' ');
+          const dir = detectTextDirection(`${block.title ?? ''} ${block.badge?.text ?? ''}`);
+          innerParts.push(
+            applyMarkdownRtl(dir === 'rtl' ? isolateLtrRunsInRtl(headerText) : headerText, dir)
+          );
+        }
+        const body = this.renderBlockSequence(block.children, assetBase, '', 680);
+        if (body.trim()) innerParts.push(body);
+        const combined = innerParts.join('\n\n');
+        if (!combined) return '';
+        if (!indent) return combined;
+        return combined
+          .split('\n')
+          .map((line) => (line.trim() ? `${indent}${line}` : ''))
+          .join('\n');
+      }
+      case 'visualRow': {
+        const rendered = block.items
+          .map((item) => this.renderBlock(item, assetBase, '').replace(/\n+/g, ' ').trim())
+          .filter(Boolean);
+        if (rendered.length === 0) return '';
+        const sep = block.justify === 'between' ? ' — ' : ' · ';
+        const line = rendered.join(sep);
+        const dir = detectTextDirection(line);
+        return `${indent}${applyMarkdownRtl(line, dir)}`;
+      }
+      case 'visualGrid': {
+        const rendered = block.items
+          .map((item) => {
+            const raw = this.renderBlock(item, assetBase, '').replace(/\n+/g, ' ').trim();
+            return raw ? `${indent}- ${raw}` : '';
+          })
+          .filter(Boolean);
+        return rendered.join('\n');
       }
       case 'chart': {
         const parts: string[] = [];
