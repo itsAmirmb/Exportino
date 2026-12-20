@@ -39,6 +39,7 @@ export interface SerializedCollectionEntry {
 
 export type ExtensionRequest =
   | { type: 'SCAN_CONVERSATION'; forceHydrate?: boolean }
+  | { type: 'CANCEL_HYDRATION' }
   | { type: 'RESET_CACHE' }
   | {
       type: 'EXTRACT_AND_ORGANIZE';
@@ -74,6 +75,19 @@ export interface ScanConversationResponse {
   conversationUrl?: string;
   messages: DetectedMessageSummary[];
   isTransitioning?: boolean;
+  cancelled?: boolean;
+  interrupted?: boolean;
+  snapshotSeq?: number;
+  runtimeInstanceId?: string;
+}
+
+export interface CancelHydrationResponse {
+  ok: true;
+  cancelled: boolean;
+  conversationId: string;
+  conversationTitle: string | null;
+  conversationUrl?: string;
+  messages: DetectedMessageSummary[];
   snapshotSeq?: number;
   runtimeInstanceId?: string;
 }
@@ -132,6 +146,7 @@ export interface ExtensionErrorResponse {
 
 export type ExtensionResponse =
   | ScanConversationResponse
+  | CancelHydrationResponse
   | ResetCacheResponse
   | ExtractAndOrganizeResponse
   | ExtractForCollectionResponse

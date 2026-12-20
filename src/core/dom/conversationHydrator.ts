@@ -136,11 +136,27 @@ export class ConversationHydrator {
   private seenVirtualizedKeys = new Set<string>();
   private inFlightSweep: Promise<DetectedMessageSummary[]> | null = null;
   private sweepGeneration = 0;
+  private sweepCancelRequested = false;
+  private lastSweepCancelled = false;
+  private lastSweepInterrupted = false;
+  private activeWaitCancelCallbacks = new Set<() => void>();
 
   constructor(
     private adapter: ChatGptDomAdapter = new ChatGptDomAdapter(),
     private detector: MessageDetector = new MessageDetector(adapter)
   ) {}
+
+  private wakeActiveWaits(): void {
+    const callbacks = Array.from(this.activeWaitCancelCallbacks);
+    this.activeWaitCancelCallbacks.clear();
+    for (const cb of callbacks) {
+      try {
+        cb();
+      } catch {
+        // Ignore cleanup callback errors
+      }
+    }
+  }
 
   public resetIfConversationChanged(conversationKey: string): boolean {
     if (this.activeConversationKey !== conversationKey) {
@@ -149,7 +165,11 @@ export class ConversationHydrator {
       this.orderedIds = [];
       this.seenCounter = 0;
       this.sweepGeneration += 1;
+      this.sweepCancelRequested = false;
+      this.lastSweepCancelled = false;
+      this.lastSweepInterrupted = false;
       this.inFlightSweep = null;
+      this.wakeActiveWaits();
       return true;
     }
     return false;
@@ -162,7 +182,34 @@ export class ConversationHydrator {
     this.hydratedConversationKeys.clear();
     this.seenVirtualizedKeys.clear();
     this.sweepGeneration += 1;
+    this.sweepCancelRequested = false;
+    this.lastSweepCancelled = false;
+    this.lastSweepInterrupted = false;
     this.inFlightSweep = null;
+    this.wakeActiveWaits();
+  }
+
+  /**
+   * Immediately cancels any in-flight auto-scroll hydration sweep while keeping
+   * all messages already harvested in the cache and leaving the scroll position
+   * where the user stopped it.
+   */
+  public cancelActiveSweep(): boolean {
+    const wasSweeping = this.inFlightSweep !== null;
+    if (wasSweeping) {
+      this.sweepCancelRequested = true;
+      this.lastSweepCancelled = true;
+      this.wakeActiveWaits();
+    }
+    return wasSweeping;
+  }
+
+  public wasLastSweepCancelled(): boolean {
+    return this.lastSweepCancelled;
+  }
+
+  public wasLastSweepInterrupted(): boolean {
+    return this.lastSweepInterrupted;
   }
 
   public isSweeping(): boolean {
@@ -1211,10 +1258,15 @@ export class ConversationHydrator {
       let mutationObserver: MutationObserver | null = null;
       let resizeObserver: ResizeObserver | null = null;
       let pollTimer: number | null = null;
+      let cancelHook: (() => void) | null = null;
 
       const finish = (result: DynamicGrowthResult) => {
         if (settled) return;
         settled = true;
+        if (cancelHook) {
+          this.activeWaitCancelCallbacks.delete(cancelHook);
+          cancelHook = null;
+        }
         mutationObserver?.disconnect();
         resizeObserver?.disconnect();
         if (pollTimer !== null) {
@@ -1223,6 +1275,11 @@ export class ConversationHydrator {
         }
         resolve(result);
       };
+
+      cancelHook = () => {
+        finish({ grew: false, aborted: true, reason: 'aborted' });
+      };
+      this.activeWaitCancelCallbacks.add(cancelHook);
 
       const evaluate = (fromObserver: boolean) => {
         if (settled) return;
@@ -1336,7 +1393,11 @@ export class ConversationHydrator {
     }
 
     const myGeneration = this.sweepGeneration;
+    this.sweepCancelRequested = false;
+    this.lastSweepCancelled = false;
+    this.lastSweepInterrupted = false;
     const isStale = () => myGeneration !== this.sweepGeneration;
+    const isCancelled = () => this.sweepCancelRequested;
 
     const stepDelayMs = options.stepDelayMs ?? 125;
     const maxSteps = options.maxSteps ?? 1200;
@@ -1420,6 +1481,8 @@ export class ConversationHydrator {
 
       const onUserScrollInput = () => {
         userInterrupted = true;
+        this.lastSweepInterrupted = true;
+        this.wakeActiveWaits();
       };
       const onUserKeyDown = (e: KeyboardEvent) => {
         if (
@@ -1429,9 +1492,12 @@ export class ConversationHydrator {
           e.key === 'PageDown' ||
           e.key === 'Home' ||
           e.key === 'End' ||
-          e.key === ' '
+          e.key === ' ' ||
+          e.key === 'Escape'
         ) {
           userInterrupted = true;
+          this.lastSweepInterrupted = true;
+          this.wakeActiveWaits();
         }
       };
 
@@ -1454,7 +1520,7 @@ export class ConversationHydrator {
         // Phase 1: Jump to top and wait until any lazy-prepended historical chunks settle
         this.scrollContainerTo(scrollContainer, 0);
         await this.waitForPaint(stepDelayMs);
-        if (isStale() || userInterrupted) {
+        if (isStale() || userInterrupted || isCancelled()) {
           if (!isStale() && this.cache.size === 0) {
             this.harvestCurrentDom(root, conversationKey, options.harvestOptions);
           }
@@ -1465,7 +1531,7 @@ export class ConversationHydrator {
         // for React to unmount the bottom viewport so we never seed the bottom turn at index 0.
         if (deferInitialHarvest && preJumpElements.size > 0) {
           for (let waitAttempt = 0; waitAttempt < 2; waitAttempt++) {
-            if (isStale() || userInterrupted) break;
+            if (isStale() || userInterrupted || isCancelled()) break;
             const currentlyMounted = this.adapter.getMessageNodes(root);
             const allStillFromBottom =
               currentlyMounted.length > 0 &&
@@ -1473,7 +1539,7 @@ export class ConversationHydrator {
             if (!allStillFromBottom) break;
             await this.waitForPaint(stepDelayMs);
           }
-          if (isStale() || userInterrupted) {
+          if (isStale() || userInterrupted || isCancelled()) {
             if (!isStale() && this.cache.size === 0) {
               this.harvestCurrentDom(root, conversationKey, options.harvestOptions);
             }
@@ -1491,7 +1557,7 @@ export class ConversationHydrator {
         let prevCount = this.cache.size;
 
         while (topRetries < 15 && Date.now() < hardDeadline) {
-          if (isStale() || userInterrupted) return this.getOrderedSummaries();
+          if (isStale() || userInterrupted || isCancelled()) return this.getOrderedSummaries();
           if (!scrollContainer.isConnected) {
             const replacement = resolveActiveScroller();
             if (!replacement) break;
@@ -1502,7 +1568,7 @@ export class ConversationHydrator {
             this.scrollContainerTo(scrollContainer, 0);
           }
           await this.waitForPaint(stepDelayMs);
-          if (isStale() || userInterrupted) return this.getOrderedSummaries();
+          if (isStale() || userInterrupted || isCancelled()) return this.getOrderedSummaries();
 
           this.promoteLazyImages(root);
           this.harvestCurrentDom(root, conversationKey, options.harvestOptions);
@@ -1532,7 +1598,7 @@ export class ConversationHydrator {
         let stuckAtSameTopCount = 0;
 
         while (steps < maxSteps && Date.now() < hardDeadline) {
-          if (isStale() || userInterrupted) return this.getOrderedSummaries();
+          if (isStale() || userInterrupted || isCancelled()) return this.getOrderedSummaries();
 
           if (!scrollContainer.isConnected) {
             const replacement = resolveActiveScroller();
@@ -1551,7 +1617,7 @@ export class ConversationHydrator {
           const targetTop = Math.min(currentTop + stepPx, maxScrollBefore);
           this.scrollContainerTo(scrollContainer, targetTop);
           await this.waitForPaint(stepDelayMs);
-          if (isStale() || userInterrupted) return this.getOrderedSummaries();
+          if (isStale() || userInterrupted || isCancelled()) return this.getOrderedSummaries();
 
           this.promoteLazyImages(root);
           this.harvestCurrentDom(root, conversationKey, options.harvestOptions);
@@ -1594,7 +1660,7 @@ export class ConversationHydrator {
                 baseQuietMs: Math.min(bottomQuietMs, remainingBudget),
                 pendingQuietMs: Math.min(pendingQuietMs, remainingBudget),
                 maxWaitMs: Math.min(Math.max(pendingQuietMs * 2, 6000), remainingBudget),
-                shouldAbort: () => isStale() || userInterrupted,
+                shouldAbort: () => isStale() || userInterrupted || isCancelled(),
                 onHarvest: () => {
                   this.promoteLazyImages(root);
                   this.harvestCurrentDom(root, conversationKey, options.harvestOptions);
@@ -1604,7 +1670,7 @@ export class ConversationHydrator {
                 hasPendingHint: () => this.hasPendingDynamicContent(root),
               });
 
-              if (waitResult.aborted || isStale() || userInterrupted) {
+              if (waitResult.aborted || isStale() || userInterrupted || isCancelled()) {
                 return this.getOrderedSummaries();
               }
 
@@ -1621,7 +1687,7 @@ export class ConversationHydrator {
           steps += 1;
         }
 
-        if (reachedEnd && !isStale() && !userInterrupted) {
+        if (reachedEnd && !isStale() && !userInterrupted && !isCancelled()) {
           this.hydratedConversationKeys.add(conversationKey);
         }
       } finally {
@@ -1633,7 +1699,7 @@ export class ConversationHydrator {
             capture: true,
           });
         }
-        if (!isStale() && !userInterrupted && scrollContainer.isConnected) {
+        if (!isStale() && !userInterrupted && !isCancelled() && scrollContainer.isConnected) {
           this.scrollContainerTo(scrollContainer, originalScrollTop);
         }
         if (scrollContainer.isConnected) {
@@ -1758,14 +1824,27 @@ export class ConversationHydrator {
 
   private waitForPaint(ms: number): Promise<void> {
     return new Promise((resolve) => {
-      const finish = () => {
-        if (typeof requestAnimationFrame === 'function') {
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-        } else {
-          resolve();
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        this.activeWaitCancelCallbacks.delete(done);
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
         }
+        resolve();
       };
-      setTimeout(finish, ms);
+      this.activeWaitCancelCallbacks.add(done);
+      timer = setTimeout(() => {
+        if (settled) return;
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => requestAnimationFrame(done));
+        } else {
+          done();
+        }
+      }, ms);
     });
   }
 

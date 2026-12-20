@@ -7,6 +7,12 @@ const MANIFEST_JSON = `{
   "name": "Exportino",
   "version": "1.1.0",
   "description": "Collect selected messages across ChatGPT conversations in a persistent side panel and export them locally as standalone structured documents.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "permissions": [
     "activeTab",
     "scripting",
@@ -24,7 +30,13 @@ const MANIFEST_JSON = `{
     "http://*/*"
   ],
   "action": {
-    "default_title": "Open Exportino Side Panel"
+    "default_title": "Open Exportino Side Panel",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
   },
   "side_panel": {
     "default_path": "sidepanel.html"

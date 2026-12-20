@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0D9488"/>
+      <stop offset="55%" stop-color="#0F766E"/>
+      <stop offset="100%" stop-color="#115E59"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="16" y1="8" x2="96" y2="68" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="docShadow" x="18" y="22" width="84" height="90" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="3" stdDeviation="3.5" flood-color="#042F2E" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- Rounded-square app badge -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)"/>
+  <rect x="7" y="7" width="114" height="114" rx="27" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="2"/>
+  <path d="M34 8H94C108.359 8 120 19.641 120 34V46C88 30 40 28 8 46V34C8 19.641 19.641 8 34 8Z" fill="url(#sheen)"/>
+
+  <!-- Back stacked conversation sheet -->
+  <rect x="24" y="24" width="54" height="66" rx="10" fill="#CCFBF1" fill-opacity="0.34"/>
+
+  <!-- Primary standalone document sheet -->
+  <g filter="url(#docShadow)">
+    <rect x="33" y="34" width="58" height="70" rx="11" fill="#FFFFFF"/>
+  </g>
+
+  <!-- Structured content bars inside document -->
+  <rect x="44" y="54" width="24" height="6.5" rx="3.25" fill="#0F766E"/>
+  <rect x="44" y="67.5" width="36" height="6" rx="3" fill="#14B8A6" fill-opacity="0.58"/>
+  <rect x="44" y="80.5" width="28" height="6" rx="3" fill="#14B8A6" fill-opacity="0.42"/>
+
+  <!-- Bold knockout + export arrow bursting top-right -->
+  <path d="M68 62L98 32" stroke="#0F766E" stroke-width="18" stroke-linecap="round"/>
+  <path d="M76 30H99V53" stroke="#0F766E" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M68 62L98 32" stroke="#FFFFFF" stroke-width="9" stroke-linecap="round"/>
+  <path d="M77 31H98V52" stroke="#FFFFFF" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

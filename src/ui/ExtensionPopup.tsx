@@ -84,13 +84,22 @@ export function ExtensionPopup({
     <div className="flex flex-col h-full bg-white border border-slate-200 rounded-lg overflow-hidden">
       {/* Compact Popup Header */}
       <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
-        <div className="min-w-0">
-          <h2 className="text-sm font-semibold text-slate-900 truncate">
-            {conversationTitle || 'ChatGPT Conversation'}
-          </h2>
-          <p className="text-xs text-slate-500 tabular-nums mt-0.5">
-            {selectedIds.length} of {messages.length} selected · Local processing
-          </p>
+        <div className="flex items-center gap-2.5 min-w-0">
+          <img
+            src="icons/icon.svg"
+            alt=""
+            width={24}
+            height={24}
+            className="w-6 h-6 shrink-0 rounded-md"
+          />
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold text-slate-900 truncate">
+              {conversationTitle || 'ChatGPT Conversation'}
+            </h2>
+            <p className="text-xs text-slate-500 tabular-nums mt-0.5">
+              {selectedIds.length} of {messages.length} selected · Local processing
+            </p>
+          </div>
         </div>
         {onRefresh && (
           <button

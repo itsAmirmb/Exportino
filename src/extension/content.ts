@@ -586,8 +586,34 @@ function initExportinoContentScript(): void {
         return true;
       }
 
+      if (request.type === 'CANCEL_HYDRATION') {
+        try {
+          const cancelled = hydrator.cancelActiveSweep();
+          const scan = scanCurrentDocument();
+          const seq = ++snapshotSeqCounter;
+          pushSnapshotNotification(scan, seq);
+          sendResponse({
+            ok: true,
+            cancelled,
+            conversationId: scan.conversationId,
+            conversationTitle: scan.conversationTitle,
+            conversationUrl: scan.conversationUrl,
+            messages: scan.messages,
+            snapshotSeq: seq,
+            runtimeInstanceId,
+          });
+        } catch (err) {
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return false;
+      }
+
       if (request.type === 'RESET_CACHE') {
         try {
+          hydrator.cancelActiveSweep();
           handleRouteChangeIfNeeded();
           clearTransitionTimers();
           if (debounceTimer !== null) {
@@ -639,6 +665,8 @@ function initExportinoContentScript(): void {
                   });
                 },
               });
+              const wasCancelled = hydrator.wasLastSweepCancelled();
+              const wasInterrupted = hydrator.wasLastSweepInterrupted();
               const scan = scanCurrentDocument();
               const seq = ++snapshotSeqCounter;
               pushSnapshotNotification(scan, seq);
@@ -648,6 +676,8 @@ function initExportinoContentScript(): void {
                 scope: scan.diag.scope,
                 count: scan.messages.length,
                 roles: scan.messages.map((m) => m.role),
+                cancelled: wasCancelled,
+                interrupted: wasInterrupted,
               });
               sendResponse({
                 ok: true,
@@ -656,6 +686,8 @@ function initExportinoContentScript(): void {
                 conversationUrl: scan.conversationUrl,
                 messages: scan.messages,
                 isTransitioning: scan.isTransitioning,
+                cancelled: wasCancelled,
+                interrupted: wasInterrupted,
                 snapshotSeq: seq,
                 runtimeInstanceId,
               });

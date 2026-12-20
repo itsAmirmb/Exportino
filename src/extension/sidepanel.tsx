@@ -30,6 +30,7 @@ import { SidePanelWorkspace, type SidePanelTab } from '../ui/SidePanelWorkspace'
 import { useEditableDocument } from '../ui/useEditableDocument';
 import {
   base64ToUint8Array,
+  type CancelHydrationResponse,
   type ConversationChangedNotification,
   type ExtensionRequest,
   type ExtensionResponse,
@@ -508,17 +509,22 @@ function ChromeSidePanelApp() {
   );
 
   const performSingleScan = useCallback(
-    async (generation: number, forceHydrate = false): Promise<number | null> => {
+    async (
+      generation: number,
+      forceHydrate = false
+    ): Promise<{ count: number | null; cancelled: boolean; interrupted: boolean }> => {
       try {
         const tab = await getActiveBrowserTab();
-        if (generation !== scanGenerationRef.current) return null;
+        if (generation !== scanGenerationRef.current) {
+          return { count: null, cancelled: false, interrupted: false };
+        }
 
         if (!tab?.id) {
           activeTabIdRef.current = null;
           lastRouteRef.current = null;
           clearCurrentConversationView();
           setError('No active browser tab found.');
-          return null;
+          return { count: null, cancelled: false, interrupted: false };
         }
         activeTabIdRef.current = tab.id;
         if (typeof tab.windowId === 'number') {
@@ -529,7 +535,7 @@ function ChromeSidePanelApp() {
           lastRouteRef.current = getNormalizedRoute(tab.url);
           clearCurrentConversationView();
           setError('Open a ChatGPT conversation on chatgpt.com to select messages.');
-          return null;
+          return { count: null, cancelled: false, interrupted: false };
         }
 
         const expectedTabRoute = getNormalizedRoute(tab.url);
@@ -537,7 +543,9 @@ function ChromeSidePanelApp() {
           type: 'SCAN_CONVERSATION',
           forceHydrate,
         });
-        if (generation !== scanGenerationRef.current) return null;
+        if (generation !== scanGenerationRef.current) {
+          return { count: null, cancelled: false, interrupted: false };
+        }
 
         if (!res || !res.ok) {
           clearCurrentConversationView();
@@ -546,7 +554,7 @@ function ChromeSidePanelApp() {
               ? res.error
               : 'Open a ChatGPT conversation on chatgpt.com to select messages.'
           );
-          return null;
+          return { count: null, cancelled: false, interrupted: false };
         }
 
         const scan = res as ScanConversationResponse;
@@ -558,7 +566,7 @@ function ChromeSidePanelApp() {
             if (now >= abandonedUntil) {
               abandonedRoutesRef.current.delete(scanRoute);
             } else if (!expectedTabRoute || scanRoute !== expectedTabRoute) {
-              return 0;
+              return { count: 0, cancelled: false, interrupted: false };
             }
           }
         }
@@ -569,27 +577,42 @@ function ChromeSidePanelApp() {
         if (scan.messages.length > 0 && !scan.isTransitioning) {
           clearPendingRetries();
         }
-        return scan.isTransitioning ? 0 : scan.messages.length;
+        return {
+          count: scan.isTransitioning ? 0 : scan.messages.length,
+          cancelled: Boolean(scan.cancelled),
+          interrupted: Boolean(scan.interrupted),
+        };
       } catch {
-        if (generation !== scanGenerationRef.current) return null;
+        if (generation !== scanGenerationRef.current) {
+          return { count: null, cancelled: false, interrupted: false };
+        }
         clearCurrentConversationView();
         setError('Navigate to a ChatGPT conversation tab and refresh to scan messages.');
-        return null;
+        return { count: null, cancelled: false, interrupted: false };
       }
     },
     [applyScanSnapshot, clearCurrentConversationView, clearPendingRetries]
   );
 
   const scanActiveTab = useCallback(
-    async (allowHydrationRetry = true, forceHydrate = false): Promise<number | null> => {
+    async (
+      allowHydrationRetry = true,
+      forceHydrate = false
+    ): Promise<{ count: number | null; cancelled: boolean; interrupted: boolean }> => {
       clearPendingRetries();
       const generation = ++scanGenerationRef.current;
 
-      const count = await performSingleScan(generation, forceHydrate);
+      const outcome = await performSingleScan(generation, forceHydrate);
 
       // ChatGPT SPA hydrates conversation turns asynchronously after tab/URL updates.
       // Schedule non-self-cancelling progressive retries until messages mount.
-      if (allowHydrationRetry && count === 0 && generation === scanGenerationRef.current) {
+      if (
+        allowHydrationRetry &&
+        !outcome.cancelled &&
+        !outcome.interrupted &&
+        outcome.count === 0 &&
+        generation === scanGenerationRef.current
+      ) {
         retryTimersRef.current = HYDRATION_RETRY_DELAYS_MS.map((delay) =>
           window.setTimeout(() => {
             if (generation === scanGenerationRef.current) {
@@ -599,7 +622,7 @@ function ChromeSidePanelApp() {
         );
       }
 
-      return count;
+      return outcome;
     },
     [clearPendingRetries, performSingleScan]
   );
@@ -611,11 +634,23 @@ function ChromeSidePanelApp() {
     isForceHydratingRef.current = true;
     setIsRefreshing(true);
     setError(null);
-    setStatusNotice('Rescanning & auto-scrolling conversation…');
+    setStatusNotice('Auto-scrolling conversation…');
     try {
-      const count = await scanActiveTab(true, true);
+      const { count, cancelled, interrupted } = await scanActiveTab(true, true);
       if (opId !== refreshOpIdRef.current) return;
-      if (count !== null && count > 0) {
+      if (cancelled) {
+        setStatusNotice(
+          count && count > 0
+            ? `Auto-scroll stopped — showing ${count} captured ${count === 1 ? 'message' : 'messages'}.`
+            : 'Auto-scroll stopped.'
+        );
+      } else if (interrupted) {
+        setStatusNotice(
+          count && count > 0
+            ? `Auto-scroll paused on scroll — showing ${count} captured ${count === 1 ? 'message' : 'messages'}.`
+            : 'Auto-scroll paused.'
+        );
+      } else if (count !== null && count > 0) {
         setStatusNotice(`Detected ${count} ${count === 1 ? 'message' : 'messages'} in active chat.`);
       } else {
         setStatusNotice(null);
@@ -627,6 +662,45 @@ function ChromeSidePanelApp() {
       }
     }
   }, [scanActiveTab]);
+
+  const handleCancelScroll = useCallback(async () => {
+    if (!isForceHydratingRef.current) return;
+    clearPendingRetries();
+    refreshOpIdRef.current += 1;
+    scanGenerationRef.current += 1;
+    isForceHydratingRef.current = false;
+    setIsRefreshing(false);
+    setStatusNotice('Stopping auto-scroll…');
+
+    try {
+      const tab = await getActiveBrowserTab();
+      if (tab?.id && (!tab.url || CHATGPT_URL_PATTERN.test(tab.url))) {
+        const res = await sendToTopFrame(tab.id, { type: 'CANCEL_HYDRATION' });
+        if (res && res.ok) {
+          const cancelledResp = res as CancelHydrationResponse;
+          applyScanSnapshot({
+            conversationId: cancelledResp.conversationId,
+            conversationTitle: cancelledResp.conversationTitle,
+            conversationUrl: cancelledResp.conversationUrl,
+            messages: cancelledResp.messages,
+            snapshotSeq: cancelledResp.snapshotSeq,
+            runtimeInstanceId: cancelledResp.runtimeInstanceId,
+          });
+          const count = cancelledResp.messages.length;
+          setStatusNotice(
+            count > 0
+              ? `Auto-scroll stopped — showing ${count} captured ${count === 1 ? 'message' : 'messages'}.`
+              : 'Auto-scroll stopped.'
+          );
+          return;
+        }
+      }
+    } catch {
+      // Tab may no longer be reachable; local UI is already unlocked
+    }
+
+    setStatusNotice('Auto-scroll stopped.');
+  }, [applyScanSnapshot, clearPendingRetries]);
 
   const handleResetCurrentList = useCallback(async () => {
     clearPendingRetries();
@@ -765,6 +839,9 @@ function ChromeSidePanelApp() {
         return;
       }
       const switchedTab = activeTabIdRef.current !== null && activeTabIdRef.current !== activeInfo.tabId;
+      if (switchedTab && isForceHydratingRef.current && activeTabIdRef.current !== null) {
+        void sendToTopFrame(activeTabIdRef.current, { type: 'CANCEL_HYDRATION' }).catch(() => {});
+      }
       isManuallyResetRef.current = false;
       refreshOpIdRef.current += 1;
       isForceHydratingRef.current = false;
@@ -931,6 +1008,18 @@ function ChromeSidePanelApp() {
     scanActiveTab,
     store,
   ]);
+
+  // Allow pressing Escape inside the Side Panel to cancel an active auto-scroll sweep
+  useEffect(() => {
+    if (!isRefreshing) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        void handleCancelScroll();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isRefreshing, handleCancelScroll]);
 
   // Lightweight self-healing reconciliation when Side Panel is open on a ChatGPT tab
   // with 0 detected messages or a transient connection error (e.g., tab loaded before script injected).
@@ -1438,6 +1527,7 @@ function ChromeSidePanelApp() {
       onExportCurrent={handleExportCurrentOnly}
       onMergeAndExport={handleMergeAndExport}
       onRefresh={() => void handleRefresh()}
+      onCancelRefresh={() => void handleCancelScroll()}
       onResetCurrentList={() => void handleResetCurrentList()}
       onFocusMessage={(id) => void handleFocusMessage(id)}
       onNavigateToSource={(src) => void handleNavigateToSource(src)}
